@@ -106,7 +106,7 @@ def _cache_root() -> Path:
 # to the end of its line, whatever follows. Linear: every prefix is bounded and nothing after it
 # backtracks. Then a Hugging Face token wherever it is, and the token variables' own values.
 _CREDENTIAL_WORD = r"(?:token|password|secret|api[_-]?key|authorization)"
-_CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}[\"']?"
+_CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}s?[\"']?"
 _CREDENTIAL_IN_TEXT = re.compile(
     rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
     rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*"
@@ -145,7 +145,7 @@ def _mask_credential(match: re.Match[str]) -> str:
     return match.group(1) + "***"
 
 
-_HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
+_HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{30,}")
 _TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 
 
@@ -159,15 +159,18 @@ def _masked(text: str) -> str:
     return _CREDENTIAL_IN_TEXT.sub(_mask_credential, text)
 
 
-# The value a credential's name or flag is written with, as `_masked_values` finds it: a
-# quoted value to its closing quote (`b'`, `('` and `\"` included; to the end of the line when
-# it is not closed), an unquoted one to the next whitespace. Only those shapes: an ordinary line
-# that names a token ("token id 262144 is out of range") carries no value, and is left as it is.
+# A credential's name or flag, as `_masked_values` finds it, and what follows it: a count or a
+# constant (`literal`), or any other value, which is masked with the rest of its line. Only a
+# name with a value: an ordinary line that names a token ("token id 262144 is out of range")
+# carries none, and is left as it is.
 _VALUE_AFTER_NAME = re.compile(
-    rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
-    rf"|{_CREDENTIAL_NAME}[ \t]*[:=]>?[ \t]*)"
-    r"""(?:[bBrRuU]{0,2}\(?(\\?["'])(?:\2\2|(?!\2)(?:\\.|.))*(?:\2|$)"""
-    r"""|(?P<literal>-?\d+(?:\.\d+)?|true|false|null|None|True|False)(?=[,}\])\s]|$)|\S+)"""
+    rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[^\S\r\n]*=[^\S\r\n]*|[^\S\r\n]+)"
+    rf"|{_CREDENTIAL_NAME}[^\S\r\n]*[:=]>?[^\S\r\n]*"
+    # `password X`: a name and a space before its value, as a flag takes one. Not a token's name,
+    # which ML text uses before words and counts (`_BARE_TOKEN` reads those).
+    rf"|(?<![\w-])[\w-]{{0,40}}(?:password|secret|api[_-]?key|authorization)[\"']?"
+    r"[^\S\r\n]+)"
+    r"""(?:(?P<literal>-?\d+(?:\.\d+)?|true|false|null|None|True|False)(?=[,}\])\s]|$)|(?=\S))"""
 )
 # An authorization header's value is its scheme and everything after it (`token X`, `Digest
 # username="u", response="X"`): the rest of the line.
@@ -200,47 +203,43 @@ def _masked_values(text: str) -> str:
     text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
     text = _AUTHORIZATION_VALUE.sub(lambda m: f"{m.group(1)}***", text)
     text = _SCHEME_VALUE.sub(_scheme_value, text)
+    text = _BARE_TOKEN.sub(_bare_token, text)
     return _values_masked(text)
 
 
+# A token's name and a space (`token X`, `HF_TOKEN X`, `"token" X`): masked, with the rest of the
+# line, when X looks like a value, so "token id 262144 is out of range", "12 tokens of 30 s" and
+# "end_of_image_token without a token_str" are quoted as they are.
+_BARE_TOKEN = re.compile(r"""(?im)(?<![\w-])(["']?[\w-]{0,40}tokens?["']?[^\S\r\n]+)(\S+).*$""")
+
+
+def _bare_token(match: re.Match[str]) -> str:
+    return f"{match.group(1)}***" if _value_like(match.group(2)) else match.group(0)
+
+
 # A token name's value that is a count or a constant, not a secret (`"eos_token":2`,
-# `token=None,`): matched alone (`literal` in `_VALUE_AFTER_NAME`) and left as it is, so the one
-# pass goes on from its end. Not after `password` or `secret`, whose value may be all digits.
+# `max_tokens=512`, `token=None,`): left as it is, and the pass goes on after it. Not after
+# `password` or `secret`, whose value may be all digits.
 _TOKEN_NAME = re.compile(r"""(?i)tokens?["']?[ \t]*(?:[:=]>?)?[ \t]*$""")
 
 
-_NON_SPACE = re.compile(r"\S+")
-# Another credential's name inside an unquoted value, after a delimiter (`password=abc,api_key=X`):
-# the value ends at that name, and the pass goes on from there, so the second value is read too.
-# Without a delimiter the name is part of the value (`password=s3cr3tVALUEtoken:abc`), masked whole.
-_NAME_IN_VALUE = re.compile(rf"(?i)(?<=[,;&|?]){_CREDENTIAL_NAME}[ \t]*[:=]")
-
-
 def _values_masked(text: str) -> str:
-    """Every value `_VALUE_AFTER_NAME` finds masked, in one pass from left to right.
-
-    A value is kept when it is the mask already (one that merely ends in it,
-    `password=X,token=hf_***`, still holds X), or when it is a count or a constant after a
-    token name. After any other name a count is no value of its own: the value is the whole
-    word it starts (`password=2024,X`), as for any unquoted value. An unquoted value ends
-    before another credential's name in it (`_NAME_IN_VALUE`)."""
+    """After every credential's name with a value, the rest of its line masked, in one pass
+    from left to right: no value has a boundary to be read wrong, so a neighbouring name, a
+    delimiter or a quote cannot let part of it through. A count or a constant after a token
+    name is kept, and the pass goes on from its end."""
     said: list[str] = []
     at = 0
     while (match := _VALUE_AFTER_NAME.search(text, at)) is not None:
+        if match.group("literal") and _TOKEN_NAME.search(match.group(1)):
+            said.append(text[at : match.end()])
+            at = match.end()
+            continue
         start = match.end(1)
-        end = match.end()
-        if text[start:end] == "***" or (
-            match.group("literal") and _TOKEN_NAME.search(match.group(1))
-        ):
-            said.append(text[at:end])
-        else:
-            if match.group("literal"):
-                word = _NON_SPACE.match(text, start)
-                end = word.end() if word is not None else end
-            if match.group(2) is None:
-                inner = _NAME_IN_VALUE.search(text, start + 1, end)
-                end = inner.start() if inner is not None else end
-            said.append(text[at:start] + "***")
+        end = text.find("\n", start)
+        end = len(text) if end < 0 else end
+        kept = "\r" if text[start:end].endswith("\r") else ""
+        said.append(text[at:start] + "***" + kept)
         at = end
     said.append(text[at:])
     return "".join(said)
@@ -261,34 +260,89 @@ MESSAGE_FIELDS = (
 )
 
 
+# How deep a child's report may nest: far past any litetune writes, and short of Python's own
+# recursion limit, so a deeper one is refused in one line (`ReportTooDeep`), not a traceback.
+REPORT_DEPTH = 64
+
+
+class ReportTooDeep(ValueError):
+    """A child's report nested deeper than `REPORT_DEPTH`: read as a report that does not read."""
+
+
+# What reading a child's JSON report can raise, for a caller that reads it as unreadable:
+# `ReportTooDeep` and `json.JSONDecodeError` are `ValueError`s, and `json.loads` raises
+# `RecursionError` on a deep enough document.
+UNREADABLE_REPORT = (OSError, UnicodeDecodeError, ValueError, RecursionError)
+
+
 def masked_messages(report: dict[str, Any]) -> dict[str, Any]:
     """`report` with every text under its `MESSAGE_FIELDS` `_masked_values`-ed, at any depth
     and in any shape a child gave it (a list of lines, a dict of causes), and with each dict
     nested in the rest read the same way. Every other value is as it was: a path such as
-    `~/hf_downloads/out.litertlm` is read as the path it is."""
+    `~/hf_downloads/out.litertlm` is read as the path it is. `ReportTooDeep` past
+    `REPORT_DEPTH`."""
+    return _masked_report(report, 0)
+
+
+def _deeper(depth: int) -> int:
+    if depth >= REPORT_DEPTH:
+        raise ReportTooDeep(f"the report nests deeper than {REPORT_DEPTH} levels")
+    return depth + 1
+
+
+def _masked_report(report: dict[str, Any], depth: int) -> dict[str, Any]:
+    depth = _deeper(depth)
     return {
-        key: _masked_words(value) if key in MESSAGE_FIELDS else _masked_nested(value)
+        key: _masked_words(value, depth) if key in MESSAGE_FIELDS else _masked_nested(value, depth)
         for key, value in report.items()
     }
 
 
-def _masked_words(value: Any) -> Any:
+# A dict key that names a credential (`password`, `api_key`, `hf_token`, `Authorization`):
+# its value is hidden whole, whatever its type, unless it is a count or a constant.
+_SECRET_KEY = re.compile(rf"(?i)[\w.-]{{0,40}}{_CREDENTIAL_WORD}s?")
+_CONSTANT = re.compile(r"-?\d+(?:\.\d+)?|true|false|null|None|True|False")
+
+
+def _counted_or_constant(value: Any) -> bool:
+    if value is None or isinstance(value, bool | int | float):
+        return True
+    return isinstance(value, str) and _CONSTANT.fullmatch(value) is not None
+
+
+def _masked_dict(value: dict[Any, Any], depth: int) -> dict[Any, Any]:
+    # Keys masked as text; two that come out the same keep both entries, numbered.
+    out: dict[Any, Any] = {}
+    for key, item in value.items():
+        secret = isinstance(key, str) and _SECRET_KEY.fullmatch(key) is not None
+        said = "***" if secret and not _counted_or_constant(item) else _masked_words(item, depth)
+        shown = _masked_words(key, depth)
+        name, n = shown, 2
+        while name in out:
+            name, n = f"{shown} ({n})", n + 1
+        out[name] = said
+    return out
+
+
+def _masked_words(value: Any, depth: int) -> Any:
     # A message, whatever its shape: every text in it masked, keys included.
     if isinstance(value, str):
         return _masked_values(value)
     if isinstance(value, dict):
-        return {_masked_words(k): _masked_words(v) for k, v in value.items()}
+        return _masked_dict(value, _deeper(depth))
     if isinstance(value, list | tuple):
-        return type(value)(_masked_words(v) for v in value)
+        depth = _deeper(depth)
+        return type(value)(_masked_words(v, depth) for v in value)
     return value
 
 
-def _masked_nested(value: Any) -> Any:
+def _masked_nested(value: Any, depth: int) -> Any:
     # Data, with the messages of the reports nested in it masked (`masked_messages`).
     if isinstance(value, dict):
-        return masked_messages(value)
+        return _masked_report(value, depth)
     if isinstance(value, list | tuple):
-        return type(value)(_masked_nested(v) for v in value)
+        depth = _deeper(depth)
+        return type(value)(_masked_nested(v, depth) for v in value)
     return value
 
 

@@ -637,7 +637,7 @@ def _run(
     try:
         loaded = json.loads((staging / RESULT_NAME).read_text(encoding="utf-8"))
         result.script = envs.masked_messages(loaded) if isinstance(loaded, dict) else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except envs.UNREADABLE_REPORT:
         result.script = {}
     if proc.returncode == REFUSED_EXIT and isinstance(result.script.get("training_refused"), str):
         _keep(folder, [LOG_NAME])

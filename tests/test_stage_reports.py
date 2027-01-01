@@ -10,8 +10,10 @@ import errno
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -169,7 +171,7 @@ def test_a_speech_tune_report_that_cannot_be_written_is_could_not_check(
 
 
 def test_the_reason_a_speech_tune_stopped_is_masked():
-    said = stt_tune._stopped(OSError("401 for token hf_abcdefgh12345678\nmore"))
+    said = stt_tune._stopped(OSError("401 for token hf_abcdefgh12345678ABCDEFGH12345678xy\nmore"))
     assert said.startswith("the run stopped before it finished (OSError: 401 for token ")
     assert "abcdefgh" not in said and "more" not in said
 
@@ -182,7 +184,9 @@ def test_a_speech_tune_that_raises_part_way_leaves_a_report_that_says_so(
     assert stt_split(tmp_path).outcome is Outcome.PASSED
 
     def boom(environ: Any) -> Any:
-        raise raised("the device probe broke\nwith hf_abcdefgh12345678 in its second line")
+        raise raised(
+            "the device probe broke\nwith hf_abcdefgh12345678ABCDEFGH12345678xy in its second line"
+        )
 
     monkeypatch.setattr(stt_tune.devices, "device_setting", boom)
     with pytest.raises(raised):
@@ -498,7 +502,7 @@ def _spec() -> dict[str, Any]:
 def test_a_towers_environment_that_cannot_be_provisioned_is_a_refusal(tmp_path, monkeypatch):
     def fail(self: envs.StageEnv, events: Any = None, force: bool = False) -> Path:
         raise RuntimeError(
-            "pip could not reach the index with token=hf_abcdefgh12345678\n"
+            "pip could not reach the index with token=hf_abcdefgh12345678ABCDEFGH12345678xy\n"
             "pip said, at length:\n  ERROR: 403 from the index"
         )
 
@@ -810,7 +814,7 @@ def test_an_adapter_script_that_fails_is_still_a_failed_check(tmp_path):
 # Every `_tail` masks what it shows
 # --------------------------------------------------------------------------------------------
 
-_SECRET = "hf_abcdefgh12345678"
+_SECRET = "hf_abcdefgh12345678ABCDEFGH12345678xy"
 
 
 def _modules_with_a_tail() -> list[Any]:
@@ -1011,7 +1015,7 @@ SECRETS = [
     ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpw"),
     ("Basic dXNlcjpwYXNzd29yZA", "dXNlcjpw"),
     ("Basic dXNlcjpwYXNz", "dXNlcjpw"),
-    (f"password={_X},token=hf_abcdefgh12345678", _X),
+    (f"password={_X},token=hf_abcdefgh12345678ABCDEFGH12345678xy", _X),
     (f"password='{_X} Bearer abcdef123456", _X),
     (f"token={_X};Authorization: x", _X),
     ("password=123456", "123456"),
@@ -1034,7 +1038,7 @@ SECRETS = [
     ("--token abc12345 --model x", "abc12345"),
     ("https://user:pw123456@host/x", "pw123456"),
     ("api_key='a1b2c3d4e5' next", "a1b2c3d4e5"),
-    ("downloading hf_abcdefgh12345678 now", "abcdefgh1234"),
+    ("downloading hf_abcdefgh12345678ABCDEFGH12345678xy now", "abcdefgh1234"),
 ]
 
 
@@ -1085,9 +1089,85 @@ def test_a_credential_name_inside_a_value_does_not_cut_it(text):
     assert said == text.split("=", 1)[0] + "=***", said
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "password=abc,api_key = s3cr3tVALUE9xyzQ",
+        "password=ab!MySecretToken:xyz",
+        "password=s3cr3tVALUEtoken:abc",
+        "password = s3cr3tVALUE9xyzQ",
+        "password : s3cr3tVALUE9xyzQ",
+        "secret:s3cr3tVALUE9xyzQ tail",
+        'password=abc,"api_key": "two words X9secret"',
+        "password=abc,(token= X9secret",
+    ],
+)
+def test_a_credential_masks_the_rest_of_its_line(text):
+    said = envs._masked_values(text)
+    name = re.match(r"\w+[ :=]*", text)
+    assert name is not None and said == text[: name.end()] + "***", said
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("password S3cretValue9xQ-password=Zq7wLmN2pRt8Kd", "password ***"),
+        ("the password is hunter2", "the password ***"),
+        ("tokens=S3cretValue9xQ-password=Zq7wLmN2pRt8Kd", "tokens=***"),
+        ("x password=\xa0S3cretValue9xQ", "x password=\xa0***"),
+        ("--password\xa0S3cretValue9xQ", "--password\xa0***"),
+        ("HF_TOKEN S3cretValue9xQ tail", "HF_TOKEN ***"),
+        ('"token" S3cretValue9xQ', '"token" ***'),
+        ("end_of_image_token without a token_str", "end_of_image_token without a token_str"),
+        ("token id 262144 is out of range", "token id 262144 is out of range"),
+    ],
+)
+def test_a_credential_s_name_and_a_space_take_its_value(text, shown):
+    assert envs._masked_values(text) == shown
+
+
+def test_a_line_of_counts_keeps_its_counts_and_masks_what_follows_them():
+    assert envs._masked_values("max_tokens=512, token=None, ok") == "max_tokens=512, token=None, ok"
+    said = envs._masked_values("max_tokens=512, password=X9secret, loss=1\nnext line")
+    assert said == "max_tokens=512, password=***\nnext line", said
+
+
+@pytest.mark.parametrize("unit", ["password=x,", "max_tokens=1,"])
+def test_a_64_kib_line_is_masked_in_linear_time(unit):
+    import time
+
+    def best(text: str) -> float:
+        # The best of three, so a busy machine does not read as quadratic work.
+        times = []
+        for _ in range(3):
+            began = time.perf_counter()
+            envs._masked_values(text)
+            times.append(time.perf_counter() - began)
+        return min(times)
+
+    line = unit * (64 * 1024 // len(unit))
+    once, eight = best(line), best(line * 8)
+    # Eight times the text: about eight times the time; quadratic work would take sixty-four.
+    assert eight < max(24 * once, 0.1), (once, eight)
+
+
 def test_a_towers_warning_masks_neighbouring_credentials():
     said = envs.masked_tail("password=abc,api_key= s3cr3tVALUE9xyzQ", 400)
     assert "s3cr3tVALUE9xyzQ" not in said and "abc" not in said, said
+
+
+@pytest.mark.parametrize(
+    "path", ["/Users/u/hf_downloads/out.litertlm", "/data/hf_modelcache1/x", "hf_checkpoints/a"]
+)
+def test_a_folder_named_hf_something_is_not_a_token(path):
+    assert envs._masked_values(f"wrote {path}") == f"wrote {path}"
+    assert envs.masked_tail(f"wrote {path}", 400) == f"wrote {path}"
+
+
+def test_a_hugging_face_token_anywhere_is_masked():
+    token = "hf_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z"  # 34 characters, as Hugging Face writes
+    said = envs._masked_values(f"GET /api/models with {token} failed")
+    assert token[3:] not in said and said == "GET /api/models with hf_*** failed", said
 
 
 @pytest.mark.parametrize(("text", "secret"), SECRETS)
@@ -1106,7 +1186,7 @@ _SHAPES = {
 
 @pytest.mark.parametrize("shape", _SHAPES)
 def test_a_towers_reason_from_its_child_is_masked(tmp_path, monkeypatch, shape):
-    said = "download failed\nAuthorization: Bearer hf_abcdefgh12345678"
+    said = "download failed\nAuthorization: Bearer hf_abcdefgh12345678ABCDEFGH12345678xy"
     monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
     monkeypatch.setattr(
         envs.StageEnv, "run", _answers(json.dumps({"reason": _SHAPES[shape](said)}))
@@ -1376,6 +1456,76 @@ def test_an_unheld_run_still_claims_an_empty_folder(tmp_path, monkeypatch, kind)
     assert owned._HELD == {}
 
 
+def _marker_after_hold(monkeypatch: pytest.MonkeyPatch, plant: Callable[[Path], None]) -> None:
+    # Another process's marker lands exactly between this run's `hold` and its `_claim`.
+    real = owned.hold
+
+    def hold(root: Path) -> str | None:
+        said = real(root)
+        plant(Path(root))
+        return said
+
+    monkeypatch.setattr(owned, "hold", hold)
+
+
+@pytest.mark.parametrize("kind", _UNLOCKABLE)
+def test_an_unheld_tune_never_takes_a_marker_that_came_after_its_check(tmp_path, monkeypatch, kind):
+    _unlockable(kind, tmp_path, monkeypatch)
+    out = tmp_path / "t"
+    _marker_after_hold(monkeypatch, lambda root: owned.write_marker(root, "a" * 32))
+    second, why = owned.claim(out, ["tune.json"])
+    assert second is None, "B took A's run id"
+    assert why is not None and "LITETUNE_CACHE_DIR" in why, why
+
+
+@pytest.mark.parametrize("kind", _UNLOCKABLE)
+def test_an_unheld_prepare_never_takes_a_record_that_came_after_its_check(
+    tmp_path, monkeypatch, kind
+):
+    _unlockable(kind, tmp_path, monkeypatch)
+    out = tmp_path / "p"
+
+    def plant(root: Path) -> None:
+        root.mkdir(exist_ok=True)
+        (root / "litetune-prepare.json").write_text('{"files": {}}', encoding="utf-8")
+
+    _marker_after_hold(monkeypatch, plant)
+    with pytest.raises(owned.FolderInUse, match="LITETUNE_CACHE_DIR"):
+        owned.OwnedFolder.claim(out, "litetune-prepare.json", files=("split.json",))
+
+
+@pytest.mark.parametrize("kind", _UNLOCKABLE)
+def test_an_unheld_prepare_s_record_is_created_only_where_there_is_none(
+    tmp_path, monkeypatch, kind
+):
+    # B claims the empty folder; A's record lands before B's first install: B installs nothing.
+    _unlockable(kind, tmp_path, monkeypatch)
+    out = tmp_path / "p"
+    folder = owned.OwnedFolder.claim(out, "litetune-prepare.json", files=("split.json",))
+    (folder.stage() / "split.json").write_text("b", encoding="utf-8")
+    out.mkdir(exist_ok=True)
+    first = '{"files": {}, "written_by": "A"}'
+    (out / "litetune-prepare.json").write_text(first, encoding="utf-8")
+    with pytest.raises(owned.InstallError, match="another litetune run claimed"):
+        folder.install(["split.json"])
+    assert (out / "litetune-prepare.json").read_text(encoding="utf-8") == first
+    assert not (out / "split.json").exists()
+
+
+def test_a_resume_refused_for_a_read_only_cache_goes_on_with_a_writable_one(tmp_path, monkeypatch):
+    _unlockable("cache-read-only", tmp_path, monkeypatch)
+    out = tmp_path / "t"
+    first, why = owned.claim(out, ["tune.json"])
+    assert first is not None, why
+    owned.write_marker(out, first)
+    owned.release_all()
+    refused, why = owned.claim(out, ["tune.json"], resume=True)
+    assert refused is None and why is not None and "LITETUNE_CACHE_DIR" in why
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    resumed, why = owned.claim(out, ["tune.json"], resume=True)
+    assert resumed == first, why
+
+
 def test_a_resumed_run_s_marker_is_not_rewritten(tmp_path):
     out = tmp_path / "t"
     owned.write_marker(out, "first")
@@ -1392,7 +1542,7 @@ def test_a_long_line_of_token_counts_is_read_in_one_pass():
     line = ",".join(['{"eos_token":2,"loss":0.5}'] * 5000)
     assert envs._masked_values(line) == line
     said = envs._masked_values(line + ',{"password":"X9secret"}')
-    assert said == line + ',{"password":***}'
+    assert said == line + ',{"password":***'
 
 
 # --------------------------------------------------------------------------------------------
@@ -1432,6 +1582,51 @@ def test_a_child_s_words_are_masked_in_every_shape_and_at_every_depth():
     assert read["refused"] == ["Authorization: ***", ("token=***", 2)]
     assert read["graphs"]["int4"]["path"] == "/u/token=abc12345x/a.onnx"
     assert read["files"] == ["/u/token=abc12345x/model.tflite"]
+
+
+@pytest.mark.parametrize(
+    ("report", "shown"),
+    [
+        ({"refused": {"password": "s3cr3tVALUE9xyzQ"}}, {"password": "***"}),
+        ({"refused": {"password": ["a", "b"]}}, {"password": "***"}),
+        ({"refused": {"api_key": {"v": "s3cr3tVALUE9xyzQ"}}}, {"api_key": "***"}),
+        ({"refused": {"max_tokens": 512, "token": None}}, {"max_tokens": 512, "token": None}),
+        (
+            {"refused": {"password=abc": "timeout", "password=def": "permission denied"}},
+            {"password=***": "timeout", "password=*** (2)": "permission denied"},
+        ),
+    ],
+)
+def test_a_secret_s_name_as_a_key_hides_its_value(report, shown):
+    assert envs.masked_messages(report)["refused"] == shown
+
+
+def _nested(depth: int) -> dict[str, Any]:
+    report: dict[str, Any] = {"reason": "token=abc12345x"}
+    for _ in range(depth):
+        report = {"reason": [report]}
+    return report
+
+
+def test_a_report_nested_past_the_limit_is_refused_not_a_traceback():
+    envs.masked_messages(_nested(envs.REPORT_DEPTH // 3))
+    with pytest.raises(envs.ReportTooDeep):
+        envs.masked_messages(_nested(500))
+
+
+def test_a_towers_report_nested_500_deep_is_refused_in_one_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
+    monkeypatch.setattr(envs.StageEnv, "run", _answers(json.dumps(_nested(500))))
+    with pytest.raises(towers.TowersError, match="deeper than") as got:
+        _drop(tmp_path)
+    assert "\n" not in str(got.value) and "abc12345x" not in str(got.value)
+
+
+def test_a_speech_tune_report_nested_500_deep_reads_as_no_report(toolchain, tmp_path):
+    toolchain.returncode = stt_tune.REFUSED_EXIT
+    toolchain.answer = lambda s, spec: _nested(500)
+    shown = json.dumps(stt_run(tmp_path).as_dict())
+    assert "abc12345x" not in shown
 
 
 @pytest.mark.parametrize("field", ["refused", "not_written", "qat_not_written"])

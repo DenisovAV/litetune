@@ -307,6 +307,41 @@ def _said(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+class ClaimedElsewhere(OSError):
+    """A folder claimed without its lock whose record another run created first."""
+
+
+def create_new(root: Path, path: Path, data: bytes) -> bool:
+    """`data` as `path`, only where nothing is there: False when something is. Written beside
+    and hard-linked into place, so a run killed while writing leaves nothing; created with
+    `O_EXCL` where a disk has no hard links."""
+    handle, temporary = tempfile.mkstemp(dir=str(Path(path).parent), prefix=".litetune-")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            pass
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return True
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+
+
 class InstallError(OSError):
     """A move into place failed part way: `installed` were moved, `missing` were not."""
 
@@ -417,6 +452,9 @@ class OwnedRecord:
         self.dirs: list[str] = []
         self.run_id: str | None = None
         self.written_by: str | None = None
+        # Set for a folder claimed without its lock (`hold`): the first write creates the
+        # record only where there is none, so a second such run into the same folder fails.
+        self.create_only = False
 
     @property
     def path(self) -> Path:
@@ -555,8 +593,20 @@ class OwnedRecord:
         return body
 
     def write(self) -> None:
-        """The record, through `write_owned`: a new file renamed over the old one."""
-        write_owned(self.root, self.path, json.dumps(self.as_dict(), indent=1).encode("utf-8"))
+        """The record, through `write_owned`: a new file renamed over the old one; or, the first
+        time for a folder claimed without its lock (`create_only`), created where there is none."""
+        data = json.dumps(self.as_dict(), indent=1).encode("utf-8")
+        if self.create_only:
+            make_owned_dir(self.root, self.root)
+            check_owned(self.root, self.path)
+            if not create_new(self.root, self.path, data):
+                raise ClaimedElsewhere(
+                    f"another litetune run claimed {self.root} while this one ran; pass a new "
+                    "--output-dir"
+                )
+            self.create_only = False
+            return
+        write_owned(self.root, self.path, data)
 
 
 # ---------------------------------------------------------------------------
@@ -657,9 +707,9 @@ class OwnedFolder:
             return "/".join(parts[:-1]) in folders
 
         root = output_root(root)
-        hold(root, marker)
+        unheld = hold(root)
         try:
-            return cls._claim(root, marker, files, folders, accepts)
+            return cls._claim(root, marker, files, folders, accepts, unheld)
         except BaseException:
             release(root)
             raise
@@ -672,15 +722,20 @@ class OwnedFolder:
         files: tuple[str, ...],
         folders: tuple[str, ...],
         accepts: Callable[[str], bool],
+        unheld: str | None = None,
     ) -> OwnedFolder:
         if root.is_symlink() or (os.path.lexists(root) and not real_folder(root)):
             raise RecordRefused(f"{root} exists and is not a folder; name a new or empty folder")
         empty = cls(record=OwnedRecord(root, marker, accepts), files=files, folders=folders)
+        # Without the lock, only a record this run creates makes the folder its own.
+        empty.record.create_only = unheld is not None
         if not real_folder(root):
             return empty
         held = sorted(entry.name for entry in root.iterdir())
         if not held:
             return empty
+        if unheld is not None and os.path.lexists(root / marker):
+            raise FolderInUse(unheld_refusal(root, unheld))
         if not regular_file(root / marker):
             more = f" and {len(held) - 5} more" if len(held) > 5 else ""
             raise RecordRefused(
@@ -1054,6 +1109,7 @@ def _claim(
     names: Sequence[str],
     resume: bool = False,
     also: Callable[[str], Callable[[Path], bool]] | None = None,
+    unheld: str | None = None,
 ) -> tuple[str | None, str | None]:
     """The run id `out` is this run's under, and `None`; or `None` and why not.
 
@@ -1068,6 +1124,10 @@ def _claim(
             return None, f"{out} is not a directory"
         entries = sorted(out.iterdir()) if out.is_dir() else []
         if os.path.lexists(marker):
+            if unheld is not None:
+                # Without the lock, another run's id is never taken: only a marker this run
+                # creates (`write_marker`, exclusively) makes the folder its own.
+                return None, unheld_refusal(out, unheld)
             if not regular_file(marker):
                 return None, f"{marker} is not a file litetune wrote"
             try:
@@ -1116,10 +1176,10 @@ def claim(
     a second process that claims it while this one runs is refused, whether or not this one
     has written its marker yet."""
     try:
-        hold(out)
+        unheld = hold(out)
     except FolderInUse as exc:
         return None, str(exc)
-    run_id, why = _claim(out, names, resume, also)
+    run_id, why = _claim(out, names, resume, also, unheld)
     if run_id is None:
         release(out)
     return run_id, why
@@ -1193,28 +1253,26 @@ def _try_lock(fd: int) -> bool | OSError:
     return True
 
 
-def hold(root: Path, marker: str = MARKER) -> None:
-    """Hold `root` for this process; `FolderInUse` when another process holds it. When it
-    cannot be held at all -- a lock file that cannot be made (a read-only cache folder), or
-    a lock the disk cannot give -- the run goes on unheld into a folder with no run's
-    `marker` in it yet, and one with a marker is refused: the run that wrote it may still be
-    writing there, and nothing else tells."""
+def hold(root: Path) -> str | None:
+    """Hold `root` for this process: None when it does (or did already); `FolderInUse` when
+    another process holds it. When it cannot be held at all -- a lock file that cannot be made
+    (a read-only cache folder), or a lock the disk cannot give -- why, and the run goes on
+    unheld: its claim then takes only a folder it creates the record of itself, exclusively,
+    and refuses one another run has marked (`unheld_refusal`), whenever that marker came."""
     key = _lock_key(root)
     if key in _HELD:
-        return
+        return None
     name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32] + ".lock"
     try:
         folder = _lock_dir()
         folder.mkdir(parents=True, exist_ok=True)
         fd = os.open(folder / name, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError as exc:
-        _unheld(root, marker, "the lock file could not be made", exc)
-        return
+        return f"the lock file could not be made in {_lock_dir()} ({exc.strerror or exc})"
     locked = _try_lock(fd)
     if isinstance(locked, OSError):
         os.close(fd)
-        _unheld(root, marker, "the lock could not be taken", locked)
-        return
+        return f"the lock could not be taken in {_lock_dir()} ({locked.strerror or locked})"
     if not locked:
         os.close(fd)
         raise FolderInUse(
@@ -1222,17 +1280,16 @@ def hold(root: Path, marker: str = MARKER) -> None:
             "end, or pass a new --output-dir"
         )
     _HELD[key] = fd
+    return None
 
 
-def _unheld(root: Path, marker: str, what: str, exc: OSError) -> None:
-    # `hold` without a lock: a folder another run marked is refused, an unmarked one is not.
-    if os.path.lexists(Path(root) / marker):
-        raise FolderInUse(
-            f"{root} holds an earlier run's record, and whether that run is still writing "
-            f"there cannot be told: {what} in {_lock_dir()} ({exc.strerror or exc}). Set "
-            "LITETUNE_CACHE_DIR to a folder on a disk that can lock files, or pass a new "
-            "--output-dir"
-        )
+def unheld_refusal(root: Path, why: str) -> str:
+    """Why a run that could not hold `root` (`hold`) leaves a folder another run marked."""
+    return (
+        f"{root} holds an earlier run's record, and whether that run is still writing there "
+        f"cannot be told: {why}. Set LITETUNE_CACHE_DIR to a folder litetune can write in, on "
+        "a disk that can lock files, or pass a new --output-dir"
+    )
 
 
 def release(root: Path) -> None:

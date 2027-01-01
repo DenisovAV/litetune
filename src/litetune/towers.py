@@ -1463,7 +1463,7 @@ def _rebuild(
             raise TowersError("the rebuild script exited 0 without writing its report")
         try:
             report: dict[str, Any] = json.loads(result.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
+        except envs.UNREADABLE_REPORT as exc:
             raise TowersError(
                 f"the rebuild script's report {result.name} could not be read: {exc}; "
                 "nothing was written"
@@ -1472,7 +1472,13 @@ def _rebuild(
             raise TowersError(
                 f"the rebuild script's report {result.name} is not an object; nothing was written"
             )
-        report = envs.masked_messages(report)
+        try:
+            report = envs.masked_messages(report)
+        except envs.ReportTooDeep as exc:
+            raise TowersError(
+                f"the rebuild script's report {result.name} could not be read: {exc}; "
+                "nothing was written"
+            ) from None
         rebuilt = report.get("rebuilt")
         reason = report.get("reason")
         if reason and not isinstance(reason, str):

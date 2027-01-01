@@ -343,7 +343,7 @@ def test_a_provision_whose_files_are_missing_quotes_what_the_build_said(monkeypa
         "Authorization: Bearer abcdefgh12345678",
         "HF_TOKEN=abcdefgh12345678",
         '{"token": "abcdefgh12345678"}',
-        "fetching with hf_abcdefgh12345678 failed",
+        "fetching with hf_abcdefgh12345678ABCDEFGH12345678xy failed",
         "basic abcdefgh12345678",
         "api_key: 'abcdefgh12345678'",
         "fetching https://user:abcdefgh12345678@index.example/simple failed",
