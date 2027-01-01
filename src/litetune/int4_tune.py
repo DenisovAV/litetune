@@ -391,7 +391,9 @@ def _run(
         return int4_gptq.unfinished(f"the tuning step could not be started: {exc}", source)
     stderr = proc.stderr or ""
     if proc.returncode != 0 or not result.is_file():
-        logger.warning("the tuning step failed:\n%s", stderr[-2000:])
+        logger.warning(
+            "the tuning step failed:\n%s", envs.masked_tail(stderr, int4_gptq.STDERR_QUOTED)
+        )
         how = (
             f"was killed by signal {-proc.returncode}"
             if proc.returncode < 0
@@ -400,7 +402,8 @@ def _run(
         weights = int4_gptq.unfinished(
             f"the tuning step {how}: {int4_gptq.failure_line(stderr)}", source
         )
-        weights.returncode, weights.stderr_tail = proc.returncode, stderr[-2000:]
+        weights.returncode = proc.returncode
+        weights.stderr_tail = envs.masked_tail(stderr, int4_gptq.STDERR_QUOTED)
         return weights
     try:
         said = json.loads(result.read_text(encoding="utf-8"))

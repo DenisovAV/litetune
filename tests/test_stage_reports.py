@@ -1136,19 +1136,12 @@ def test_a_line_of_counts_keeps_its_counts_and_masks_what_follows_them():
 def test_a_64_kib_line_is_masked_in_linear_time(unit):
     import time
 
-    def best(text: str) -> float:
-        # The best of three, so a busy machine does not read as quadratic work.
-        times = []
-        for _ in range(3):
-            began = time.perf_counter()
-            envs._masked_values(text)
-            times.append(time.perf_counter() - began)
-        return min(times)
-
-    line = unit * (64 * 1024 // len(unit))
-    once, eight = best(line), best(line * 8)
-    # Eight times the text: about eight times the time; quadratic work would take sixty-four.
-    assert eight < max(24 * once, 0.1), (once, eight)
+    # 512 KiB of one line: linear work takes a fraction of a second, quadratic work on it
+    # (each value read to the end of the line again) minutes. 5 s holds on a busy machine.
+    line = unit * (512 * 1024 // len(unit))
+    began = time.perf_counter()
+    envs._masked_values(line)
+    assert time.perf_counter() - began < 5
 
 
 def test_a_towers_warning_masks_neighbouring_credentials():
@@ -1742,3 +1735,83 @@ def test_a_language_tune_report_written_but_not_recorded_says_it_was_written(
     assert "staging" not in out + err
     loud = [r for r in caplog.records if r.levelno >= 20]
     assert not any(r.exc_info for r in loud)
+
+
+# --------------------------------------------------------------------------------------------
+# What the int4 steps quote of a child's stderr is masked (#269's general text, GPTQ, ONNX)
+# --------------------------------------------------------------------------------------------
+
+_TOKEN_34 = "hf_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z"
+_TRACEBACK = (
+    "Traceback (most recent call last):\n"
+    '  File "/w/step.py", line 12, in main\n'
+    "    load()\n"
+    f"OSError: 401 for token={_TOKEN_34}\n"
+)
+
+
+class _FailingEnv:
+    def __init__(self, stderr: str) -> None:
+        self.stderr = stderr
+
+    def run(self, argv, timeout=None, env=None):
+        return subprocess.CompletedProcess(argv, 1, "", self.stderr)
+
+
+@pytest.mark.parametrize("stderr", [_TRACEBACK, f"fetching with {_TOKEN_34} failed\n"])
+def test_the_int4_steps_mask_the_line_they_quote(stderr):
+    from litetune import int4_gptq
+
+    for said in (int4_gptq._last_line(stderr), int4_gptq.failure_line(stderr)):
+        assert _TOKEN_34[3:] not in said and "***" in said, said
+
+
+def test_a_general_text_build_s_failure_is_masked(tmp_path):
+    from litetune import general_text
+
+    path, why = general_text._build(
+        _FailingEnv(f"fetching with {_TOKEN_34} failed\n"), tmp_path, tmp_path / "rows"
+    )
+    assert path is None and _TOKEN_34[3:] not in why and "***" in why, why
+
+
+def test_a_gptq_step_s_failure_and_its_stderr_tail_are_masked(tmp_path, caplog):
+    from litetune import int4_gptq
+
+    source = int4_gptq.CalibrationSource(None, None, "none")
+    weights = int4_gptq._run(
+        _FailingEnv(_TRACEBACK),
+        tmp_path / "s.py",
+        tmp_path / "spec.json",
+        tmp_path / "result.json",
+        tmp_path,
+        source,
+        None,
+        None,
+    )
+    shown = json.dumps(weights.as_dict()) + caplog.text
+    assert _TOKEN_34[3:] not in shown, shown
+    assert "OSError: 401 for token=***" in shown
+
+
+def test_an_int4_tuning_step_s_failure_and_its_stderr_tail_are_masked(tmp_path, caplog):
+    from litetune import int4_gptq, int4_tune
+
+    gptq = int4_gptq.unfinished("x", int4_gptq.CalibrationSource(None, None, "none"))
+    weights = int4_tune._run(
+        _FailingEnv(_TRACEBACK),
+        tmp_path / "s.py",
+        tmp_path / "spec.json",
+        tmp_path / "result.json",
+        tmp_path,
+        gptq,
+        None,
+    )
+    shown = json.dumps(weights.as_dict()) + caplog.text
+    assert _TOKEN_34[3:] not in shown, shown
+    assert "OSError: 401 for token=***" in shown
+
+
+def test_a_later_token_name_on_the_line_is_read_after_one_without_a_value():
+    said = envs._masked_values("token id 5, HF_TOKEN abcdEF12345678 tail")
+    assert said == "token id 5, HF_TOKEN ***", said

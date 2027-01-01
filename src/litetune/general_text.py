@@ -231,7 +231,8 @@ def _build(env: envs.StageEnv, work: Path, path: Path) -> tuple[Path | None, str
     if proc.returncode != 0 or not partial.is_file():
         tail = (proc.stderr or "").strip().splitlines()[-1:] or ["no stderr"]
         return _without(
-            f"the general-text calibration rows were not built (exit {proc.returncode}): {tail[0]}"
+            f"the general-text calibration rows were not built (exit {proc.returncode}): "
+            f"{envs.masked_tail(tail[0], 2000)}"
         )
     try:
         got = _sha256(partial)

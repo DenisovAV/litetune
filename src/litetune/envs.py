@@ -203,18 +203,31 @@ def _masked_values(text: str) -> str:
     text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
     text = _AUTHORIZATION_VALUE.sub(lambda m: f"{m.group(1)}***", text)
     text = _SCHEME_VALUE.sub(_scheme_value, text)
-    text = _BARE_TOKEN.sub(_bare_token, text)
+    text = _bare_tokens_masked(text)
     return _values_masked(text)
 
 
 # A token's name and a space (`token X`, `HF_TOKEN X`, `"token" X`): masked, with the rest of the
 # line, when X looks like a value, so "token id 262144 is out of range", "12 tokens of 30 s" and
 # "end_of_image_token without a token_str" are quoted as they are.
-_BARE_TOKEN = re.compile(r"""(?im)(?<![\w-])(["']?[\w-]{0,40}tokens?["']?[^\S\r\n]+)(\S+).*$""")
+_BARE_TOKEN = re.compile(r"""(?im)(?<![\w-])(["']?[\w-]{0,40}tokens?["']?[^\S\r\n]+)(\S+)""")
 
 
-def _bare_token(match: re.Match[str]) -> str:
-    return f"{match.group(1)}***" if _value_like(match.group(2)) else match.group(0)
+def _bare_tokens_masked(text: str) -> str:
+    # One pass: after a word that is not a value the scan goes on right after the name, so a
+    # later name on the same line (`token id 5, HF_TOKEN X`) is read too.
+    said: list[str] = []
+    at = 0
+    while (match := _BARE_TOKEN.search(text, at)) is not None:
+        said.append(text[at : match.end(1)])
+        at = match.end(1)
+        if _value_like(match.group(2)):
+            end = text.find("\n", at)
+            end = len(text) if end < 0 else end
+            said.append("***" + ("\r" if text[at:end].endswith("\r") else ""))
+            at = end
+    said.append(text[at:])
+    return "".join(said)
 
 
 # A token name's value that is a count or a constant, not a secret (`"eos_token":2`,

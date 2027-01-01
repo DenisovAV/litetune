@@ -969,8 +969,14 @@ def timed_out(timeout: int) -> str:
     )
 
 
+# How much of a child's stderr a failure quotes or records (`envs.masked_tail`).
+STDERR_QUOTED = 2000
+
+
 def _last_line(text: str) -> str:
-    return next((ln for ln in reversed(text.splitlines()) if ln.strip()), "no stderr")
+    """The last line a step printed, its credentials masked (`envs.masked_tail`)."""
+    line = next((ln for ln in reversed(text.splitlines()) if ln.strip()), "no stderr")
+    return envs.masked_tail(line, STDERR_QUOTED)
 
 
 # A frame of a Python traceback: `  File "<path>", line <n>, in <function>`.
@@ -982,7 +988,7 @@ def failure_line(stderr: str) -> str:
     exception and the frame that raised it, named by file without its directory (this
     machine's), line and function -- the exception alone does not find the line, and the
     work directory the traceback was written in may be removed before anyone reads it. Without
-    a traceback, the last line of `stderr` (`_last_line`)."""
+    a traceback, the last line of `stderr` (`_last_line`). Masked (`envs.masked_tail`)."""
     lines = stderr.splitlines()
     last_frame = next((i for i in range(len(lines) - 1, -1, -1) if _FRAME.match(lines[i])), None)
     if last_frame is None:
@@ -996,7 +1002,8 @@ def failure_line(stderr: str) -> str:
     if raised is None:
         return _last_line(stderr)
     where = re.split(r"[\\/]", frame["path"])[-1]
-    return f"{raised} ({where} line {frame['line']}, in {frame['function']})"
+    said = f"{raised} ({where} line {frame['line']}, in {frame['function']})"
+    return envs.masked_tail(said, STDERR_QUOTED)
 
 
 # What a process out of memory or disk says (lower case): Python's `MemoryError`, torch's CPU
@@ -1558,7 +1565,7 @@ def _run(
         return unfinished(f"the GPTQ step could not be started: {exc}", source)
     stderr = proc.stderr or ""
     if proc.returncode != 0 or not result.is_file():
-        logger.warning("the GPTQ step failed:\n%s", stderr[-2000:])
+        logger.warning("the GPTQ step failed:\n%s", envs.masked_tail(stderr, STDERR_QUOTED))
         how = (
             f"was killed by signal {-proc.returncode}"
             if proc.returncode < 0
@@ -1566,7 +1573,7 @@ def _run(
         )
         weights = unfinished(f"the GPTQ step {how}: {failure_line(stderr)}", source)
         weights.returncode = proc.returncode
-        weights.stderr_tail = stderr[-2000:]
+        weights.stderr_tail = envs.masked_tail(stderr, STDERR_QUOTED)
         return weights
     try:
         report = json.loads(result.read_text(encoding="utf-8"))
