@@ -386,10 +386,39 @@ class Contract:
                 WireConvention(data["wire_convention"]) if data.get("wire_convention") else None
             ),
             notes=data.get("notes") or (),
-            decision=data.get("decision"),
+            decision=_with_decision_calls(data.get("decision")),
             structured_output=data.get("structured_output"),
             video=data.get("video"),
         )
+
+
+def _decision_calls(payload: Mapping[str, Any]) -> dict[str, str]:
+    """The Dart an app runs the decision with, by its keys in the contract.
+
+    `create_decider` is the key litetune 0.13.3 wrote, for every decision. It stays
+    where the call is `createDecider`, for a reader of that contract.
+    """
+    call = dart_call(dict(payload))
+    if payload.get("method") == METHOD_FRESH_ENGINE:
+        return {"dart": call}
+    return {"dart": call, "create_decider": call}
+
+
+def _with_decision_calls(decision: Any) -> Any:
+    """A contract's decision, its calls written from the payload where it records no `dart`.
+
+    litetune 0.13.3 wrote `create_decider` alone, without the question, and wrote it
+    for a `fresh_engine` decision too.
+    """
+    if not isinstance(decision, Mapping) or "create_decider" not in decision or "dart" in decision:
+        return decision
+    kept = {key: value for key, value in decision.items() if key != "create_decider"}
+    try:
+        return {**kept, **_decision_calls(kept["payload"])}
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ContractError(
+            f"contract.decision.payload is not a decision litetune wrote: {exc!r}"
+        ) from exc
 
 
 # -- a model trained on video -----------------------------------------------------------------
@@ -1733,7 +1762,7 @@ def _write_decision_section(request: BundleRequest, copied: Path, events: EventS
         # Of the section's bytes in the file, in the order verify wrote the keys;
         # `payload` above is the same object, written sorted with the contract.
         "section_sha256": hash_bytes(data),
-        "dart": dart_call(payload),
+        **_decision_calls(payload),
     }
     report = written.report
     return Check.passed(

@@ -510,11 +510,22 @@ def test_the_call_in_the_docs_is_the_one_printed_for_the_question_beside_it():
     )
     shown = re.search(r"final decider = await model\.createDecider\(.*?\n  \);", page, re.S).group()
 
-    def one_line(code):
-        code = re.sub(r", description: '[^']*'", "", code)
-        return re.sub(r",(?=[\])])", "", re.sub(r"\s+", "", code))
+    printed = dart_call(question)
+    for option in question["options"]:
+        if "description" in option:
+            literal = dart_string(option["id"])
+            described = f"{literal}, description: {dart_string(option['description'])}"
+            assert printed.count(f"({literal})") == 1
+            printed = printed.replace(f"({literal})", f"({described})")
 
-    assert one_line(shown) == one_line(dart_call(question))
+    def laid_out(code):
+        """The code without its layout, and every string literal as written."""
+        literal = r"('(?:[^'\\]|\\.)*')"
+        between = [re.sub(r"\s+", "", part) for part in re.split(literal, code)[::2]]
+        joined = "'".join(between)
+        return re.sub(r",(?=[\])])", "", joined), re.findall(literal, code)
+
+    assert laid_out(shown) == laid_out(printed)
 
 
 @pytest.mark.parametrize(
@@ -572,6 +583,7 @@ def test_a_decision_bundle_carries_the_section_in_its_copy_and_says_how_to_call_
     assert contract["decision"]["section"] == SECTION_NAME
     assert contract["decision"]["payload"] == PAYLOAD
     assert contract["decision"]["dart"] == dart_call(PAYLOAD)
+    assert contract["decision"]["create_decider"] == dart_call(PAYLOAD)
     assert contract["declarations_sha256"] is None
     assert not (tmp_path / "bundle" / "declarations.json").exists()
     report = json.loads((tmp_path / "bundle" / "report.json").read_text())
@@ -733,8 +745,55 @@ def test_a_bundle_scored_on_fresh_engines_says_how_to_have_the_model_answer(
     assert report["use"] == {"dart": call}
     contract = json.loads((tmp_path / "bundle" / "contract.json").read_text())
     assert contract["decision"]["dart"] == call
+    assert "create_decider" not in contract["decision"]
     assert "scores each option" not in contract["prompt_mode_meaning"]
     assert "decision.dart" in contract["prompt_mode_meaning"]
+
+
+def contract_0133(payload):
+    """A contract as litetune 0.13.3 wrote it: one call, `create_decider`, for every method."""
+    return {
+        "schema": "litetune.contract/1",
+        "prompt_mode": "runtime_rendered",
+        "established_against": {"litert-lm": "0.21.0"},
+        "base_model": "google/gemma-3-270m-it",
+        "base_model_revision": "ac82b4e8",
+        "decision": {
+            "section": SECTION_NAME,
+            "payload": payload,
+            "section_sha256": "sha256:" + "0" * 64,
+            "create_decider": "final decider = await model.createDecider(\n"
+            "  options: [DeciderOption('joy'), DeciderOption('anger')],\n);",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("method", "keys"),
+    [("rewind", ["dart", "create_decider"]), ("fresh_engine", ["dart"])],
+)
+def test_a_contract_of_0_13_3_is_read_with_the_calls_its_payload_gives(method, keys):
+    from litetune.bundle import Contract
+
+    payload = {**PAYLOAD, "method": method}
+    old = contract_0133(payload)
+    read = Contract.read(old).as_dict()
+
+    assert {k: v for k, v in read["decision"].items() if k not in old["decision"]} == {
+        "dart": dart_call(payload)
+    }
+    assert [k for k in ("dart", "create_decider") if k in read["decision"]] == keys
+    assert all(read["decision"][k] == dart_call(payload) for k in keys)
+    assert ("decision.dart" in read["prompt_mode_meaning"]) == (method == "fresh_engine")
+    assert Contract.read(read).as_dict() == read
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"method": "fresh_engine"}])
+def test_an_old_contract_without_a_decision_in_it_is_refused_by_name(payload):
+    from litetune.bundle import Contract, ContractError
+
+    with pytest.raises(ContractError, match=r"contract\.decision\.payload"):
+        Contract.read(contract_0133(payload))
 
 
 def test_the_cli_refuses_declarations_beside_a_decision_manifest(toy, tmp_path, capsys):

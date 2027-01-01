@@ -355,6 +355,10 @@ class DecisionError(ValueError):
 # of the prompt that splits lines this way would see another option.
 _LINE_BREAKS = frozenset("\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 
+# The byte-order mark: Dart's `String.trim()` takes it off (sdk/lib/core/string.dart)
+# and Python's `str.strip()` does not.
+_BYTE_ORDER_MARK = "\ufeff"
+
 
 def _id_text(value: object, what: str, where: str) -> str:
     """An option id: one line of text, and no ': ' in it.
@@ -404,6 +408,11 @@ def _line_text(value: object, what: str, where: str) -> str:
         raise DecisionError(
             f"{where}: {what} {value!r} starts or ends with whitespace. It is written into the "
             "prompt as given, and an application listing it trimmed would send another prompt"
+        )
+    if value.startswith(_BYTE_ORDER_MARK) or value.endswith(_BYTE_ORDER_MARK):
+        raise DecisionError(
+            f"{where}: {what} {value!r} starts or ends with U+FEFF, a byte-order mark, which an "
+            "application written in Dart trims off; remove it"
         )
     marker = control_text_in(value)
     if marker is not None:
