@@ -6848,7 +6848,8 @@ string 0.13.0).
   as micro-batches of one row, bfloat16, seed 0, the towers and token embeddings frozen.
 - **Converts.** `.litertlm` fp32 is `none`, fp16 `weight_only_wf16_afp32`, int8
   `dynamic_wi8_afp32`; int4 is GPTQ on 256 training rows with their pictures or clips, exported
-  at `dynamic_wi4b32_afp32`. ONNX folders are built by mobius; fp16 is the CUDA folder.
+  at `dynamic_wi4b32_afp32`. The vision and audio encoders are int8 in every `.litertlm`, fp32 and
+  fp16 included. ONNX folders are built by mobius; fp16 is the CUDA folder.
 - **The cost.** Positive means the converted file scored below the float reference on the same
   300 rows; the interval is McNemar's at 95%.
 

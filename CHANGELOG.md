@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Convert a picture or audio model again for its fp32 or fp16 `.litertlm` (`none`, `weight_only_wf16_afp32`): its vision and audio encoders now hold that precision, where they were int8 (#TBD).
 - Convert a SmolVLA, π0.5 or GR00T N1.7 int4 again for the layout vendors ship: every linear weight is int4 (one scale a row where 32 does not divide its input), the embedding table int8, convolutions and position tables float, and the dtype audit fails a file with an int8 or float linear weight (#268).
 - `convert litertlm --recipe int4` of a SmolVLA computes its channelwise int4 weights by GPTQ too, and `convert onnx` writes every MatMul of a SmolVLA int4 as 4-bit, by GPTQ (#268).
 - `convert litertlm` and `convert onnx --recipe int4` of a π0.5 or GR00T policy compute every linear weight by GPTQ, graph by graph in the order the chain runs them (#268).

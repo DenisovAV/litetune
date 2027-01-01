@@ -164,8 +164,8 @@ differ in runtime, transport and possibly CPU; see
 
 | recipe | |
 |---|---|
-| `none` | no quantization: float32 weights. Cost 0.0000 ±0.0050 on the CPU and on the GPU (agreement 1.000) on a gemma-3-270m-it tuned on banking77, 600 held-out rows, litetune 0.11.0 on a Mac M5 Pro; a bundle of 1,750,881,556 bytes |
-| `weight_only_wf16_afp32` | litetune's own: fully connected and embedding weights cast to 16-bit float, float activations. Cost 0.0017 ±0.0050 on the CPU and on the GPU (agreement 0.998) on the same checkpoint and run; a bundle of 879,416,800 bytes. On the GPU the bundle's `prefer_activation_type=fp32` keeps activations in fp32 |
+| `none` | no quantization: float32 weights, the vision and audio encoders' too. Cost 0.0000 ±0.0050 on the CPU and on the GPU (agreement 1.000) on a gemma-3-270m-it tuned on banking77, 600 held-out rows, litetune 0.11.0 on a Mac M5 Pro; a bundle of 1,750,881,556 bytes |
+| `weight_only_wf16_afp32` | litetune's own: fully connected and embedding weights cast to 16-bit float, the vision and audio encoders' too, float activations. Cost 0.0017 ±0.0050 on the CPU and on the GPU (agreement 0.998) on the same checkpoint and run; a bundle of 879,416,800 bytes. On the GPU the bundle's `prefer_activation_type=fp32` keeps activations in fp32 |
 | `dynamic_wi8_afp32` | the toolchain's default; its own docstring warns quality "may suffer" |
 | `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
 | `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
@@ -184,6 +184,14 @@ the report records it beside the recipe it stood for (`exports[].recipe` and
 and `none` say, export it once, under the name given first, and the report
 says so (`request.merged_recipes`). A base with LoRA slots (`--lora-slots`)
 takes recipe names only, from its own list; the precision names are not among them.
+
+The vision and audio encoders of a bundle hold the precision its recipe names: float32 under
+`none`, 16-bit float under `weight_only_wf16_afp32`, and the exporter's own int8
+(`dynamic_wi8_afp32`) under every other recipe. To give one another recipe, pass the exporter's option through
+`--flag`, as in `--flag=--vision_encoder_quantization_recipe=dynamic_wi8_afp32` (or
+`--audio_encoder_quantization_recipe`). `convert` reads the stored types back from the bundle:
+`exports[].weight_types` counts each section's weights by operator and type, and a `none` or
+`weight_only_wf16_afp32` bundle whose encoders hold another type is failed and set aside.
 
 #### int4 by GPTQ
 
