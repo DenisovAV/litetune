@@ -42,6 +42,7 @@ happens between the check and the operation is not.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fnmatch
 import hashlib
 import json
@@ -877,18 +878,53 @@ def read_record(out: Path, names: Sequence[str]) -> OwnedRecord:
 def write_marker(out: Path, run_id: str) -> None:
     """Write `MARKER` naming `run_id` and recording nothing yet, unless it is there.
 
-    Whole or not at all: written beside and renamed into place (`write_owned`), so a run killed
-    while writing it leaves no marker, rather than an empty one every later run refuses. One
-    process at a time writes it, since the run holds its folder (`hold`); a marker there
-    already that names another run is refused (`_refuse_another_run`)."""
+    Whole or not at all, and by one run only, whether or not two runs share a lock folder
+    (`hold`: another `LITETUNE_CACHE_DIR`, a container, a cache it cannot write): written
+    beside, then hard-linked into place, which fails when the name exists. A run killed while
+    writing leaves no marker. Where a disk has no hard links (exFAT, some network mounts), the
+    marker is created exclusively instead (`O_EXCL`). A marker there already is this run's
+    (a resumed run), or refused (`_refuse_another_run`)."""
     make_owned_dir(out, out)
-    if os.path.lexists(out / MARKER):
-        _refuse_another_run(out, run_id)
-        return
+    target = out / MARKER
+    check_owned(out, target)
     record = OwnedRecord(out, MARKER)
     record.run_id = run_id
     record.written_by = "litetune tune"
-    record.write()
+    data = json.dumps(record.as_dict(), indent=1).encode("utf-8")
+    handle, temporary = tempfile.mkstemp(dir=str(out), prefix=".litetune-")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            _refuse_another_run(out, run_id)
+        except OSError:
+            _create_exclusively(out, target, data, run_id)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+
+
+def _create_exclusively(out: Path, target: Path, data: bytes, run_id: str) -> None:
+    """`MARKER` created with `O_EXCL`, for a disk without hard links: still one run only, but
+    a run killed between the create and the write leaves a marker that does not read."""
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        _refuse_another_run(out, run_id)
+        return
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(target)
+        raise
 
 
 def _refuse_another_run(out: Path, run_id: str) -> None:
@@ -1109,9 +1145,12 @@ class FolderInUse(RecordRefused):
 
 
 def _lock_key(root: Path) -> str:
-    # Case folded: on a case-insensitive disk two spellings are one folder. On a case-sensitive
-    # one this holds two folders whose names differ only in case as one, which only refuses.
-    return os.path.normcase(os.path.realpath(os.path.abspath(root))).casefold()
+    # Case folded on macOS: on its case-insensitive disks two spellings are one folder. On a
+    # case-sensitive one this holds two folders whose names differ only in case as one, which
+    # only refuses.
+    key = os.path.normcase(os.path.realpath(os.path.abspath(root)))
+    # Windows' `normcase` has lowered it already; Linux disks are case-sensitive.
+    return key.casefold() if sys.platform == "darwin" else key
 
 
 def _lock_dir() -> Path:
@@ -1123,29 +1162,36 @@ def _lock_dir() -> Path:
     return Path(home) / "litetune" / "locks"
 
 
-def _try_lock(fd: int) -> bool:
-    """An exclusive lock on `fd`'s file, without waiting; False when another process has it."""
-    # `sys.platform`, which the type checker narrows on, where `os.name` is the same answer.
-    if sys.platform == "win32":
-        import msvcrt
+# The errors a non-blocking lock gives when another process holds the file: `flock`'s
+# EWOULDBLOCK (EAGAIN), and `msvcrt.locking`'s EACCES, or EDEADLOCK once its retries are spent.
+_HELD_ELSEWHERE = frozenset(
+    {errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)}
+)
 
-        try:
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
-        return True
-    import fcntl
 
+def _try_lock(fd: int) -> bool | None:
+    """An exclusive lock on `fd`'s file, without waiting: True when this process has it,
+    False when another does, None when the lock could not be asked for (ENOLCK on a network
+    disk, say), which is not another run's."""
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return False
+        # `sys.platform`, which the type checker narrows on, where `os.name` is the same answer.
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        return False if exc.errno in _HELD_ELSEWHERE else None
     return True
 
 
 def hold(root: Path) -> None:
     """Hold `root` for this process; `FolderInUse` when another process holds it. A lock file
-    that cannot be made (a read-only cache folder) is not a refusal: the run goes on unheld."""
+    that cannot be made (a read-only cache folder), or a lock the disk cannot give, is not a
+    refusal: the run goes on unheld."""
     key = _lock_key(root)
     if key in _HELD:
         return
@@ -1156,7 +1202,11 @@ def hold(root: Path) -> None:
         fd = os.open(folder / name, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError:
         return
-    if not _try_lock(fd):
+    locked = _try_lock(fd)
+    if locked is None:
+        os.close(fd)
+        return
+    if not locked:
         os.close(fd)
         raise FolderInUse(
             f"{root} is in use by another litetune run that is still running; wait for it to "

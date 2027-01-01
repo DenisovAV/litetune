@@ -159,27 +159,46 @@ def _masked(text: str) -> str:
     return _CREDENTIAL_IN_TEXT.sub(_mask_credential, text)
 
 
-# The value a credential's name, flag or scheme is written with, as `_masked_values` finds it:
-# the one word after it, quoted or not. Only those shapes: an ordinary line that names a token
-# ("token id 262144 is out of range") carries no value, and is left as it is.
+# The value a credential's name or flag is written with, as `_masked_values` finds it: a
+# quoted value to its closing quote (`b'`, `('` and `\"` included; to the end of the line when
+# it is not closed), an unquoted one to the next whitespace. Only those shapes: an ordinary line
+# that names a token ("token id 262144 is out of range") carries no value, and is left as it is.
 _VALUE_AFTER_NAME = re.compile(
-    rf"(?i)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
-    rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*)([\"']?)[^\s\"',;]+\2"
+    rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
+    rf"|{_CREDENTIAL_NAME}[ \t]*[:=]>?[ \t]*)"
+    r"""(?:[bBrRuU]{0,2}\(?(\\?["'])(?:\2\2|(?!\2)(?:\\.|.))*(?:\2|$)|\S+)"""
 )
-_SCHEME_VALUE = re.compile(r"(?i)\b(bearer|basic)([ \t]+)[^\s\"',;]+")
+# An authorization header's value is its scheme and everything after it (`token X`, `Digest
+# username="u", response="X"`): the rest of the line.
+_AUTHORIZATION_VALUE = re.compile(
+    r"""(?im)((?<![\w-])[\w-]{0,40}authorization["']?[ \t]*[:=][ \t]*)\S.*$"""
+)
+# `Bearer X` and `Basic X` outside a header: masked when X looks like a value, so "Basic
+# usage: ..." and "only basic indexing is supported" are quoted as they are.
+_SCHEME_VALUE = re.compile(r"(?i)\b(bearer|basic)([ \t]+)([^\s\"',;]+)")
+
+
+def _scheme_value(match: re.Match[str]) -> str:
+    word = match.group(3)
+    looks = _value_like(word) or (
+        len(word) >= 8 and any(c.isupper() for c in word) and any(c.islower() for c in word)
+    )
+    return f"{match.group(1)}{match.group(2)}***" if looks else match.group(0)
 
 
 def _masked_values(text: str) -> str:
     """`text` with the values of credentials masked, and nothing else: `name=value`,
-    `name: value`, `--flag value`, `Bearer value`, a Hugging Face token anywhere, URL user
-    information, and the token variables' own values. `_masked` is the fail-closed mask for
-    pip's and docker's output, where a value can run to the end of its line."""
+    `name: value`, `--flag value`, an authorization header, `Bearer value`, a Hugging Face
+    token anywhere, URL user information, and the token variables' own values. `_masked` is
+    the fail-closed mask for pip's and docker's output, where a value can run to the end of
+    its line."""
     for name in _TOKEN_VARIABLES:
         value = os.environ.get(name, "")
         if len(value) >= 8:
             text = text.replace(value, "***")
     text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
-    text = _SCHEME_VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)}***", text)
+    text = _AUTHORIZATION_VALUE.sub(lambda m: f"{m.group(1)}***", text)
+    text = _SCHEME_VALUE.sub(_scheme_value, text)
     return _VALUE_AFTER_NAME.sub(
         lambda m: m.group(0) if m.group(0).endswith("***") else f"{m.group(1)}***", text
     )

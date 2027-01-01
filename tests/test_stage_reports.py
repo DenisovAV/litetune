@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import errno
 import inspect
 import json
 import os
@@ -862,8 +863,9 @@ def test_a_marker_that_is_a_link_is_refused_not_passed(tmp_path):
     out.mkdir()
     (tmp_path / "elsewhere").write_text("{}", encoding="utf-8")
     (out / owned.MARKER).symlink_to(tmp_path / "elsewhere")
-    with pytest.raises(owned.OwnedPathError, match="could not be read"):
+    with pytest.raises(owned.OwnedPathError, match="is a symlink"):
         owned.write_marker(out, "run")
+    assert (tmp_path / "elsewhere").read_text(encoding="utf-8") == "{}"
 
 
 # --------------------------------------------------------------------------------------------
@@ -973,8 +975,36 @@ ORDINARY = [
     "IndexError: token id 262144 is out of range for the embedding table",
     "ValueError: the pad token is not in the vocabulary",
     "RuntimeError: password-protected archives are not read",
+    "only basic indexing is supported",
+    "Basic usage: litetune tune --data x",
+    "a basic error happened",
+    "unexpected token '}' at line 3",
 ]
+_X = "s3cr3tVALUE9xyzQ"
 SECRETS = [
+    (f'password="my pass phrase {_X}"', _X),
+    (f'"password": "two words {_X}"', _X),
+    (f"--password '{_X} with space'", _X),
+    (f"token='{_X}", _X),
+    (f"password=p@ss,word{_X}", _X),
+    (f"password=ab;{_X}", _X),
+    (f"Authorization: token {_X}", _X),
+    (f"'Authorization': 'token {_X}'", _X),
+    (f'Authorization: Digest username="u", response="{_X}"', _X),
+    (f"token=b'{_X}'", _X),
+    (f"token=('{_X}')", _X),
+    (f'token=\\"{_X}\\"', _X),
+    (f"password='it''s {_X}'", _X),
+    (f'password="x\\"{_X}"', _X),
+    (f"token => {_X}", _X),
+    ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpw"),
+    ("Basic dXNlcjpwYXNzd29yZA", "dXNlcjpw"),
+    ("Basic dXNlcjpwYXNz", "dXNlcjpw"),
+    (f"password='ab {_X}", _X),
+    (f"token=b'ab {_X}'", _X),
+    (f"token=('ab {_X}')", _X),
+    (f'token=\\"ab {_X}\\"', _X),
+    ("eos_token=<eos>", "<eos>"),
     ("Authorization: Bearer abcdef123456xyz", "abcdef123456"),
     ("HF_TOKEN=abc12345678 then", "abc12345678"),
     ('{"token": "sk-12345abcdef"}', "sk-12345"),
@@ -1003,7 +1033,7 @@ def test_a_child_report_is_masked_where_it_is_read():
     read = envs.masked_data(
         {"refused": "Authorization: Bearer abcdef123456", "n": 3, "rows": ["token=abc12345x"]}
     )
-    assert read == {"refused": "Authorization: *** ***", "n": 3, "rows": ["token=***"]}
+    assert read == {"refused": "Authorization: ***", "n": 3, "rows": ["token=***"]}
 
 
 def test_a_towers_reason_from_its_child_is_masked(tmp_path, monkeypatch):
@@ -1079,17 +1109,90 @@ def test_a_real_install_whose_move_fails_names_no_staging_path(tmp_path, monkeyp
 def test_a_marker_write_killed_part_way_leaves_no_marker(tmp_path, monkeypatch):
     # Whole or not at all: a write that fails leaves no empty marker for later runs to refuse.
     out = tmp_path / "t"
-    real = os.replace
+    real = os.link
 
     def killed(src: Any, dst: Any) -> None:
         if Path(dst).name == owned.MARKER:
             raise KeyboardInterrupt
         real(src, dst)
 
-    monkeypatch.setattr(os, "replace", killed)
+    monkeypatch.setattr(os, "link", killed)
     with pytest.raises(KeyboardInterrupt):
         owned.write_marker(out, "first")
-    monkeypatch.setattr(os, "replace", real)
+    monkeypatch.setattr(os, "link", real)
     assert not (out / owned.MARKER).exists()
     run_id, why = owned.claim(out, ["tune.json"])
     assert why is None and run_id is not None
+
+
+def test_two_runs_that_do_not_share_a_lock_folder_do_not_both_write_a_marker(tmp_path, monkeypatch):
+    # Each saw the folder without a marker (another LITETUNE_CACHE_DIR, a container): the
+    # marker's own creation decides, not a look before it.
+    out = tmp_path / "t"
+    real = os.path.lexists
+    monkeypatch.setattr(
+        os.path, "lexists", lambda p: False if Path(p).name == owned.MARKER else real(p)
+    )
+    owned.write_marker(out, "first")
+    with pytest.raises(owned.OwnedPathError, match="claimed by another run"):
+        owned.write_marker(out, "second")
+    assert owned.OwnedRecord.read(out, owned.MARKER).run_id == "first"
+    owned.write_marker(out, "first")  # the same run, resumed
+    assert [p.name for p in out.iterdir()] == [owned.MARKER]
+
+
+def test_a_disk_without_hard_links_still_gives_the_marker_to_one_run(tmp_path, monkeypatch):
+    def no_links(src: Any, dst: Any) -> None:
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_links)
+    out = tmp_path / "t"
+    owned.write_marker(out, "first")
+    assert owned.OwnedRecord.read(out, owned.MARKER).run_id == "first"
+    with pytest.raises(owned.OwnedPathError, match="claimed by another run"):
+        owned.write_marker(out, "second")
+    assert [p.name for p in out.iterdir()] == [owned.MARKER]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock: msvcrt's errors are read the same")
+@pytest.mark.parametrize(
+    ("code", "held"),
+    [(errno.EWOULDBLOCK, False), (errno.EACCES, False), (errno.ENOLCK, None), (errno.EIO, None)],
+)
+def test_only_a_lock_another_process_has_refuses_the_folder(tmp_path, monkeypatch, code, held):
+    import fcntl
+
+    def refused(fd: int, op: int) -> None:
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(fcntl, "flock", refused)
+    fd = os.open(tmp_path / "f", os.O_RDWR | os.O_CREAT)
+    try:
+        assert owned._try_lock(fd) is held
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+def test_a_lock_the_disk_cannot_give_runs_unheld_and_leaks_nothing(tmp_path, monkeypatch):
+    import fcntl
+
+    def no_locks(fd: int, op: int) -> None:
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    opened: list[int] = []
+    real_open, real_close = os.open, os.close
+    monkeypatch.setattr(os, "open", lambda *a, **k: opened.append(real_open(*a, **k)) or opened[-1])
+    closed: list[int] = []
+    monkeypatch.setattr(os, "close", lambda fd: (closed.append(fd), real_close(fd))[1])
+    owned.hold(tmp_path / "t")
+    assert owned._HELD == {}
+    assert opened and set(opened) <= set(closed)
+
+
+@pytest.mark.parametrize(("platform", "folded"), [("darwin", True), ("linux", False)])
+def test_a_folder_s_lock_is_case_folded_on_macos_only(tmp_path, monkeypatch, platform, folded):
+    monkeypatch.setattr(sys, "platform", platform)
+    key = owned._lock_key(tmp_path / "Run")
+    assert key.endswith("run" if folded else "Run")
