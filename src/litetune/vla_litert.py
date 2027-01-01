@@ -1074,11 +1074,11 @@ def not_built(said: str, before_gptq: bool = False) -> str:
 
 
 def gptq_did_not_end(said: str) -> str:
-    """Why int4 is not written when the script ended during GPTQ, every other recipe answered
-    (`answer_before_gptq`)."""
+    """Why int4 is not written when the script ended during GPTQ or during int4's build after it
+    (its quantization and check), every other recipe answered (`answer_before_gptq`)."""
     return (
-        f"GPTQ did not end: {said}. The other recipes were built before GPTQ started and are "
-        "checked as usual"
+        f"GPTQ or the int4 build did not end: {said}. The other recipes were built before GPTQ "
+        "started and are checked as usual"
     )
 
 
@@ -4511,9 +4511,9 @@ def recipes_in_turn(spec, answer, one):
 def recipes_then_int4(spec, answer, one, make_gptq):
     """Every recipe but int4 by GPTQ first, the answer written after each with the recipes still
     to come under `PENDING_RECIPES` and int4's names under `PENDING_INT4`, then GPTQ and int4. A
-    run that ends during a recipe or during GPTQ leaves the recipes answered before it for the
-    host to publish. `one(entry, gptq)` builds one recipe; `make_gptq()` runs GPTQ. No file is
-    made for an int4 GPTQ did not finish."""
+    run that ends during a recipe, during GPTQ or during int4's build after it leaves the recipes
+    answered before it for the host to publish. `one(entry, gptq)` builds one recipe;
+    `make_gptq()` runs GPTQ. No file is made for an int4 GPTQ did not finish."""
     import gc
 
     def run(entry, gptq):
@@ -5194,7 +5194,8 @@ def grid_check_files(np, core, files, grid, block):
     listed under `not_int4_block32` ("fold_not_found", "fold_not_bound"); so is each op that
     read a folded weight in the float file and here reads none matched at its constant
     ("fold_not_read": a second copy of a shared weight left unfolded reads GPTQ's values at 1,
-    no duplicate of the folded one)."""
+    no duplicate of the folded one), and each op that read the weight as GPTQ wrote it in the
+    float file and here reads it matched at a folded constant ("fold_read_unfolded")."""
     from ai_edge_litert import schema_py_generated as schema
 
     shipped, other = [], []

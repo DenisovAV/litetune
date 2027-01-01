@@ -1145,7 +1145,7 @@ def _run_script(
         _add(result.checks, events, Check.unchecked(EXPORT_CHECK, detail))
 
     def ended(detail: str) -> dict[str, Any] | None:
-        # A script that ended during a recipe or during GPTQ leaves the answer it wrote after
+        # A script that ended during a recipe, GPTQ or int4's build leaves the answer it wrote after
         # its last recipe: the recipes answered are kept, the others not built, int4 GPTQ
         # unfinished. One that ended after its final answer was in place leaves that answer
         # (`vl.answer_before_gptq`). Either is checked as usual.

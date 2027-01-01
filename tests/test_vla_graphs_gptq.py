@@ -1742,6 +1742,29 @@ def test_a_kill_during_gptq_leaves_every_other_recipe_and_says_gptq_did_not_end(
     assert "built before GPTQ started" in vla_litert.gptq_did_not_end("killed")
 
 
+def test_a_kill_during_int4s_build_after_gptq_names_both(tmp_path):
+    # GPTQ ended; the kill is in int4's quantization or check. The answer on disk still has int4
+    # pending, and its reason says either may not have ended.
+    ns = _ns()
+    spec = _four_recipes_spec(tmp_path)
+    names = [e["name"] for e in spec["recipes"]]
+
+    def one(entry, gptq):
+        if entry["name"] == "int4":
+            raise KeyboardInterrupt
+        return {"ok": True}
+
+    with pytest.raises(KeyboardInterrupt):
+        ns["recipes_then_int4"](
+            spec, {"ok": True, "recipes": {}}, one, lambda: {"method": "gptq", "grid": {}}
+        )
+    got = vla_litert.answer_before_gptq(Path(spec["answer"]), "killed", names)
+    assert got is not None
+    assert got["recipes"]["int4"]["reason"].startswith(
+        "GPTQ or the int4 build did not end: killed."
+    )
+
+
 def test_an_int4_only_run_killed_during_gptq_leaves_int4_unfinished(tmp_path):
     # No other recipe to write an answer after: the one written before GPTQ is what is left.
     ns = _ns()

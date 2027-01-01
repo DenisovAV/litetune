@@ -2132,7 +2132,7 @@ def test_a_script_that_ends_during_gptq_publishes_the_recipes_built_before_it(tm
     assert (tmp_path / "out" / "fp16").is_dir() and not (tmp_path / "out" / "int4").exists()
     assert said["vla litert int4 weights int4"] == "could_not_check"
     why = detail(result, "vla litert int4 weights int4")
-    assert "GPTQ did not end" in why
+    assert "GPTQ or the int4 build did not end" in why
     assert ("no result within" if ends == "timeout" else "MemoryError") in why
     assert "vla litert export" not in said or said["vla litert export"] == "passed"
     (int4,) = [e for e in result.exports if e.recipe == "int4"]
@@ -2150,7 +2150,9 @@ def test_a_script_killed_after_its_final_answer_is_published_with_every_check(tm
     assert said["vla litert publish fp16"] == said["vla litert publish int4"] == "passed"
     assert said["vla litert int4 weights int4"] == "passed"
     assert (tmp_path / "out" / "fp16").is_dir() and (tmp_path / "out" / "int4").is_dir()
-    assert "GPTQ did not end" not in detail(result, "vla litert int4 weights int4")
+    assert "GPTQ or the int4 build did not end" not in detail(
+        result, "vla litert int4 weights int4"
+    )
 
 
 def test_a_final_answer_missing_a_recipe_after_a_kill_publishes_nothing(tmp_path, run):
@@ -2187,7 +2189,7 @@ def test_a_script_killed_during_a_recipe_publishes_only_the_recipes_answered_bef
             assert "not built: the script ended" in detail(result, f"vla litert build {name}")
     assert said["vla litert int4 weights int4"] == "could_not_check"
     why = detail(result, "vla litert int4 weights int4")
-    assert "before GPTQ started" in why and "GPTQ did not end" not in why
+    assert "before GPTQ started" in why and "GPTQ or the int4 build did not end" not in why
     (int4,) = [e for e in result.exports if e.recipe == "int4"]
     assert int4.int4 is not None and int4.int4["method"] == "gptq_unfinished"
 
@@ -2202,4 +2204,4 @@ def test_a_script_killed_during_gptq_publishes_every_other_recipe_as_before(tmp_
         assert (tmp_path / "out" / name).is_dir()
     assert not (tmp_path / "out" / "int4").exists()
     assert said["vla litert int4 weights int4"] == "could_not_check"
-    assert "GPTQ did not end" in detail(result, "vla litert int4 weights int4")
+    assert "GPTQ or the int4 build did not end" in detail(result, "vla litert int4 weights int4")
