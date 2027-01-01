@@ -3260,7 +3260,8 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
     passes if verification fails):
     - Stage A: any `torch.nn.ModuleList` whose children's `forward()` are called directly in order
       with contiguous targets (SmolVLA's vision encoder) captures layer-0 inputs once and replays
-      layer-by-layer, advancing quantized `hidden`.
+      layer-by-layer, advancing quantized `hidden`; a list the frame runs more than once (the
+      encoder, once a camera) is captured on every run, so each layer's Hessian holds them all.
     - Stage B: once all targets inside `policy.model.embed_prefix` are quantized, `embed_prefix`
       outputs are memoized per frame (cloned on read).
     - Stage C: once all targets inside call #0 of `policy.model.vlm_with_expert.forward` are
@@ -3502,7 +3503,7 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
         alive.clear()
 
         # 2. Match qualifying ModuleLists to contiguous spans of `groups`.
-        ml_by_start = {}
+        ml_by_start, ml_reps = {}, {}
         ml_group_indices = set()
         for ml_name, ml, child_targets in ml_candidates:
             all_ml = set().union(*child_targets)
@@ -3524,6 +3525,7 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 continue
             ml_by_start[g_indices[0]] = (ml_name, ml, child_targets, g_indices)
             ml_group_indices.update(g_indices)
+            ml_reps[ml_name] = reps
 
         def measure_full(names, stop_early, stop_after=None):
             leader = names[0]
@@ -3607,11 +3609,17 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 notes.append(f"vlm_with_expert[0] memoization skipped: {type(exc).__name__}")
 
         def run_modulelist(ml_name, ml, child_targets, g_indices):
-            next_idx = g_indices[-1] + 1
-            stop_target = groups[next_idx][0] if next_idx < len(groups) else None
+            # A frame stops once the list's last child has run as often as on frame 0 (`reps`:
+            # SmolVLA's vision encoder runs once a camera), so every call of the list reaches the
+            # Hessians, not only those before the first target after the list (SmolVLA's
+            # connector, which runs after each camera's encoder).
+            reps = ml_reps[ml_name]
+            ran = {"now": 0}
 
-            def stop_hook(mod, inputs):
-                raise _Stop()
+            def stop_hook(mod, inputs, output):
+                ran["now"] += 1
+                if ran["now"] == reps:
+                    raise _Stop()
 
             # Verify layer-by-layer replay on frame 0 before capturing all frames.
             n_children = len(ml)
@@ -3643,8 +3651,8 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
             for c_idx, names in enumerate(child_targets):
                 for name in names:
                     v_hooks.append(targets[name].register_forward_pre_hook(inner_hook(c_idx, name)))
-            if stop_target is not None:
-                v_hooks.append(targets[stop_target].register_forward_pre_hook(stop_hook))
+            v_hooks.append(ml[-1].register_forward_hook(stop_hook))
+            ran["now"] = 0
             try:
                 with torch.no_grad():
                     try:
@@ -3687,7 +3695,7 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 notes.append(f"{ml_name} replay fallback: layer replay did not match forward")
                 return False
 
-            # Capture layer-0 inputs across all frames, stopping at first target after ml.
+            # Capture layer-0 inputs of every call across all frames.
             hidden_list, extras = [], []
 
             def cap_all_hook(mod, args, kwargs):
@@ -3700,11 +3708,11 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 extras.append((k_got, clone_tree(ex_a), clone_tree(ex_k)))
 
             c_hooks = [ml[0].register_forward_pre_hook(cap_all_hook, with_kwargs=True)]
-            if stop_target is not None:
-                c_hooks.append(targets[stop_target].register_forward_pre_hook(stop_hook))
+            c_hooks.append(ml[-1].register_forward_hook(stop_hook))
             try:
                 with torch.no_grad():
                     for f in range(frames):
+                        ran["now"] = 0
                         try:
                             call_policy(f)
                         except _Stop:

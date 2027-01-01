@@ -2428,6 +2428,87 @@ def test_sequential_gptq_replays_modulelist_and_falls_back_when_replay_mismatche
     assert np.allclose(seen_bad[2][1], expected, atol=1e-5)
 
 
+def test_sequential_gptq_replayed_modulelist_hessians_hold_every_camera():
+    # A vision list run once a camera with a target after each camera's run (SmolVLA's encoder
+    # and connector): every layer's Hessian is over both cameras' rows, the replayed list's as
+    # the connector's, each from the layers before it as quantized.
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+
+    class Block(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = torch.nn.Linear(64, 64, bias=False)
+            self.b = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, x: Any) -> Any:
+            return x + self.b(torch.relu(self.a(x)))
+
+    class Tower(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self.proj = torch.nn.Linear(64, 64, bias=False)
+            self.head = torch.nn.Linear(64, 64, bias=False)
+
+        def encode(self, img: Any) -> Any:
+            h = img
+            for blk in self.blocks:
+                h = blk(h)
+            return h
+
+        def forward(self, imgs: list[Any]) -> Any:
+            return self.head(sum(self.proj(self.encode(img)) for img in imgs))
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 4})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model(batch["imgs"])
+
+    def hessian(rows: list[Any]) -> Any:
+        x = torch.cat(rows).double()
+        return (2.0 / len(x)) * (x.T @ x).numpy()
+
+    torch.manual_seed(3)
+    m = Tower().eval()
+    # The two cameras differ: the second is shifted and scaled, so one camera's Hessian is not
+    # the pair's.
+    batches = [{"imgs": [torch.randn(3, 64), 3.0 * torch.randn(3, 64) + 1.0]} for _ in range(3)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    seen, quantise = _quantise_in_place(torch, np, core, targets)
+    frames, counts, mode = ns["sequential_gptq"](
+        torch, np, core, Policy(m), targets, iter(batches), 0, quantise
+    )
+    assert frames == 3 and "replayed ModuleList(s): blocks" in mode
+    # 2 cameras x 3 frames x 3 tokens = 18 rows for each layer run once a camera.
+    assert counts == {
+        "blocks.0.a": 18,
+        "blocks.0.b": 18,
+        "blocks.1.a": 18,
+        "blocks.1.b": 18,
+        "proj": 18,
+        "head": 9,
+    }
+    h = {g[0]: hm for g, hm in seen}
+    imgs = [img for b in batches for img in b["imgs"]]
+    assert np.allclose(h["blocks.0.a"], hessian(imgs), atol=1e-5)
+    with torch.no_grad():
+        after0 = [m.blocks[0](img) for img in imgs]
+        assert np.allclose(h["blocks.1.a"], hessian(after0), atol=1e-4)
+        assert np.allclose(h["proj"], hessian([m.encode(img) for img in imgs]), atol=1e-4)
+    first = [b["imgs"][0] for b in batches]
+    assert not np.allclose(h["blocks.0.a"], hessian(first), atol=1e-2)
+
+
 def test_sequential_gptq_memoizes_embed_prefix_and_prefix_kv_cache_without_mutation():
     torch = pytest.importorskip("torch")
     np = pytest.importorskip("numpy")
