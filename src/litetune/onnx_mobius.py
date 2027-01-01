@@ -710,7 +710,8 @@ def quantize_decoder(spec, path):
     bits = spec["bits"]
     if bits == 4:
         # As the builder's k_quant_last: every MatMul named at 4 bits (onnxruntime's k_quant
-        # takes 4 for a node it is not told about) and the output projection at 8.
+        # takes 4 for a node it is not told about) and the output projection at 8. k_quant does
+        # not read `is_symmetric` (`int4_onnx.head8`): every node it writes has zero points.
         config = KQuantWeightOnlyQuantConfig(customized_weight_config={
             **{n.name: {"bits": 4} for n in found}, head: {"bits": 8}})
         quant = MatMulNBitsQuantizer(model, bits=4, block_size=spec["block"], is_symmetric=True,

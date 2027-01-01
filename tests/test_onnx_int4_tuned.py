@@ -1159,8 +1159,9 @@ class _HereEnv:
         return subprocess.run([sys.executable, *args[1:]], capture_output=True, text=True)
 
 
-@pytest.mark.parametrize("symmetric", [False, True])
-def test_head8_is_onnxruntimes_own_8_bits_of_the_checkpoints_projection(tmp_path, symmetric):
+def test_head8_is_onnxruntimes_own_8_bits_of_the_checkpoints_projection(tmp_path):
+    """k_quant does not read `is_symmetric`: asked either way, as the builder and mobius ask it,
+    the projection is stored alike, with zero points, and the record says what was stored."""
     np = pytest.importorskip("numpy")
     pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
@@ -1179,16 +1180,23 @@ def test_head8_is_onnxruntimes_own_8_bits_of_the_checkpoints_projection(tmp_path
     )
     model_dir = tmp_path / "model"
     transformers.Qwen2ForCausalLM(config).save_pretrained(model_dir)
-    head8, said = int4_onnx.head8(
-        _HereEnv(),
-        str(model_dir),
-        tmp_path / "head8",
-        symmetric=symmetric,
-        table_reads_head=not symmetric,
-        auto_model=None,
-        timeout=None,
-    )
-    assert head8 is not None, said
+    both = {}
+    for symmetric in (False, True):
+        both[symmetric], said = int4_onnx.head8(
+            _HereEnv(),
+            str(model_dir),
+            tmp_path / f"head8-{symmetric}",
+            symmetric=symmetric,
+            table_reads_head=not symmetric,
+            auto_model=None,
+            timeout=None,
+        )
+        assert both[symmetric] is not None, said
+    assert both[True]["digest"] == both[False]["digest"]
+    assert np.array_equal(np.load(both[True]["values"]), np.load(both[False]["values"]))
+    assert both[True]["stored"] == both[False]["stored"]
+    assert both[True]["stored"] == "8 bits in blocks of 32 with zero points (k_quant)"
+    head8 = both[False]
     w = transformers.Qwen2ForCausalLM.from_pretrained(model_dir).lm_head.weight.detach().numpy()
     values = np.load(head8["values"])
     assert values.shape == w.shape == tuple(head8["shape"])
@@ -1198,8 +1206,8 @@ def test_head8_is_onnxruntimes_own_8_bits_of_the_checkpoints_projection(tmp_path
     levels = [len(np.unique(b)) for b in blocks.reshape(-1, 32)]
     assert max(levels) > 16
     step = np.abs(w).reshape(80, -1, 32).max(-1, keepdims=True) / 127
-    assert np.all(np.abs(blocks - w.reshape(80, -1, 32)) <= step * (2 if not symmetric else 1))
-    assert len(head8["digest"]) == 64 and head8["table_reads_head"] is (not symmetric)
+    assert np.all(np.abs(blocks - w.reshape(80, -1, 32)) <= step * 2)
+    assert len(head8["digest"]) == 64 and head8["table_reads_head"] is True
 
 
 @pytest.mark.parametrize("auto_provision", [True, False])

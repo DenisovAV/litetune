@@ -1513,8 +1513,8 @@ def _spec_dict(
         "seed": SEED,
         "max_tokens": MAX_TOKENS,
         "batch": BATCH,
-        # General text is whole paragraphs for a checkpoint without a chat template
-        # (`calibration_ids`); with one, a turn and a reply as any other row.
+        # General text is whole paragraphs for a checkpoint whose rows are raw text
+        # (`calibration_ids`); rendered through a template, a turn and a reply as any other row.
         "rendering": (
             rendering | {"whole_rows": True} if source.origin == GENERAL_TEXT else rendering
         ),
@@ -2116,10 +2116,11 @@ def generated_rows(tok, model, torch, gen, rows, out, enable_thinking=None):
 
 def calibration_ids(tok, rows, rendering, max_tokens):
     "Each row as training tokenized it (`build_examples`), cut to `max_tokens`."
-    # General text for a checkpoint without a chat template (`whole_rows`) is one paragraph the
-    # row halves: joined again by the space it was split at and tokenized once, as the raw text
-    # reads, closed by the same terminator. With a template its halves are a turn and a reply,
-    # rendered as training renders them.
+    # General text (`whole_rows`) for a checkpoint whose prompts are not rendered through a chat
+    # template (`runtime_rendered` false: its record's prompt mode, or no template) is one
+    # paragraph the row halves: joined again by the space it was split at and tokenized once, as
+    # the raw text reads, closed by the same terminator. Rendered through a template its halves
+    # are a turn and a reply, as training renders them.
     if rendering.get("whole_rows") and not rendering["runtime_rendered"]:
         _, _, _, terminator = build_examples(tok, [], 1 << 30, False)
         ids = [list(tok(row["prompt"] + " " + row["completion"])["input_ids"]) + terminator["ids"]
@@ -2325,6 +2326,35 @@ def decoder_missed(model, torch):
 
 def digest(array):
     return hashlib.sha256(np.ascontiguousarray(array, dtype=np.float32).tobytes()).hexdigest()
+
+
+# Values a read-back digests at once, about 64 MB of float32.
+DIGEST_VALUES = 1 << 24
+
+
+def saved_digests(path):
+    # Each 2-D float tensor of a written safetensors file with its `digest`, the file read one
+    # tensor and a block of rows at a time: the model is still held while this runs, and a whole
+    # file read back beside it (a fp32 Gemma 4 E2B is 22 GB) was the step's peak. The file is
+    # opened again for each tensor so the pages of one tensor are let go before the next.
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="numpy") as f:
+        entries = [(key, f.get_slice(key).get_shape(), f.get_slice(key).get_dtype())
+                   for key in f.keys()]
+    found = []
+    for key, shape, dtype in entries:
+        if len(shape) != 2 or dtype not in ("F16", "F32", "F64"):
+            continue
+        h = hashlib.sha256()
+        step = max(1, DIGEST_VALUES // max(int(shape[1]), 1))
+        with safe_open(str(path), framework="numpy") as f:
+            part = f.get_slice(key)
+            for start in range(0, int(shape[0]), step):
+                rows = part[start:min(int(shape[0]), start + step)]
+                h.update(np.ascontiguousarray(rows, dtype=np.float32).tobytes())
+        found.append((key, h.hexdigest()))
+    return found
 
 
 def main(spec_path, result_path):
@@ -2664,7 +2694,14 @@ def main(spec_path, result_path):
 
         def hook_for(index):
             def hook(mod, args, kwargs):
-                calls[index].append((args, dict(kwargs)))
+                kwargs = dict(kwargs)
+                # A later layer's input is never read again: the replay gives each layer the
+                # previous quantised layer's output in its place (`with_hidden`). Only layer 0's
+                # and the first one of layer 1, for the check below, are kept; the rest held every
+                # token of every batch of every layer (0.2 MB a token on Gemma 4 E2B).
+                if index > 1 or (index == 1 and calls[1]):
+                    args, kwargs = with_hidden(args, kwargs, None)
+                calls[index].append((args, kwargs))
             return hook
 
         hooks = [layer.register_forward_pre_hook(hook_for(i), with_kwargs=True)
@@ -2694,6 +2731,7 @@ def main(spec_path, result_path):
             want = hidden_of(*calls[1][0])
             if not torch.allclose(again, want, rtol=1e-4, atol=1e-5):
                 raise ValueError("replaying a layer did not give the next layer's input")
+            calls[1][0] = with_hidden(*calls[1][0], None)
         return calls, masks
 
     def quantise_group(names, h):
@@ -2917,13 +2955,10 @@ def main(spec_path, result_path):
     tok.save_pretrained(out)
     # The names on file are not always the module names (transformers renames some on save):
     # each on-grid weight is found in what was written by its value, and recorded by its key.
-    from safetensors.numpy import load_file
-
     saved = [
-        (key, digest(value))
+        (key, value)
         for path in sorted(out.glob("*.safetensors"))
-        for key, value in load_file(str(path)).items()
-        if value.ndim == 2 and value.dtype.kind == "f"
+        for key, value in saved_digests(path)
     ]
     report["on_grid"], missing = core.keys_by_value(grid, saved)
     # Which key each module's weight was saved under, for the tuning step (`int4_tune`), which
@@ -3071,13 +3106,66 @@ def stored_int8(model, litertlm, section, tensor, q):
 
 def per_channel_check(codes, scales, weight):
     """Whether `codes` at `scales` are `weight` rounded as the quantizer rounds an int8 per-channel
-    tensor: one scale a row of max(max |w|, 1e-9) / 127, each integer the nearest within
-    -128..127. Scales are held to 1e-5 of that, every value to half a step of its weight (with a
-    thousandth of a step for the float arithmetic of a tie)."""
+    tensor: one scale a row of max(max |w|, 1e-9) / 127, each integer the nearest to w / scale
+    within -128..127. Scales are held to 1e-5 of that. Each integer is held to the nearest itself;
+    the other neighbour passes only where w / scale is a half within float32's error, a tie the
+    quantizer's float32 arithmetic may round either way."""
     expected = np.maximum(np.abs(weight).max(axis=1), 1e-9) / 127.0
     scale_rel = float(np.max(np.abs(scales - expected) / expected))
-    err = np.abs(codes.astype(np.float32) * scales[:, None] - weight)
-    off = int(np.count_nonzero(err > 0.5005 * scales[:, None] + 1e-12))
+    x = weight.astype(np.float64) / expected.astype(np.float64)[:, None]
+    nearest = np.clip(np.rint(x), -128, 127)
+    tie = np.abs(np.abs(x - np.floor(x)) - 0.5) <= (
+        8 * np.finfo(np.float32).eps * np.maximum(np.abs(x), 1.0))
+    other = np.clip(np.where(nearest > x, nearest - 1, nearest + 1), -128, 127)
+    got = codes.astype(np.int64)
+    ok = (got == nearest) | (tie & (got == other))
+    off = int(np.count_nonzero(~ok))
+    return {"scale_max_rel": scale_rel, "values_off": off,
+            "equal": bool(scale_rel <= 1e-5 and off == 0)}
+
+
+# Rows a check reads at once: about 2**24 values, a few hundred MB of float64 at most.
+CHECK_VALUES = 1 << 24
+
+
+def tensor_shapes(path):
+    "Each tensor's shape in a safetensors file, from its header, no tensor read."
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="numpy") as f:
+        return {name: tuple(f.get_slice(name).get_shape()) for name in f.keys()}
+
+
+class Rows:
+    "A checkpoint weight read in rows from its safetensors file, as float32."
+
+    def __init__(self, path, name, shape):
+        self.path, self.name, self.shape = path, name, tuple(int(x) for x in shape)
+
+    def read(self, start, stop):
+        from safetensors import safe_open
+
+        try:
+            with safe_open(str(self.path), framework="numpy") as f:
+                return np.asarray(f.get_slice(self.name)[start:stop], dtype=np.float32)
+        except (TypeError, ValueError):
+            # numpy has no bfloat16, and most checkpoints of the Gemma 4 family are saved in it.
+            with safe_open(str(self.path), framework="pt") as f:
+                return f.get_slice(self.name)[start:stop].float().numpy()
+
+
+def per_channel_check_rows(codes, scales, weight, step=None):
+    """`per_channel_check` of a weight (`Rows`, or an array) a block of rows at a time: the verdict
+    is the whole weight's, the memory a block's."""
+    rows, cols = weight.shape
+    step = step or max(1, CHECK_VALUES // max(cols, 1))
+    read = weight.read if hasattr(weight, "read") else (
+        lambda start, stop: np.asarray(weight[start:stop], dtype=np.float32))
+    scale_rel, off = 0.0, 0
+    for start in range(0, rows, step):
+        stop = min(rows, start + step)
+        got = per_channel_check(codes[start:stop], scales[start:stop], read(start, stop))
+        scale_rel, off = max(scale_rel, got["scale_max_rel"]), off + got["values_off"]
     return {"scale_max_rel": scale_rel, "values_off": off,
             "equal": bool(scale_rel <= 1e-5 and off == 0)}
 
@@ -3086,11 +3174,13 @@ VALUES_READ = {}
 
 
 def int8_values(model, litertlm, section, tensor, q, candidates):
-    """How a stored int8 table or projection compares with the checkpoint's weight it rounds:
-    among `candidates` (name -> float array) the one of its shape it is closest to. Once per
-    buffer and scales: several signatures read one table."""
+    """How a stored int8 table or projection compares with the checkpoint's weight it rounds: the
+    one of its shape among `candidates` (name -> float array), the weights this operand may be
+    (`int8_roles`). None of its shape, or more than one, fails: the operand is held to one weight
+    of its own, not to whichever matches. Once per buffer, scales and role: several signatures
+    read one table."""
     key = (section, int(tensor.buffer), tuple(q.scale) if q is not None and q.scale is not None
-           else None)
+           else None, tuple(sorted(candidates)))
     if key not in VALUES_READ:
         VALUES_READ[key] = _int8_values(model, litertlm, section, tensor, q, candidates)
     return VALUES_READ[key]
@@ -3101,47 +3191,61 @@ def _int8_values(model, litertlm, section, tensor, q, candidates):
     if stored is None:
         return {"equal": False, "detail": "not int8 with one scale a row"}
     codes, scales = stored
-    best = None
-    for key, weight in candidates.items():
-        if weight.shape != codes.shape:
-            continue
-        got = per_channel_check(codes, scales, weight)
-        if best is None or (got["values_off"], got["scale_max_rel"]) < (
-            best["values_off"], best["scale_max_rel"]
-        ):
-            best = dict(got, weight=key)
-    if best is None:
+    shaped = sorted(k for k, w in candidates.items() if w.shape == codes.shape)
+    if not shaped:
         return {"equal": False, "detail": f"no checkpoint weight of its shape {list(codes.shape)}"}
-    return best
+    if len(shaped) > 1:
+        return {"equal": False,
+                "detail": f"{len(shaped)} checkpoint weights of its shape ({', '.join(shaped)}), "
+                          "not one it is to round"}
+    return dict(per_channel_check_rows(codes, scales, candidates[shaped[0]]), weight=shaped[0])
+
+
+def int8_roles(weights, head_key):
+    """The checkpoint weights the output projection and the embedding tables are each to round
+    (`weights`: every two-dimensional embedding weight and the projection, by name). A projection
+    the checkpoint holds apart (`head_key`, a weight of its own: tie_word_embeddings false)
+    rounds that weight alone, and no table may round it. One it does not hold is tied to the
+    token table (transformers saves a tied projection as the table): it rounds a table."""
+    tables = {k: w for k, w in weights.items() if k != head_key}
+    if head_key is not None and head_key in weights:
+        return {head_key: weights[head_key]}, tables
+    return tables, tables
 
 
 def main(spec_path, result_path):
     from litert_quantizer.utils import litertlm_utils, tfl_flatbuffer_utils
-    from safetensors.numpy import load_file
+    from safetensors import safe_open
 
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     # The weights GPTQ put on the grid, by the keys they were saved under (the GPTQ step found
-    # each by its value in what it wrote: transformers renames some on save).
+    # each by its value in what it wrote: transformers renames some on save). Only those, and
+    # the tied table, are read.
     wanted = set(spec["on_grid"])
     table_key = spec.get("tied_table")
     checkpoint, table = {}, None
     for path in sorted(Path(spec["checkpoint"]).glob("*.safetensors")):
-        for name, value in load_file(str(path)).items():
-            if name in wanted:
-                checkpoint[name] = value.astype(np.float32)
-            if name == table_key:
-                table = value.astype(np.float32)
+        with safe_open(str(path), framework="numpy") as f:
+            for name in f.keys():
+                if name in wanted:
+                    checkpoint[name] = f.get_tensor(name).astype(np.float32)
+                if name == table_key:
+                    table = f.get_tensor(name).astype(np.float32)
     missing = sorted(wanted - set(checkpoint))
     # The float weights the int8 projection and tables round: every two-dimensional weight that
     # is an embedding table, and the projection GPTQ named, where the checkpoint holds it apart.
+    # Named and shaped here, not read: a weight is read in rows, and only where a stored
+    # tensor of its shape is compared with it (`int8_values`).
     int8_candidates = {}
     head_spec = spec.get("head_int8") or None
     if head_spec is not None or spec.get("tables_int8"):
         head_key = f"{head_spec['name']}.weight" if head_spec else None
         for path in sorted(Path(spec["checkpoint"]).glob("*.safetensors")):
-            for name, value in load_file(str(path)).items():
-                if value.ndim == 2 and ("embed" in name or name == head_key):
-                    int8_candidates[name] = value.astype(np.float32)
+            for name, shape in tensor_shapes(path).items():
+                if len(shape) == 2 and ("embed" in name or name == head_key):
+                    int8_candidates[name] = Rows(path, name, shape)
+    head_candidates, table_candidates = int8_roles(
+        int8_candidates, f"{head_spec['name']}.weight" if head_spec else None)
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
     shipped, other, seen, tied, lookups, fc_tables = [], [], set(), [], {}, set()
     # The output projection GPTQ left in float for the readback rules to round to int8 per
@@ -3180,7 +3284,7 @@ def main(spec_path, result_path):
                         table_readings.append(head_reading(
                             graph, t, t.quantization, t.name.decode("utf-8", "replace"),
                             int8_values(model, bundle, section, t, t.quantization,
-                                        int8_candidates)))
+                                        table_candidates)))
             continue
         encoder = "prefill_decode" not in kind
         # The tables an embedding lookup reads: a fully connected weight among them is an output
@@ -3204,7 +3308,7 @@ def main(spec_path, result_path):
                     table_readings.append(head_reading(
                         graph, t, t.quantization, t.name.decode("utf-8", "replace"),
                         int8_values(model, bundle, section, t, t.quantization,
-                                    int8_candidates)))
+                                    table_candidates)))
                 if op_name == "EMBEDDING_LOOKUP":
                     # The table each lookup reads: its integers' buffer and how its scales are
                     # read (buffer, type, shape). It shares the projection's table when an int4
@@ -3249,7 +3353,7 @@ def main(spec_path, result_path):
                 if is_head(head, name, tensor.shape):
                     heads.append(head_reading(
                         graph, tensor, q, name,
-                        int8_values(model, bundle, section, tensor, q, int8_candidates)))
+                        int8_values(model, bundle, section, tensor, q, head_candidates)))
                     continue
                 if tensor.type != INT4 or q is None or q.detailsType != BLOCKWISE:
                     bad = {"tensor": name, "type": int(tensor.type)}

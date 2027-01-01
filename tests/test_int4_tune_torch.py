@@ -900,3 +900,63 @@ def test_an_onnx_tuning_without_the_exporters_head_is_not_tuned(script, tmp_path
     )
     assert told["method"] == "not_tuned", told
     assert "8-bit output projection was not given" in told["reason"]
+
+
+def test_the_int8_check_reads_a_bfloat16_checkpoint_in_rows(tmp_path: Any) -> None:
+    """numpy has no bfloat16, the dtype most Gemma 4 family checkpoints are saved in: `Rows` reads
+    such a weight through torch, each row the float32 torch gives, and the check passes on it."""
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    weight = torch.randn(7, 64).to(torch.bfloat16)
+    path = tmp_path / "m.safetensors"
+    safetensors_torch.save_file({"model.embed_tokens.weight": weight}, str(path))
+    source = int4_gptq.COMPARE_SCRIPT
+    space: dict = {"__name__": "_compare_under_test", "__file__": str(int4_gptq.CORE_FILE)}
+    exec(source[: source.index("\ndef main(")], space)  # noqa: S102
+    rows = space["Rows"](path, "model.embed_tokens.weight", (7, 64))
+    read = rows.read(2, 5)
+    assert read.dtype == np.float32
+    assert np.array_equal(read, weight[2:5].float().numpy())
+    full = weight.float().numpy()
+    scales = (np.maximum(np.abs(full).max(axis=1), 1e-9) / 127.0).astype(np.float32)
+    codes = np.clip(np.rint(full / scales[:, None]), -128, 127).astype(np.int8)
+    assert space["per_channel_check_rows"](codes, scales, rows, step=3)["equal"]
+
+
+def test_the_read_back_digests_each_saved_float_weight_as_the_whole_file_read_did(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """After saving, each 2-D float tensor of the file is digested a block of rows at a time
+    (`saved_digests`), not the whole file read back beside the model: the same keys and the same
+    digests as reading it whole, the integer and 1-D tensors left out as before."""
+    numpy_st = pytest.importorskip("safetensors.numpy")
+    rng = np.random.default_rng(3)
+    tensors = {
+        "a.weight": rng.normal(size=(37, 24)).astype(np.float32),
+        "b.weight": rng.normal(size=(5, 8)).astype(np.float16),
+        "c.bias": rng.normal(size=(24,)).astype(np.float32),
+        "d.codes": rng.integers(0, 15, size=(6, 4)).astype(np.uint8),
+    }
+    path = tmp_path / "model.safetensors"
+    numpy_st.save_file(tensors, str(path))
+    script = int4_gptq.gptq_script()
+    (tmp_path / "gptq_core.py").write_bytes(int4_gptq.CORE_FILE.read_bytes())
+    monkeypatch.delitem(sys.modules, "gptq_core", raising=False)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    space: dict = {"__name__": "gptq_under_test", "__file__": str(tmp_path / "gptq.py")}
+    exec(compile(script[: script.index("\ndef main(")], "gptq_script.py", "exec"), space)  # noqa: S102
+    space["DIGEST_VALUES"] = 50  # two rows of a.weight a block: 19 blocks, the last one row
+    whole = [
+        (key, space["digest"](value))
+        for key, value in numpy_st.load_file(str(path)).items()
+        if value.ndim == 2 and value.dtype.kind == "f"
+    ]
+    assert sorted(space["saved_digests"](path)) == sorted(whole)
+    assert {key for key, _ in whole} == {"a.weight", "b.weight"}
+
+
+def test_gptq_replays_each_layer_though_it_keeps_no_later_layers_input(tmp_path, monkeypatch):
+    """The capture keeps layer 0's inputs and layer 1's first, for the replay check, and no other
+    layer input: each later one is given the quantised previous layer's output instead. The step
+    still takes the replay path; a capture that fails falls back to the slower general path."""
+    _, _, _, _, report = _gptq_on_a_small_qwen2(tmp_path, monkeypatch, int4_gptq.LITERT_GRID)
+    assert report["hessians"].startswith("each layer replayed"), report["hessians"]

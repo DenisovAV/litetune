@@ -104,8 +104,8 @@ def head8(
 ) -> tuple[dict[str, Any] | None, str]:
     """The exporter's 8-bit output projection, computed where the exporter computes it: in
     `env`, the ONNX build environment, by onnxruntime's MatMulNBitsQuantizer called as that
-    exporter calls it (k_quant at 8 bits in blocks of 32; the builder's with zero points,
-    `onnx_convert`'s `k_quant_last`, mobius' symmetric, `onnx_mobius.quantize_decoder`), on the
+    exporter calls it (k_quant at 8 bits in blocks of 32 with zero points: the builder's
+    `onnx_convert`'s `k_quant_last`, mobius' `onnx_mobius.quantize_decoder`), on the
     checkpoint's float projection (`get_output_embeddings`). Returns what `int4_tune.run_tune`
     hands the student -- the dequantised values (`values`, a .npy), the digest of what is stored
     (`head_digest`), whether the token table reads the same 8 bits, and `table`, how the folder
@@ -143,8 +143,13 @@ def head8(
         return None, f"the 8-bit output projection step exited {proc.returncode}: {tail}"
     if not isinstance(said, dict) or not isinstance(said.get("digest"), str):
         return None, "the 8-bit output projection step gave no digest"
-    stored = "8 bits in blocks of 32, " + (
-        "symmetric (mobius)" if symmetric else "with zero points (the builder's k_quant_last)"
+    # What the quantizer stored, not what it was asked: `symmetric` is passed as each exporter
+    # passes it, and k_quant does not read it (its config takes no `is_symmetric`, and its path
+    # hands `rtn_quantize` the ratios and the algorithm alone: onnxruntime 1.32.0
+    # quantization/matmul_nbits_quantizer.py:107-138, 1614-1628), so both exporters'
+    # projections hold zero points.
+    stored = "8 bits in blocks of 32 " + (
+        "with zero points (k_quant)" if said.get("zero_points") else "without zero points"
     )
     return {
         "values": str(work / HEAD8_VALUES),
@@ -203,7 +208,8 @@ def main(spec_path, result_path):
     values = (values * scale.astype(np.float32).reshape(rows, -1)[..., None]).reshape(rows, -1)
     np.save(spec["values"], np.ascontiguousarray(values[:, :cols]))
     with open(result_path, "w", encoding="utf-8") as f:
-        json.dump({"digest": head_digest(np, codes, scale, zero), "shape": [rows, cols]}, f)
+        json.dump({"digest": head_digest(np, codes, scale, zero), "shape": [rows, cols],
+                   "zero_points": zero is not None}, f)
 
 
 if __name__ == "__main__":

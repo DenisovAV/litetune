@@ -2380,9 +2380,9 @@ def _tuned_int4(
         return None
     # The exporter's 8-bit output projection, computed in the build environment, where its
     # quantizer is (the tuning's may not have onnxruntime: `envs.EXPORT_VISION`), as that exporter
-    # quantizes it: the builder's with zero points, mobius' symmetric. The student reads it as
-    # stored, and its token table as the folder stores that (`student_table`); the write step
-    # holds the CPU folder's projection to it.
+    # quantizes it, with zero points (k_quant, for the builder and mobius alike). The student
+    # reads it as stored, and its token table as the folder stores that (`student_table`); the
+    # write step holds the CPU folder's projection to it.
     table = student_table(result.family)
     head8, said = int4_onnx.head8(
         request.build_env,

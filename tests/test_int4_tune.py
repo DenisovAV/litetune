@@ -482,7 +482,7 @@ def test_the_tuning_reads_general_text_whole_as_gptq_does_and_a_split_as_before(
     request_for,  # noqa: F811
     split,  # noqa: F811
 ):
-    """General text is whole paragraphs for a checkpoint without a chat template in GPTQ and the
+    """General text is whole paragraphs for a checkpoint whose rows are raw text in GPTQ and the
     tuning alike (`int4_gptq.calibration_ids`); a split's rows are not."""
     run_export(request_for(("int4-tuned",), gptq=True))
     (gptq,) = tune_fake.gptq_runs

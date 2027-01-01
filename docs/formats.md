@@ -215,10 +215,11 @@ size do not change. How:
   shard of C4's English validation set (`en/c4-validation.00000-of-00008.json.gz`), at pinned
   revisions of `Salesforce/wikitext` and `allenai/c4`, shuffled with seed 0 and drawn from as
   above, each row the first 300 words of a paragraph or document of at least 40. An evaluation on that shard
-  can hold documents the calibration read; the file named below lists them. A checkpoint with a
-  chat template takes each row through it, the first half as the user's turn and the rest as the
-  reply, as the runtime renders what it is given; one without a chat template takes the
-  paragraph whole, as raw text, its two halves joined again and tokenized once.
+  can hold documents the calibration read; the file named below lists them. A checkpoint whose
+  prompts the runtime renders through its chat template (the prompt mode its record names; with
+  no record, whether it has a chat template) takes each row through it, the first half as the
+  user's turn and the rest as the reply, as the runtime renders what it is given; any other takes
+  the paragraph whole, as raw text, its two halves joined again and tokenized once.
   The file is built once, in an environment of its own
   (`calibration-text`), checked against its sha256 and kept in litetune's cache under
   `calibration/`. The text is downloaded from the Hugging Face Hub on the first such convert and
@@ -364,7 +365,7 @@ toward the float model's answers:
   LiteRT-LM's CPU does: its inputs dynamic int8 a row, as XNNPACK makes them, its scales in the
   format the bundle stores. It reads the token table and the output projection as the file
   stores them: int8 per channel in a `.litertlm`, and on ONNX the exporter's 8 bits in blocks
-  of 32 for the projection (the builder's with zero points, mobius' symmetric) and for a table
+  of 32 with zero points (k_quant, for the builder and mobius alike) for the projection and for a table
   that shares it, which the write step then requires the CPU folder's projection to hold, code
   for code (`student_table`, `student_head`). Gemma 4's and Nemotron 3.5 Bolt's token table,
   which mobius' embedding graph stores at 8 bits in blocks of 32 apart from the projection, is

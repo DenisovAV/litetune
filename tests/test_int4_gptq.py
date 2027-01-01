@@ -2319,7 +2319,7 @@ def run_compare(
     (fake / "litert_quantizer" / "utils" / "tfl_flatbuffer_utils.py").write_text(
         "TFL_OP_CODE_TO_NAME = {9: 'FULLY_CONNECTED', 7: 'EMBEDDING_LOOKUP'}\n"
     )
-    (fake / "safetensors" / "__init__.py").write_text("")
+    (fake / "safetensors" / "__init__.py").write_text(FAKE_SAFE_OPEN)
     (fake / "safetensors" / "numpy.py").write_text(
         "import numpy as np\n\n\ndef load_file(path):\n    return dict(np.load(path))\n"
     )
@@ -2821,7 +2821,7 @@ class CharTokenizer:
 
 @pytest.mark.parametrize("whole", [True, False])
 def test_general_text_without_a_template_is_one_paragraph_tokenized_once(gptq_script_module, whole):
-    """A checkpoint without a chat template calibrates on general text as the paragraph reads:
+    """A checkpoint whose rows are raw text calibrates on general text as the paragraph reads:
     its halves joined by the space `general_text` split them at, tokenized once, BOS first and
     the EOS last. Without `whole_rows` (rows of a task) the halves stay as training reads them."""
     tok = CharTokenizer()
@@ -3264,6 +3264,140 @@ def test_the_compare_script_reads_int8_values_against_the_weight_of_their_shape(
     space["VALUES_READ"].clear()
     got = space["int8_values"](None, None, 0, tensor, q, {"other": np.zeros((4, 4))})
     assert not got["equal"] and "no checkpoint weight of its shape" in got["detail"]
+
+
+# `safetensors.safe_open` over the fake checkpoint, an .npz: its names, a tensor whole, and a
+# tensor's slice with its shape, as the compare script reads them.
+FAKE_SAFE_OPEN = """
+import numpy as np
+
+
+class _Slice:
+    def __init__(self, value):
+        self.value = value
+
+    def get_shape(self):
+        return list(self.value.shape)
+
+    def __getitem__(self, key):
+        return self.value[key]
+
+
+class _Open:
+    def __init__(self, path):
+        self.data = dict(np.load(path))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def keys(self):
+        return list(self.data)
+
+    def get_tensor(self, name):
+        return self.data[name]
+
+    def get_slice(self, name):
+        return _Slice(self.data[name])
+
+
+def safe_open(path, framework="numpy"):
+    return _Open(path)
+"""
+
+
+def _values_of(space, codes, scales, candidates):
+    space["stored_int8"] = lambda *a: (codes, scales)
+    space["VALUES_READ"].clear()
+    tensor = type("T", (), {"buffer": 1})()
+    q = type("Q", (), {"scale": list(scales)})()
+    return space["int8_values"](None, None, 0, tensor, q, candidates)
+
+
+@pytest.mark.parametrize("stored", ["head", "table"])
+def test_an_untied_head_and_table_are_each_held_to_their_own_weight(stored):
+    """With the projection a weight of its own (tie_word_embeddings false), the head rounds that
+    weight and the table its own: a head storing the table's rounding fails, and a table storing
+    the head's, though each equals a weight of its shape."""
+    space = _compare_namespace()
+    rng = np.random.default_rng(2)
+    weights = {
+        "model.embed_tokens.weight": rng.normal(size=(8, 32)).astype(np.float32),
+        "lm_head.weight": rng.normal(size=(8, 32)).astype(np.float32),
+    }
+    heads, tables = space["int8_roles"](weights, "lm_head.weight")
+    assert set(heads) == {"lm_head.weight"} and set(tables) == {"model.embed_tokens.weight"}
+    own = "lm_head.weight" if stored == "head" else "model.embed_tokens.weight"
+    other = "model.embed_tokens.weight" if stored == "head" else "lm_head.weight"
+    candidates = heads if stored == "head" else tables
+    right = _values_of(space, *_rounded(weights[own]), candidates)
+    assert right["equal"] and right["weight"] == own
+    swapped = _values_of(space, *_rounded(weights[other]), candidates)
+    assert not swapped["equal"], swapped
+
+
+def test_a_tied_head_is_held_to_the_token_table_it_is_saved_as():
+    """A projection the checkpoint does not hold apart is tied: transformers saves it as the
+    token table, which the head is to round. Two tables of the head's shape leave no one weight
+    it rounds, and fail."""
+    space = _compare_namespace()
+    rng = np.random.default_rng(3)
+    table = rng.normal(size=(8, 32)).astype(np.float32)
+    heads, _ = space["int8_roles"]({"model.embed_tokens.weight": table}, "lm_head.weight")
+    got = _values_of(space, *_rounded(table), heads)
+    assert got["equal"] and got["weight"] == "model.embed_tokens.weight"
+    two = {"model.embed_tokens.weight": table, "model.other_embed.weight": table * 2}
+    heads, _ = space["int8_roles"](two, "lm_head.weight")
+    got = _values_of(space, *_rounded(table), heads)
+    assert not got["equal"] and "2 checkpoint weights of its shape" in got["detail"]
+
+
+@pytest.mark.parametrize(
+    "row, codes, equal",
+    [
+        ([127.0, 0.5001], [127, 1], True),
+        # Off the nearest integer by less than the half step a value check allows.
+        ([127.0, 0.5001], [127, 0], False),
+        ([127.0, 0.4999], [127, 1], False),
+        # A half within float32's error: the quantizer may round it either way.
+        ([127.0, 0.5], [127, 0], True),
+        ([127.0, 0.5], [127, 1], True),
+        ([127.0, 0.5], [127, 2], False),
+    ],
+)
+def test_each_int8_code_is_the_nearest_integer_a_tie_either_neighbour(row, codes, equal):
+    check = _compare_namespace()["per_channel_check"]
+    weight = np.asarray([row], dtype=np.float32)
+    got = check(np.asarray([codes], dtype=np.int8), np.asarray([1.0], np.float32), weight)
+    assert got["equal"] is equal, got
+
+
+def test_the_int8_check_reads_a_weight_in_blocks_of_rows_to_the_same_verdict(tmp_path, monkeypatch):
+    """A weight is read from its safetensors file in blocks of rows (`Rows`): the verdict is the
+    whole weight's, a wrong integer in the first block and one in the last both counted."""
+    import types
+
+    fake = types.ModuleType("safetensors")
+    exec(FAKE_SAFE_OPEN, fake.__dict__)  # noqa: S102
+    monkeypatch.setitem(sys.modules, "safetensors", fake)
+    space = _compare_namespace()
+    weight = np.random.default_rng(4).normal(size=(10, 64)).astype(np.float32)
+    with open(tmp_path / "m.safetensors", "wb") as handle:
+        np.savez(handle, **{"model.embed_tokens.weight": weight})
+    shapes = space["tensor_shapes"](tmp_path / "m.safetensors")
+    assert shapes == {"model.embed_tokens.weight": (10, 64)}
+    rows = space["Rows"](tmp_path / "m.safetensors", "model.embed_tokens.weight", (10, 64))
+    codes, scales = _rounded(weight)
+    whole = space["per_channel_check"](codes, scales, weight)
+    assert space["per_channel_check_rows"](codes, scales, rows, step=3) == whole
+    assert whole["equal"]
+    codes = codes.copy()
+    for row in (1, 9):
+        codes[row, 5] += 1 if codes[row, 5] < 127 else -1
+    got = space["per_channel_check_rows"](codes, scales, rows, step=3)
+    assert not got["equal"] and got["values_off"] == 2
 
 
 @pytest.mark.parametrize(
