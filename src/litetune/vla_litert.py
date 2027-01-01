@@ -4272,7 +4272,7 @@ def int4_from_gptq(spec, entry, np, gptq, graphs_answer, out_dir, vanishing_of):
             block["generated"] = build_graph(entry, src, dst, entry["gptq"]["readback"], g,
                                              vanishing_of, block,
                                              (off, entry["gptq"]["off_grid_rule"]))
-            files.append((str(dst), off["ops"], multiples_of(off)))
+            files.append((str(dst), off["rounded"], multiples_of(off)))
     except Stopped as exc:
         if exc.phase != "quantize":
             raise
@@ -5041,7 +5041,7 @@ def off_grid_fully_connected(np, core, path, grid, block):
                 "tensor": tensor.Name().decode("utf-8", "replace"), "shape": shape, "ops": [],
                 "values": np.frombuffer(np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(),
                                         dtype=np.float32).reshape(shape)})
-            entry["ops"].append(sub.Tensors(op.Outputs(0)).Name().decode())
+            entry["ops"].append((g, sub.Tensors(op.Outputs(0)).Name().decode()))
     present.update(digest(e["values"]) for e in weights.values())
     on_grid = {digest(v) for v in grid.values()}
     off = []
@@ -5064,7 +5064,10 @@ def off_grid_fully_connected(np, core, path, grid, block):
                 closest = {"closest": name, "scale": scale, "residual": residual}
         off.append({"tensor": entry["tensor"], "shape": entry["shape"], "ops": entry["ops"],
                     **(closest or {"closest": None})})
-    ops = sorted({s for e in off for s in e["ops"]})
+    # The int4 rule selects the ops by name, in every graph (`regex`); the check counts as
+    # rounded only those of the graph the float file has them in (`rounded`).
+    rounded = sorted({at for e in off for at in e["ops"]})
+    ops = sorted({name for _, name in rounded})
     shapes = collections.Counter("x".join(map(str, e["shape"])) for e in off)
     regex = ("^(?:" + "|".join(re.escape(n) for n in ops) + ");$") if ops else None
     # A weight no multiple of a GPTQ weight (relative residual over 1e-3, `absent_explained`'s
@@ -5080,7 +5083,7 @@ def off_grid_fully_connected(np, core, path, grid, block):
                       if k > 1]
     return {"select": "off_grid", "block": block, "ops": ops, "weights": len(off),
             "not_multiple": not_multiple, "multiples": multiples, "ambiguous": ambiguous,
-            "ops_not_unique": ops_not_unique,
+            "ops_not_unique": ops_not_unique, "rounded": [list(at) for at in rounded],
             "weight_shapes": dict(sorted(shapes.items())), "regex": regex,
             "tensors": [{k: v for k, v in e.items() if k != "ops"} | {"ops": len(e["ops"])}
                         for e in off],
@@ -5191,7 +5194,8 @@ def grid_check_files(np, core, files, grid, block):
     one graph holds is not absent for being missing from another (`core.match_exact`). In each
     file, those in blocks of `block` are compared as they are, the channelwise ones by their
     integers (`channelwise_reading`, under "channelwise"). Weights another rule wrote (int8)
-    are counted, not compared, and so are those of `rounded_ops`, the off-grid ones the int4
+    are counted, not compared, and so are those of `rounded_ops`, (subgraph, op name) pairs
+    (`rounded_at`), the off-grid ones the int4
     rule rounded (`off_grid_fully_connected`); an int4 weight in blocks of another size, or
     with scales that are not float16 one per row and block, or a channelwise one whose scales
     are not one a row, or not finite and positive, is listed under `not_int4_block32`; an op
@@ -5221,7 +5225,7 @@ def grid_check_files(np, core, files, grid, block):
     by_other_rules = collections.Counter()
     rounded = 0
     for path, rounded_ops, *factors in files:
-        got = _file_readings(np, core, schema, path, grid, block, set(rounded_ops), taken,
+        got = _file_readings(np, core, schema, path, grid, block, rounded_at(rounded_ops), taken,
                              rows_report, (factors or [None])[0] or {})
         shipped += got["shipped"]
         other += [o for o in got["other"] if o not in other]
@@ -5236,6 +5240,18 @@ def grid_check_files(np, core, files, grid, block):
     report["channelwise"] = rows_report
     report.pop("pairs", None)
     return report
+
+
+def rounded_at(rounded_ops):
+    """`grid_check_files`' rounded ops as a set of (subgraph, op name): an op is known by its
+    output's name within its graph only (`off_grid_fully_connected`'s "rounded"). A bare name,
+    which would count an op of that name in any graph as rounded, is refused."""
+    out = set()
+    for at in rounded_ops or ():
+        if isinstance(at, str) or len(at) != 2:
+            raise TypeError(f"a rounded op is (subgraph, name), not {at!r}")
+        out.add((int(at[0]), str(at[1])))
+    return out
 
 
 def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows_report,
@@ -5308,7 +5324,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             seen.add((g, tensor.Buffer()))
             # The int4 rule's own: int4 in blocks of `block` read like any other, its values the
             # quantizer's, so not compared with GPTQ's.
-            by_rule = op_name in rounded_ops
+            by_rule = (g, op_name) in rounded_ops
             if by_rule and details is None:
                 bad = {"tensor": name, "rounded_by_rule": True, "block": None,
                        "type": int(tensor.Type())}
@@ -5417,7 +5433,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
     repeated = {k for k, n in op_names.items() if n > 1} | {
         tuple(k) for k in (factors or {}).get("ops_not_unique") or ()}
     held_to = set(consumers) | {k for k, ats in op_reads.items() if any(map(folded, ats))}
-    ambiguous = sorted(k for k in repeated if k in held_to or k[1] in rounded_ops)
+    ambiguous = sorted(k for k in repeated if k in held_to or k in rounded_ops)
     for g, op_name in ambiguous:
         other.append({"subgraph": g, "op": op_name, "op_name_not_unique": True})
     # Every op that read a folded weight in the float file reads, here, a weight matched at one
@@ -5564,7 +5580,7 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
                           f"{str(exc)[:600]}"})
         else:
             held = phase("audit", lambda: grid_check(
-                np, core, out, gptq["grid"], entry["weight_block"], off["ops"],
+                np, core, out, gptq["grid"], entry["weight_block"], off["rounded"],
                 multiples_of(off)))
             # A weight the converter scaled is in the grid under its scaled name as well
             # (`rescale_off_grid`), and `grid_check` looks for that one too.
@@ -5808,6 +5824,7 @@ GPTQ_FILE_SOURCE: Final = script_functions(
         "absent_explained",
         "grid_check",
         "grid_check_files",
+        "rounded_at",
         "_file_readings",
         "channelwise_reading",
     ),

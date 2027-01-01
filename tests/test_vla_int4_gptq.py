@@ -542,8 +542,12 @@ def _fake_file(
     ops: list[_Op],
     buffers: dict[int, _Buf],
     codes: list[int] | None = None,
+    graphs: list[list[_Op]] | None = None,
 ) -> None:
+    """A file of one subgraph over `ops`, or of one a list of `graphs` (the ops of each, all
+    over `tensors`: a fake's subgraphs may share one tensor table)."""
     codes_: list[int] = codes or [FC, DEQ]
+    graphs_: list[list[_Op]] = graphs if graphs is not None else [ops]
 
     class Code:
         def __init__(self, builtin: int) -> None:
@@ -556,11 +560,14 @@ def _fake_file(
             return 0
 
     class Sub:
+        def __init__(self, g: int) -> None:
+            self.ops = graphs_[g]
+
         def OperatorsLength(self) -> int:  # noqa: N802
-            return len(ops)
+            return len(self.ops)
 
         def Operators(self, i: int) -> _Op:  # noqa: N802
-            return ops[i]
+            return self.ops[i]
 
         def Tensors(self, i: int) -> _T:  # noqa: N802
             return tensors[i]
@@ -577,10 +584,10 @@ def _fake_file(
             return Code(codes_[i])
 
         def SubgraphsLength(self) -> int:  # noqa: N802
-            return 1
+            return len(graphs_)
 
         def Subgraphs(self, i: int) -> Sub:  # noqa: N802
-            return Sub()
+            return Sub(i)
 
         def Buffers(self, i: int) -> _Buf:  # noqa: N802
             return buffers[i]
@@ -1055,7 +1062,7 @@ def test_the_comparison_counts_the_rounded_off_grid_weights_apart(monkeypatch, t
     graph = tmp_path / "model.tflite"
     graph.write_bytes(raw)
     _fake_file(monkeypatch, tensors, ops, buffers)
-    got = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32, ["rounded;out"])
+    got = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32, [(0, "rounded;out")])
     assert (got["shipped"], got["equal"], got["rounded_off_grid"]) == (1, 1, 1)
     assert got["unmatched"] == [] and got["absent"] == []
 
@@ -1123,7 +1130,12 @@ def test_a_refused_readback_is_not_built_again_from_the_float_file_rounded(monke
         Path(out).write_bytes(b"tfl")
 
     ns["quantize"] = quantize
-    ns["off_grid_fully_connected"] = lambda *a: {"select": "off_grid", "regex": None, "ops": []}
+    ns["off_grid_fully_connected"] = lambda *a: {
+        "select": "off_grid",
+        "regex": None,
+        "ops": [],
+        "rounded": [],
+    }
     ns["gptq_core"] = lambda: None
     ns["parity"] = lambda *a: pytest.fail("a parity run for an int4 that is not written")
     ns["audit"] = lambda out: {}
@@ -1278,6 +1290,7 @@ def test_the_success_path_quantizes_the_gptq_file_with_the_readback_rules_and_ch
         "select": "off_grid",
         "regex": "^c96;$",
         "ops": ["c96;"],
+        "rounded": [[0, "c96;"]],
         "weights": 1,
         "not_multiple": 0,
         "multiples": [{"weight": "m.c", "factor": 0.125, "subgraph": 0, "tensor": "c"}],
@@ -1315,7 +1328,7 @@ def test_the_success_path_quantizes_the_gptq_file_with_the_readback_rules_and_ch
     ((src, recipe),) = quantized
     assert src == "gptq.tflite"
     assert recipe == [{"base": "readback.json"}, {"r": "octav", "regex": "^c96;$"}]
-    assert seen["grid"] is grid and seen["rounded"] == ["c96;"]
+    assert seen["grid"] is grid and seen["rounded"] == [[0, "c96;"]]
     # The converter's constants the float file holds are the only factors other than 1 the
     # channelwise reading may take.
     assert seen["factors"] == {(0, "c"): {"m.c": [0.125]}}
@@ -1517,7 +1530,7 @@ def test_a_weight_the_int4_rule_rounded_must_be_int4_in_blocks_of_32(monkeypatch
         graph = tmp_path / f"m{block}.tflite"
         graph.write_bytes(raw)
         _fake_file(monkeypatch, tensors, ops, buffers)
-        got = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32, ["rounded;out"])
+        got = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32, [(0, "rounded;out")])
         if ok:
             assert got["rounded_off_grid"] == 1 and got["not_int4_block32"] == []
         else:
@@ -1578,7 +1591,12 @@ def test_litetunes_own_analysis_failing_stops_the_recipe_instead_of_rounding(mon
     ns["audit"] = lambda out: {}
     ns["weight_audit"] = lambda out, block: []
     ns["gptq_core"] = lambda: None
-    ns["off_grid_fully_connected"] = lambda *a: {"regex": None, "ops": [], "tensors": []}
+    ns["off_grid_fully_connected"] = lambda *a: {
+        "regex": None,
+        "ops": [],
+        "rounded": [],
+        "tensors": [],
+    }
     entry = {
         "out": str(tmp_path / "int4" / "model.tflite"),
         "quantizer": "int4.json",
@@ -1661,7 +1679,7 @@ def test_a_weight_the_int4_rule_rounded_is_read_as_strictly_as_gptqs(monkeypatch
     graph = tmp_path / "m.tflite"
     graph.write_bytes(raw)
     _fake_file(monkeypatch, tensors, ops, buffers)
-    got = ns["grid_check"](np, core, str(graph), {}, 32, ["rounded;out"])
+    got = ns["grid_check"](np, core, str(graph), {}, 32, [(0, "rounded;out")])
     assert got["not_int4_block32"] == [{"tensor": "fc0", "scales_type": F32}]
     assert got["rounded_off_grid"] == 0
     # float16 scales, read a second time with other values by another op: readings differ.
@@ -1673,7 +1691,7 @@ def test_a_weight_the_int4_rule_rounded_is_read_as_strictly_as_gptqs(monkeypatch
     )
     ops.append(_Op(0, [0, len(tensors) - 1], output=len(tensors) - 4))
     _fake_file(monkeypatch, tensors, ops, buffers)
-    got = ns["grid_check"](np, core, str(graph), {"m.x": a[2]}, 32, ["rounded;out"])
+    got = ns["grid_check"](np, core, str(graph), {"m.x": a[2]}, 32, [(0, "rounded;out")])
     assert got["readings_differ"] == [{"tensor": "fc0"}] and got["rounded_off_grid"] == 1
 
 
@@ -2287,6 +2305,151 @@ def test_a_repeated_op_name_one_of_whose_ops_reads_the_fold_is_refused(monkeypat
     assert not int4_gptq.judge(got).passed
 
 
+def _two_graph_files(np, core, tmp_path, monkeypatch, second):
+    """A float file and its int4 file of two graphs over one tensor table: graph 0 an op `out`
+    on a weight off the grid (which the int4 rule rounds), graph 1 an op also named `out` and
+    an op `copy`, both on GPTQ's weight (two tensors of its values). `second` is what graph 1's
+    `out` holds in int4: GPTQ's integers, or corrupted ones. The float file's off-grid account,
+    and the int4 file in place for `grid_check`."""
+    a = _on_grid(np, core, 1)
+    rng = np.random.default_rng(7)
+    rough = rng.normal(size=(4, 64)).astype(np.float32)
+    floats = [
+        _T("x", F32, [1, 64], 0),
+        _T("rough", F32, [4, 64], 20),
+        _T("gptq", F32, [4, 64], 21),
+        _T("gptq_copy", F32, [4, 64], 22),
+        _T("out", F32, [1, 4], 0),
+        _T("copy", F32, [1, 4], 0),
+    ]
+    raw_of = {20: rough, 21: a[2], 22: a[2]}
+    buffers = {
+        b: _Buf(np.ascontiguousarray(v, np.float32).view(np.uint8).reshape(-1))
+        for b, v in raw_of.items()
+    }
+    float_file = tmp_path / "gptq.tflite"
+    float_file.write_bytes(b"")
+    float_graphs = [[_Op(0, [0, 1], 4)], [_Op(0, [0, 2], 4), _Op(0, [0, 3], 5)]]
+    _fake_file(monkeypatch, floats, [], buffers, graphs=float_graphs)
+    grid = {"m.a": a[2]}
+    off = _script()["off_grid_fully_connected"](np, core, str(float_file), grid, 32)
+    q_rough, s_rough = core.rtn(rough)
+    held = a[0].copy()
+    if second == "corrupted":
+        held[0, 0] = held[0, 0] + 1 if held[0, 0] < 7 else held[0, 0] - 1
+    tensors, _, int4_buffers, raw = _layout(np, core, [(q_rough, s_rough), (held, a[1]), a[:2]])
+    tensors += [_T("out", F32, [1, 4], 0), _T("copy", F32, [1, 4], 0)]
+    out, copy = len(tensors) - 2, len(tensors) - 1
+    graph = tmp_path / "model.tflite"
+    graph.write_bytes(raw)
+    int4_graphs = [[_Op(0, [0, 1], out)], [_Op(0, [0, 3], out), _Op(0, [0, 5], copy)]]
+    _fake_file(monkeypatch, tensors, [], int4_buffers, graphs=int4_graphs)
+    return grid, off, graph
+
+
+@pytest.mark.parametrize("second", ["corrupted", "gptq"])
+def test_an_op_name_two_graphs_carry_is_rounded_only_in_the_graph_it_was_off_the_grid(
+    monkeypatch, tmp_path, second
+):
+    # Graph 0's `out` read a weight off the grid, which the int4 rule rounds and the check counts
+    # rather than compares. Graph 1's `out` is another op: it is compared as any other, so a
+    # corrupted weight there is refused even with a right copy of GPTQ's weight beside it, and
+    # GPTQ's own passes, the name repeating between graphs being no ambiguity.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    grid, off, graph = _two_graph_files(np, core, tmp_path, monkeypatch, second)
+    assert off["rounded"] == [[0, "out"]] and off["ops"] == ["out"]
+    got = ns["grid_check"](np, core, str(graph), grid, 32, off["rounded"], ns["multiples_of"](off))
+    from litetune import int4_gptq
+
+    assert got["rounded_off_grid"] == 1 and got["not_int4_block32"] == []
+    assert int4_gptq.judge(got).passed is (second == "gptq")
+
+
+@pytest.mark.parametrize("second", ["plain", "folded"])
+def test_a_fold_consumer_name_two_graphs_carry_is_held_in_its_own_graph_only(
+    monkeypatch, tmp_path, second
+):
+    # Graph 0's op `w` read -0.1 x GPTQ's weight in the float file, graph 1's op `w` GPTQ's
+    # weight as written. The fold, its consumer and the ops' readings are each known by graph
+    # and name: graph 1's `w` on GPTQ's weight passes, on the folded tensor it is refused.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    grid = {"model.action_out_proj": _folded_pair(np, core)["model.action_out_proj"]}
+    tuned = grid["model.action_out_proj"]
+    folded = (tuned * np.float32(-0.1)).astype(np.float32)
+    tensors = [
+        _T("x", F32, [1, 720], 0),
+        _T("plain", F32, [32, 720], 10),
+        _T("arith.constant2", F32, [32, 720], 11),
+        _T("w", F32, [1, 32], 0),
+    ]
+    buffers = {
+        10: _Buf(np.ascontiguousarray(tuned, np.float32).view(np.uint8).reshape(-1)),
+        11: _Buf(np.ascontiguousarray(folded, np.float32).view(np.uint8).reshape(-1)),
+    }
+    float_file = tmp_path / "gptq.tflite"
+    float_file.write_bytes(b"")
+    float_graphs = [[_Op(0, [0, 2], output=3)], [_Op(0, [0, 1], output=3)]]
+    _fake_file(monkeypatch, tensors, [], buffers, graphs=float_graphs)
+    off = ns["off_grid_fully_connected"](np, core, str(float_file), grid, 32)
+    assert sorted(ns["multiples_of"](off)["consumers"]) == [(0, "w")]
+    q, scales = core.minmax_rows(folded)
+    q_plain, scales_plain = core.minmax_rows(tuned)
+    int4 = [
+        _T("x", F32, [1, 720], 0),
+        _T("arith.constant2", I4, [32, 720], 10, _RowQuant(scales, 0)),
+        _T("w", F32, [1, 32], 0),
+        _T("plain", I4, [32, 720], 12, _RowQuant(scales_plain, 0)),
+    ]
+    graph = tmp_path / "model.tflite"
+    graph.write_bytes(b"")
+    reads = 3 if second == "plain" else 1
+    int4_graphs = [[_Op(0, [0, 1], output=2)], [_Op(0, [0, reads], output=2)]]
+    int4_buffers = {10: _Buf(_pack(np, q)), 12: _Buf(_pack(np, q_plain))}
+    _fake_file(monkeypatch, int4, [], int4_buffers, graphs=int4_graphs)
+    got = ns["grid_check"](np, core, str(graph), grid, 32, (), ns["multiples_of"](off))
+    from litetune import int4_gptq
+
+    if second == "plain":
+        assert got["not_int4_block32"] == [] and int4_gptq.judge(got).passed
+    else:
+        # No fold is on record for graph 1's tensor of that name: read at 1, it is no weight
+        # GPTQ wrote.
+        assert [u["tensor"] for u in got["unmatched"]] == ["arith.constant2"]
+        assert not int4_gptq.judge(got).passed
+
+
+def test_a_marked_op_name_is_marked_in_every_graph_as_the_rule_selects_it(monkeypatch, tmp_path):
+    # The vanishing-weight marks are the names the int4 rule's regex selects, in every graph:
+    # an op of a marked name in another graph is held to the same rule (int4 channelwise).
+    ns = _script()
+    tensors = [
+        _T("x", F32, [1, 64], 1),
+        _T("small", F32, [64, 64], 2),
+        _T("other", F32, [32, 64], 3),
+        _T("w;out", F32, [1, 64], 4),
+    ]
+    buffers = {1: _Buf(), 2: _Buf(b"\0" * 8), 3: _Buf(b"\0" * 8), 4: _Buf()}
+    graph = tmp_path / "vision.tflite"
+    graph.write_bytes(b"\0" * 128)
+    graphs = [[_Op(0, [0, 1], 3)], [_Op(0, [0, 2], 3)]]
+    _fake_file(monkeypatch, tensors, [], buffers, codes=[FC], graphs=graphs)
+    rows = ns["weight_audit"](str(graph), 32, {"w;out"})
+    assert rows == [["FULLY_CONNECTED", "FLOAT32", False, False, False, False, False, True, 2]]
+
+
+def test_a_rounded_op_given_by_its_name_alone_is_refused():
+    # A bare name would count an op of that name in every graph as rounded.
+    ns = _script()
+    assert ns["rounded_at"]([[1, "out"], (0, "in")]) == {(1, "out"), (0, "in")}
+    for bad in (["out"], [("out",)], [(0, "out", 1)]):
+        with pytest.raises(TypeError, match="a rounded op is"):
+            ns["rounded_at"](bad)
+
+
 def test_a_rounded_op_name_two_ops_carry_is_refused_not_counted(monkeypatch, tmp_path):
     # The int4 rule rounds the ops the float file names off the grid, and the check counts them
     # rather than compare them. A second op of that name reads a weight no rule rounded: counting
@@ -2304,7 +2467,7 @@ def test_a_rounded_op_name_two_ops_carry_is_refused_not_counted(monkeypatch, tmp
     graph = tmp_path / "model.tflite"
     graph.write_bytes(raw)
     _fake_file(monkeypatch, tensors, ops, buffers)
-    got = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32, ["rounded;out"])
+    got = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32, [(0, "rounded;out")])
     assert {"subgraph": 0, "op": "rounded;out", "op_name_not_unique": True} in got[
         "not_int4_block32"
     ]
@@ -2505,7 +2668,14 @@ def test_recipe_answer_audits_every_weight_unmarked_and_records_gptqs_account(
 
     def fake_off(np_: Any, core: Any, path: str, grid: Any, block: int):
         seen["off_path"] = path
-        return {"select": "off_grid", "regex": None, "ops": [], "weights": 0, "tensors": []}
+        return {
+            "select": "off_grid",
+            "regex": None,
+            "ops": [],
+            "rounded": [],
+            "weights": 0,
+            "tensors": [],
+        }
 
     def fake_weight_audit(out: Any, block: int, marked: Any = None) -> list[Any]:
         seen["marked"] = marked

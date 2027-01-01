@@ -472,17 +472,19 @@ def _from_gptq(
     offs = {
         "vision": {
             "ops": ["v"],
+            "rounded": [[0, "v"]],
             "in_graph": ["x1"],
             "multiples": [],
             "tensors": [{"tensor": "t1", "closest": "s1", "scale": 0.5, "residual": 0.0}],
         },
         "llm": {
             "ops": [],
+            "rounded": [],
             "in_graph": [],
             "tensors": [],
             "multiples": [{"weight": "m1", "factor": 0.25, "subgraph": 0, "tensor": "w"}],
         },
-        "head": {"ops": [], "in_graph": [], "tensors": [], "multiples": []},
+        "head": {"ops": [], "rounded": [], "in_graph": [], "tensors": [], "multiples": []},
     }
     seen: dict[str, Any] = {}
 
