@@ -3275,14 +3275,18 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
     - Stage A: any `torch.nn.ModuleList` whose children's `forward()` are called directly in order
       with contiguous targets (SmolVLA's vision encoder) captures layer-0 inputs once and replays
       layer-by-layer, advancing quantized `hidden`; a list the frame runs more than once (the
-      encoder, once a camera) is captured on every run, so each layer's Hessian holds them all.
+      encoder, once a camera) is captured on every run of every frame, whatever frame 0 ran, so
+      each layer's Hessian holds them all; with `after_last_call`, a frame that runs it fewer
+      times than frame 0 fails.
     - Stage B: once all targets inside `policy.model.embed_prefix` are quantized, `embed_prefix`
       outputs are memoized per frame (cloned on read).
     - Stage C: once all targets inside call #0 of `policy.model.vlm_with_expert.forward` are
       quantized, call #0's output (including its KV cache) is deep-cloned and memoized per frame
       after a two-call frame-0 check catches in-place cache mutation.
-    - Single-call groups (`call_counts == 1`) stop the forward immediately after reading their
-      input; multi-call groups (e.g. Euler denoising steps) run the full frame, or with
+    - Single-call groups (`call_counts == 1`) stop the forward once they have read as many inputs
+      as that frame holds (one whole pass over frames 1..N-1 counts each frame's calls first,
+      without `after_last_call`: a frame's cameras are not frame 0's); multi-call groups (e.g.
+      Euler denoising steps) run the full frame, or with
       `after_last_call` (a graph whose calls a frame are fixed: π0.5's and GR00T's unrolled
       heads) stop once they have read as many inputs as on frame 0, the rest of the frame
       being computed for nothing; a frame that reads fewer fails.
@@ -3516,6 +3520,49 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
         missed = [n for n in targets if n not in seen_order]
         alive.clear()
 
+        # Calls a frame, frame by frame: frame 0's from the discovery, the others' counted in one
+        # pass over them. A policy that embeds the cameras a frame holds (lerobot's SmolVLA,
+        # `prepare_images`: the image features present, then padding up to `empty_cameras`)
+        # runs its encoder and connector once a camera, and one frame's count is not another's;
+        # a frame stopped at frame 0's count would lose its other cameras' rows. A graph whose
+        # calls a frame are fixed (`after_last_call`) is held to frame 0's instead.
+        frame_calls = [dict(call_counts)]
+        frame_runs = [{ml_name: invoked_ml[ml_name].count(len(ml) - 1)
+                       for ml_name, ml, _ in ml_candidates}]
+        if not after_last_call and frames > 1:
+            now_calls, now_runs = {}, {}
+
+            def count_hook(name):
+                def hook(mod, inputs):
+                    now_calls[name] = now_calls.get(name, 0) + 1
+                return hook
+
+            def runs_hook(ml_name):
+                def hook(mod, inputs):
+                    now_runs[ml_name] = now_runs.get(ml_name, 0) + 1
+                return hook
+
+            c_hooks = [m.register_forward_pre_hook(count_hook(n)) for n, m in targets.items()]
+            c_hooks += [ml[-1].register_forward_pre_hook(runs_hook(ml_name))
+                        for ml_name, ml, _ in ml_candidates]
+            try:
+                with torch.no_grad():
+                    for f in range(1, frames):
+                        now_calls.clear()
+                        now_runs.clear()
+                        call_policy(f)
+                        frame_calls.append(dict(now_calls))
+                        frame_runs.append(dict(now_runs))
+            finally:
+                for h in c_hooks:
+                    h.remove()
+
+        def calls_on(f, name):
+            return (frame_calls[f] if f < len(frame_calls) else frame_calls[0]).get(name, 0)
+
+        def runs_on(f, ml_name):
+            return (frame_runs[f] if f < len(frame_runs) else frame_runs[0]).get(ml_name, 0)
+
         # 2. Match qualifying ModuleLists to contiguous spans of `groups`.
         ml_by_start, ml_reps = {}, {}
         ml_group_indices = set()
@@ -3545,7 +3592,7 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
             leader = names[0]
             total = None
             rows = 0
-            calls = {"now": 0}
+            calls = {"now": 0, "frame": 0}
 
             def hook(mod, inputs):
                 nonlocal total, rows
@@ -3554,14 +3601,16 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 total = part if total is None else total + part
                 rows += int(x.shape[0])
                 calls["now"] += 1
-                if stop_early or calls["now"] == stop_after:
+                # A group read once on frame 0 stops each frame after that frame's own calls.
+                if ((stop_early and calls["now"] == calls_on(calls["frame"], leader))
+                        or calls["now"] == stop_after):
                     raise _Stop()
 
             h = targets[leader].register_forward_pre_hook(hook)
             try:
                 with torch.no_grad():
                     for f in range(frames):
-                        calls["now"] = 0
+                        calls["now"], calls["frame"] = 0, f
                         try:
                             call_policy(f)
                         except _Stop:
@@ -3623,16 +3672,16 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 notes.append(f"vlm_with_expert[0] memoization skipped: {type(exc).__name__}")
 
         def run_modulelist(ml_name, ml, child_targets, g_indices):
-            # A frame stops once the list's last child has run as often as on frame 0 (`reps`:
-            # SmolVLA's vision encoder runs once a camera), so every call of the list reaches the
-            # Hessians, not only those before the first target after the list (SmolVLA's
-            # connector, which runs after each camera's encoder).
+            # A frame stops once the list's last child has run as often as on that frame
+            # (`runs_on`: SmolVLA's vision encoder runs once a camera), so every call of the list
+            # reaches the Hessians, not only those before the first target after the list
+            # (SmolVLA's connector, which runs after each camera's encoder).
             reps = ml_reps[ml_name]
-            ran = {"now": 0}
+            ran = {"now": 0, "reps": reps}
 
             def stop_hook(mod, inputs, output):
                 ran["now"] += 1
-                if ran["now"] == reps:
+                if ran["now"] == ran["reps"]:
                     raise _Stop()
 
             # Verify layer-by-layer replay on frame 0 before capturing all frames.
@@ -3726,11 +3775,14 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
             try:
                 with torch.no_grad():
                     for f in range(frames):
-                        ran["now"] = 0
+                        ran["now"], ran["reps"] = 0, runs_on(f, ml_name)
                         try:
                             call_policy(f)
                         except _Stop:
                             pass
+                        if after_last_call and ran["now"] != reps:
+                            raise ValueError(f"{ml_name} ran {ran['now']} time(s) on frame {f}, "
+                                             f"not the {reps} of frame 0")
             finally:
                 for h in c_hooks:
                     h.remove()

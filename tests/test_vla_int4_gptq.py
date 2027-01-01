@@ -2591,6 +2591,120 @@ def test_sequential_gptq_replayed_modulelist_hessians_hold_every_camera():
     assert not np.allclose(h["blocks.0.a"], hessian(first), atol=1e-2)
 
 
+def _camera_tower(torch: Any) -> tuple[Any, Any]:
+    """A vision list run once a camera, a connector after each camera's run and a head (SmolVLA's
+    encoder, connector and the rest), and a policy over it."""
+
+    class Block(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = torch.nn.Linear(64, 64, bias=False)
+            self.b = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, x: Any) -> Any:
+            return x + self.b(torch.relu(self.a(x)))
+
+    class Tower(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self.proj = torch.nn.Linear(64, 64, bias=False)
+            self.head = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, imgs: list[Any]) -> Any:
+            out = 0
+            for img in imgs:
+                h = img
+                for blk in self.blocks:
+                    h = blk(h)
+                out = out + self.proj(h)
+            return self.head(out)
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 4})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model(batch["imgs"])
+
+    return Tower, Policy
+
+
+@pytest.mark.parametrize("cameras", [(1, 2), (2, 1)])
+def test_sequential_gptq_replayed_modulelist_takes_every_camera_whatever_frame_0_holds(cameras):
+    # lerobot's SmolVLA embeds the cameras a frame holds (`prepare_images`: the image features
+    # present, then padding up to `empty_cameras`), so the count is not fixed by the policy:
+    # frames of one and two cameras, in either order, give every layer all three cameras' rows.
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    tower, policy = _camera_tower(torch)
+    torch.manual_seed(5)
+    m = tower().eval()
+    batches = [{"imgs": [torch.randn(3, 64) + i for i in range(n)]} for n in cameras]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    seen, quantise = _quantise_in_place(torch, np, core, targets)
+    frames, counts, mode = ns["sequential_gptq"](
+        torch, np, core, policy(m), targets, iter(batches), 0, quantise
+    )
+    assert frames == 2 and "replayed ModuleList(s): blocks" in mode
+    # 3 cameras x 3 tokens for each layer run once a camera; 2 frames x 3 tokens for the head.
+    assert counts == {
+        "blocks.0.a": 9,
+        "blocks.0.b": 9,
+        "blocks.1.a": 9,
+        "blocks.1.b": 9,
+        "proj": 9,
+        "head": 6,
+    }
+    imgs = torch.cat([img for b in batches for img in b["imgs"]]).double()
+    h = {g[0]: hm for g, hm in seen}
+    assert np.allclose(h["blocks.0.a"], (2.0 / len(imgs)) * (imgs.T @ imgs).numpy(), atol=1e-5)
+
+
+def test_sequential_gptq_with_fixed_calls_refuses_a_frame_running_the_list_fewer_times():
+    # A graph whose calls a frame are fixed (`after_last_call`: π0.5's and GR00T's) stops each
+    # frame once the list has run as often as on frame 0; a frame that runs it fewer times is
+    # refused, as a group reading fewer inputs is.
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    tower, policy = _camera_tower(torch)
+    torch.manual_seed(6)
+    m = tower().eval()
+    batches = [{"imgs": [torch.randn(3, 64) + i for i in range(n)]} for n in (2, 1)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    _, quantise = _quantise_in_place(torch, np, core, targets)
+    with pytest.raises(ValueError, match="blocks ran 1 time"):
+        ns["sequential_gptq"](
+            torch,
+            np,
+            core,
+            policy(m),
+            targets,
+            iter(batches),
+            0,
+            quantise,
+            after_last_call=True,
+        )
+    # The same count on every frame: taken.
+    m = tower().eval()
+    same = [{"imgs": [torch.randn(3, 64) + i for i in range(2)]} for _ in range(2)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    _, quantise = _quantise_in_place(torch, np, core, targets)
+    _, counts, mode = ns["sequential_gptq"](
+        torch, np, core, policy(m), targets, iter(same), 0, quantise, after_last_call=True
+    )
+    assert "replayed ModuleList(s): blocks" in mode and counts["blocks.1.b"] == 12
+
+
 def test_sequential_gptq_memoizes_embed_prefix_and_prefix_kv_cache_without_mutation():
     torch = pytest.importorskip("torch")
     np = pytest.importorskip("numpy")

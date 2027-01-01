@@ -1360,8 +1360,9 @@ def test_a_layer_called_several_times_a_frame_stops_after_its_last_call_with_the
             ns["sequential_gptq"] = seq
         got[after] = (hs[0], len(trailing))
     assert np.array_equal(got[True][0], got[False][0])
-    # Measuring: 3 frames through the work after the last call, or none of them.
-    assert got[False][1] - got[True][1] == 3
+    # Measuring: 3 frames through the work after the last call, or none of them; without fixed
+    # calls, frames 1 and 2 also run once whole to count their own calls.
+    assert got[False][1] - got[True][1] == 3 + 2
 
 
 def test_a_frame_that_calls_the_layer_fewer_times_than_frame_0_stops_gptq():
