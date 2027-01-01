@@ -311,6 +311,41 @@ def test_a_reason_naming_a_local_path_is_left_out_of_the_report(run, tmp_path):
     assert str(tmp_path) not in text
 
 
+_WINDOWS_HOME = "C:\\Users\\runneradmin"
+_WINDOWS_RUN = _WINDOWS_HOME + "\\AppData\\Local\\Temp\\pytest-0\\p0"
+_WINDOWS_POLICY = _WINDOWS_RUN + "\\policy"
+
+
+def _windows_needles(*paths: str) -> list[bytes]:
+    # As `local_paths` writes a Windows path: as given, and as JSON escapes it.
+    return [t.encode() for p in paths for t in (p, json.dumps(p)[1:-1])]
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        # A folder litetune was given, joined with `/` to a name below it.
+        (f"gone: {_WINDOWS_RUN}/policy/x.json", "gone: <local path>/x.json"),
+        (f"gone: {_WINDOWS_POLICY}\\x.json", "gone: <local path>\\x.json"),
+        # The same path as JSON writes it, backslashes doubled.
+        (f"gone: {json.dumps(_WINDOWS_POLICY)[1:-1]}/x.json", "gone: <local path>/x.json"),
+        # The home folder alone still goes.
+        (f"at {_WINDOWS_HOME}\\other", "at <local path>\\other"),
+    ],
+)
+def test_a_windows_path_goes_whole_whatever_its_separators(reason, expected):
+    needles = _windows_needles(_WINDOWS_HOME, _WINDOWS_POLICY)
+    got = vla_litert._no_local({"reason": reason}, needles)["reason"]
+    assert got == expected
+    assert "runneradmin" not in got and "AppData" not in got
+
+
+def test_a_posix_path_goes_as_before():
+    needles = [b"/home/u", b"/home/u/work/policy"]
+    got = vla_litert._no_local(["tuned at /home/u/work/policy/a.json", "/home/u/b"], needles)
+    assert got == ["tuned at <local path>/a.json", "<local path>/b"]
+
+
 def test_gptq_without_a_comparison_is_could_not_check():
     check = int4_verdict("int4", {"method": "gptq"})
     assert check.outcome is Outcome.UNCHECKED

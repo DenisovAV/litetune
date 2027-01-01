@@ -2167,17 +2167,35 @@ def _no_local(value: Any, needles: Sequence[bytes]) -> Any:
     """`value` with every local path (`needles`) inside its strings replaced by `<local path>`:
     the rest of a reason stays, so a fallback still says why."""
     if isinstance(value, str):
-        # The longest first: a folder inside the home folder goes whole, not as its tail.
-        for needle in sorted(needles, key=len, reverse=True):
-            text = needle.decode("utf-8", "replace")
-            if text:
-                value = value.replace(text, "<local path>")
-        return value
+        pattern = _local_path_pattern(needles)
+        return pattern.sub("<local path>", value) if pattern is not None else value
     if isinstance(value, dict):
         return {k: _no_local(v, needles) for k, v in value.items()}
     if isinstance(value, list):
         return [_no_local(v, needles) for v in value]
     return value
+
+
+# One separator as a reason may write it: `/`, `\`, or `\` as JSON escapes it. A reason built on
+# Windows joins a folder litetune was given (`C:\...\policy`) with `/` as often as with `\`.
+_SEPARATOR: Final = r"(?:\\\\|[\\/])"
+
+
+def _local_path_pattern(needles: Sequence[bytes]) -> re.Pattern[str] | None:
+    """One pattern for every path in `needles`, each separator matching any spelling of one,
+    the longest path first: an alternation takes the first branch that matches where it
+    starts, so a folder inside the home folder goes whole, not as the home folder and a tail."""
+    branches: dict[str, int] = {}
+    for needle in needles:
+        parts = re.split(r"[\\/]+", needle.decode("utf-8", "replace"))
+        if not any(parts):
+            continue
+        branch = _SEPARATOR.join(re.escape(part) for part in parts)
+        branches[branch] = max(branches.get(branch, 0), sum(len(part) for part in parts))
+    if not branches:
+        return None
+    ordered = sorted(branches, key=lambda b: (branches[b], len(b)), reverse=True)
+    return re.compile("|".join(ordered))
 
 
 def _publish(

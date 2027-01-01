@@ -16,6 +16,7 @@ Newest first. Full notes for each release are on
 - The dtype audit of a robot LiteRT file reads a constant weight a BATCH_MATMUL holds on either side, also through a transpose or reshape, holds a weight two kinds of op read to both rules, and fails an embedding table without one scale a row (#268).
 - A block-32 int4 asked for by its own name on a robot policy passes saying it is rounded to nearest (#268).
 - `convert litertlm --help` says where each robot policy's int4 takes its split from (#268).
+- A robot `convert` report on Windows leaves out a whole local path also where a reason joins it with `/` or writes it JSON-escaped, where it kept the part below the home folder (#268).
 - Run `tune`, an int4 `convert` whose calibration rows carry pictures, and `verify` again on a split whose pictures carry an EXIF Orientation other than 1: all three now turn such a picture upright as LiteRT-LM does, where they read it as stored, and `verify` hands an ONNX folder an upright copy, as an onnxruntime-genai app should before `og.Images.open` (#265).
 - Convert a Whisper again for its `.litertlm`: `convert litertlm` now writes `<precision>/model.litertlm`, the two-signature LiteRT graph with its speech-to-text metadata and tokenizer, where it wrote a bare `model.tflite` (#264).
 - `convert tflite` writes a Whisper's graph as a bare `<precision>/model.tflite`, and `verify` measures that folder or file (#264).
