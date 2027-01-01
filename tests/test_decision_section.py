@@ -788,6 +788,19 @@ def test_a_contract_of_0_13_3_is_read_with_the_calls_its_payload_gives(method, k
     assert Contract.read(read).as_dict() == read
 
 
+def test_a_contract_that_records_its_calls_keeps_them_as_written():
+    from litetune.bundle import Contract
+
+    written = contract_0133({**PAYLOAD, "method": "rewind"})
+    written["decision"] = {
+        **written["decision"],
+        "dart": "the call it was written with",
+        "create_decider": "the call it was written with",
+    }
+
+    assert Contract.read(written).as_dict()["decision"] == written["decision"]
+
+
 @pytest.mark.parametrize("payload", [None, {}, {"method": "fresh_engine"}])
 def test_an_old_contract_without_a_decision_in_it_is_refused_by_name(payload):
     from litetune.bundle import Contract, ContractError
