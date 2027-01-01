@@ -8,7 +8,9 @@ import argparse
 import ast
 import inspect
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -30,6 +32,7 @@ from litetune import (
     lora_export,
     owned,
     stt_dataset,
+    stt_litert,
     stt_prepare,
     stt_tune,
     towers,
@@ -540,6 +543,10 @@ def test_a_towers_report_that_does_not_read_is_a_refusal(tmp_path, monkeypatch, 
     assert not (tmp_path / "out.litertlm").exists()
 
 
+# A field a fake report leaves out (`_reports`).
+_MISSING: Any = object()
+
+
 def _reports(fields: dict[str, Any], rebuilt_inside: bool = True) -> Any:
     """A rebuild that writes a bundle and a report of `fields` over a complete drop report."""
 
@@ -556,6 +563,7 @@ def _reports(fields: dict[str, Any], rebuilt_inside: bool = True) -> Any:
             "min_runtime_version": None,
             **fields,
         }
+        report = {k: v for k, v in report.items() if v is not _MISSING}
         Path(args[3]).write_text(json.dumps(report), encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -611,50 +619,61 @@ def test_a_towers_report_naming_a_file_outside_its_folder_publishes_nothing(tmp_
     assert not (tmp_path / "out.litertlm").exists()
 
 
+_COMPLETE_ADD = {
+    "added": [{"section_type": "TFLiteModel"}],
+    "metadata_changes": [],
+    "metadata_source": "bundle",
+    "metadata_raw_differs": None,
+    "tokens_checked": 3,
+    "embedding_width": None,
+}
+
+
+def _add_rebuild(tmp_path: Path) -> dict[str, Any]:
+    return towers._rebuild(
+        {"mode": "add", "names": ["vision"]},
+        _model(tmp_path),
+        tmp_path / "out.litertlm",
+        env=envs.EXPORT,
+        events=None,
+        auto_provision=False,
+        timeout=10,
+    )
+
+
+def test_a_complete_add_report_is_published(tmp_path, monkeypatch):
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
+    monkeypatch.setattr(envs.StageEnv, "run", _reports(_COMPLETE_ADD))
+    assert _add_rebuild(tmp_path)["tokens_checked"] == 3
+    assert (tmp_path / "out.litertlm").exists()
+
+
 @pytest.mark.parametrize(
-    ("fields", "said"),
+    ("change", "said"),
     [
-        ({}, "'added' is not a list of objects"),
-        ({"added": [], "metadata_changes": "x"}, "'metadata_changes' is not a list of strings"),
-        ({"added": [], "metadata_changes": [], "metadata_source": "x"}, "'metadata_source'"),
-        (
-            {"added": [], "metadata_changes": [], "metadata_source": "bundle",
-             "metadata_raw_differs": "no"},
-            "'metadata_raw_differs' is not a boolean",
-        ),
-        (
-            {"added": [], "metadata_changes": [], "metadata_source": "bundle",
-             "tokens_checked": True},
-            "'tokens_checked' is not a count",
-        ),
-        (
-            {"added": [], "metadata_changes": [], "metadata_source": "bundle",
-             "embedding_width": "8"},
-            "'embedding_width' is not a count",
-        ),
+        *[
+            pytest.param({k: _MISSING}, f"it has no {k!r}", id=f"no-{k}")
+            for k in ("metadata_raw_differs", "tokens_checked", "embedding_width", "added",
+                      "metadata_changes", "metadata_source", "builder", "sections")
+        ],
+        pytest.param({"metadata_raw_differs": 0}, "'metadata_raw_differs' is not a boolean",
+                     id="differs-0"),
+        pytest.param({"metadata_raw_differs": 1}, "'metadata_raw_differs' is not a boolean",
+                     id="differs-1"),
+        pytest.param({"tokens_checked": 3.0}, "'tokens_checked' is not a count", id="count-float"),
+        pytest.param({"embedding_width": False}, "'embedding_width' is not a count",
+                     id="width-bool"),
     ],
 )  # fmt: skip
-def test_an_add_report_missing_a_field_it_needs_is_named(fields, said, tmp_path):
-    work = tmp_path
-    rebuilt = work / "r.litertlm"
-    report = {
-        "builder": "0.21.0",
-        "sections": [],
-        "rebuilt": str(rebuilt),
-        "min_runtime_version": None,
-        **fields,
-    }
-    assert said in (towers._report_problem(report, "add", work) or "")
-    complete = {
-        **report,
-        "added": [],
-        "metadata_changes": [],
-        "metadata_source": "donor",
-        "metadata_raw_differs": None,
-        "tokens_checked": 3,
-        "embedding_width": None,
-    }
-    assert towers._report_problem(complete, "add", work) is None
+def test_an_add_report_short_of_a_field_it_reads_publishes_nothing(
+    tmp_path, monkeypatch, change, said
+):
+    fields = {**_COMPLETE_ADD, **change}
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
+    monkeypatch.setattr(envs.StageEnv, "run", _reports(fields))
+    with pytest.raises(towers.TowersError, match=f"cannot be used: (its )?{said}"):
+        _add_rebuild(tmp_path)
+    assert not (tmp_path / "out.litertlm").exists()
 
 
 def test_a_towers_refusal_exits_as_the_crash_it_replaces(tmp_path, monkeypatch, capsys):
@@ -676,7 +695,11 @@ def _adapter_report_replaced_by(base: type, text: str) -> Any:
         def run(self, argv, timeout=None, env=None):
             done = super().run(argv, timeout, env)
             if Path(argv[1]).read_text(encoding="utf-8") == lora_adapter.ADAPTER_SCRIPT:
-                Path(argv[3]).write_text(text, encoding="utf-8")
+                said = Path(argv[3])
+                if callable(text):
+                    said.write_text(json.dumps(text(json.loads(said.read_text()))))
+                else:
+                    said.write_text(text, encoding="utf-8")
             return done
 
     return Env
@@ -706,6 +729,17 @@ BAD_ADAPTER_REPORTS = [
         json.dumps({"sha256": "a" * 64, "tensors_sha256": "a" * 64, "bytes": -1}),
         "'bytes' is negative",
         id="bytes-negative",
+    ),
+    # Well formed, and about other bytes: the file's own size and sha256 are what it is named by.
+    pytest.param(
+        lambda real: {**real, "sha256": "0" * 64, "tensors_sha256": "0" * 64, "bytes": 0},
+        "it says 0 bytes, and the file holds",
+        id="zero-bytes",
+    ),
+    pytest.param(
+        lambda real: {**real, "sha256": "0" * 64},
+        "its 'sha256' is not the file's",
+        id="another-sha",
     ),
 ]
 
@@ -830,3 +864,232 @@ def test_a_marker_that_is_a_link_is_refused_not_passed(tmp_path):
     (out / owned.MARKER).symlink_to(tmp_path / "elsewhere")
     with pytest.raises(owned.OwnedPathError, match="could not be read"):
         owned.write_marker(out, "run")
+
+
+# --------------------------------------------------------------------------------------------
+# One process at a time in an output folder, for the whole run
+# --------------------------------------------------------------------------------------------
+
+_HOLDER = """
+import sys, time
+from pathlib import Path
+from litetune import owned
+out, how = Path(sys.argv[1]), sys.argv[2]
+if how == "marked":
+    run_id, why = owned.claim(out, ["tune.json"])
+    assert why is None, why
+    owned.write_marker(out, run_id)
+elif how == "claimed":
+    assert owned.claim(out, ["tune.json"])[1] is None
+else:
+    owned.OwnedFolder.claim(out, "litetune-prepare.json", files=("split.json",))
+print("held", flush=True)
+time.sleep(600)
+"""
+
+
+def _held_by_another_process(tmp_path: Path, out: Path, how: str) -> subprocess.Popen[str]:
+    script = tmp_path / "holder.py"
+    script.write_text(_HOLDER, encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, str(script), str(out), how],
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert proc.stdout is not None and proc.stdout.readline().strip() == "held"
+    return proc
+
+
+@pytest.mark.parametrize("how", ["claimed", "marked"])
+def test_a_folder_another_running_process_claimed_is_refused_until_it_ends(tmp_path, how):
+    # `marked`: the other run has written its marker and nothing else yet, so a claim that read
+    # the marker alone would take its run id and write beside it.
+    out = tmp_path / "t"
+    holder = _held_by_another_process(tmp_path, out, how)
+    try:
+        run_id, why = owned.claim(out, ["tune.json"])
+        assert run_id is None and why is not None and "in use by another litetune run" in why
+        holder.kill()
+        holder.wait(30)
+        # Ended however it ended, it holds nothing: the run it started can be taken up again.
+        run_id, why = owned.claim(out, ["tune.json"], resume=(how == "marked"))
+        assert why is None and run_id is not None
+    finally:
+        holder.kill()
+        holder.wait(30)
+
+
+def test_a_prepare_folder_another_running_process_claimed_is_refused(tmp_path):
+    out = tmp_path / "p"
+    holder = _held_by_another_process(tmp_path, out, "folder")
+    try:
+        with pytest.raises(owned.FolderInUse, match="in use by another litetune run"):
+            owned.OwnedFolder.claim(out, "litetune-prepare.json", files=("split.json",))
+    finally:
+        holder.kill()
+        holder.wait(30)
+
+
+def test_a_run_gives_its_folder_back_when_it_ends(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert stt_split(tmp_path).outcome is Outcome.PASSED
+    stt_run(tmp_path)
+    assert owned._HELD == {}
+
+
+def test_a_refused_claim_holds_nothing(tmp_path):
+    out = tmp_path / "t"
+    out.mkdir()
+    (out / "someone-else.txt").write_text("x", encoding="utf-8")
+    assert owned.claim(out, ["tune.json"])[0] is None
+    assert owned._HELD == {}
+
+
+def test_a_refused_folder_claim_holds_nothing(tmp_path):
+    out = tmp_path / "p"
+    out.mkdir()
+    (out / "someone-else.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(owned.RecordRefused):
+        owned.OwnedFolder.claim(out, "litetune-prepare.json", files=("split.json",))
+    assert owned._HELD == {}
+
+
+def test_a_run_gives_its_folder_back_with_its_report(tmp_path):
+    out = tmp_path / "t"
+    run_id, why = owned.claim(out, ["tune.json"])
+    assert run_id is not None, why
+    owned.write_marker(out, run_id)
+    assert owned._HELD != {}
+    owned.write_report(out, ["tune.json"], run_id, b"{}")
+    assert owned._HELD == {}
+
+
+# --------------------------------------------------------------------------------------------
+# Credentials masked by their value, in tails and in what a child's report says
+# --------------------------------------------------------------------------------------------
+
+ORDINARY = [
+    "IndexError: token id 262144 is out of range for the embedding table",
+    "ValueError: the pad token is not in the vocabulary",
+    "RuntimeError: password-protected archives are not read",
+]
+SECRETS = [
+    ("Authorization: Bearer abcdef123456xyz", "abcdef123456"),
+    ("HF_TOKEN=abc12345678 then", "abc12345678"),
+    ('{"token": "sk-12345abcdef"}', "sk-12345"),
+    ("--token abc12345 --model x", "abc12345"),
+    ("https://user:pw123456@host/x", "pw123456"),
+    ("api_key='a1b2c3d4e5' next", "a1b2c3d4e5"),
+    ("downloading hf_abcdefgh12345678 now", "abcdefgh1234"),
+]
+
+
+@pytest.mark.parametrize("module", _modules_with_a_tail(), ids=lambda m: m.__name__)
+@pytest.mark.parametrize("line", ORDINARY)
+def test_a_tail_leaves_an_ordinary_error_as_it_is(module, line):
+    if module.__name__ == "litetune.container":
+        pytest.skip("docker's output is masked fail-closed (`envs._masked`), by its own tests")
+    assert module._tail(f"Traceback\n{line}", 400).endswith(line)
+
+
+@pytest.mark.parametrize(("text", "secret"), SECRETS)
+def test_the_value_mask_masks_every_credential_shape(text, secret):
+    assert secret not in envs._masked_values(text)
+    assert secret not in envs.masked_tail(text, 400)
+
+
+def test_a_child_report_is_masked_where_it_is_read():
+    read = envs.masked_data(
+        {"refused": "Authorization: Bearer abcdef123456", "n": 3, "rows": ["token=abc12345x"]}
+    )
+    assert read == {"refused": "Authorization: *** ***", "n": 3, "rows": ["token=***"]}
+
+
+def test_a_towers_reason_from_its_child_is_masked(tmp_path, monkeypatch):
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
+    monkeypatch.setattr(
+        envs.StageEnv,
+        "run",
+        _answers('{"reason": "download failed\\nAuthorization: Bearer hf_abcdefgh12345678"}'),
+    )
+    with pytest.raises(towers.TowersError) as got:
+        _drop(tmp_path)
+    assert "download failed" in str(got.value) and "abcdefgh" not in str(got.value)
+
+
+def test_a_speech_tune_refusal_from_its_child_is_masked(toolchain, tmp_path):
+    toolchain.returncode = stt_tune.REFUSED_EXIT
+    toolchain.answer = lambda s, spec: {
+        "stage": "load",
+        "refused": "the checkpoint could not be read: Authorization: Bearer abcdef123456",
+    }
+    result = stt_run(tmp_path)
+    shown = json.dumps(result.as_dict())
+    assert "the checkpoint could not be read" in shown and "abcdef123456" not in shown
+
+
+def test_a_speech_convert_refusal_from_its_child_is_masked(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert stt_run(tmp_path).outcome is Outcome.PASSED
+    toolchain.returncode = stt_litert.REFUSED_EXIT
+    toolchain.answer = lambda s, spec: {
+        "stage": "load",
+        "refused": "the checkpoint could not be read: Authorization: Bearer abcdef123456",
+    }
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
+    )
+    shown = json.dumps(result.as_dict())
+    assert "the checkpoint could not be read" in shown and "abcdef123456" not in shown
+
+
+def test_a_speech_onnx_refusal_from_its_child_is_masked(toolchain, tmp_path):
+    from litetune import stt_onnx
+
+    toolchain.returncode = stt_onnx.REFUSED_EXIT
+    toolchain.answer = lambda s, spec: {
+        "training_refused": "the cache could not be read: Authorization: Bearer abcdef123456"
+    }
+    with pytest.raises(stt_onnx.SttOnnxError) as got:
+        stt_onnx.run_stt_onnx(
+            stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onnx")
+        )
+    assert "the cache could not be read" in str(got.value)
+    assert "abcdef123456" not in str(got.value)
+
+
+def test_a_real_install_whose_move_fails_names_no_staging_path(tmp_path, monkeypatch, caplog):
+    real = os.replace
+
+    def replace(src: Any, dst: Any) -> None:
+        if Path(dst).name == stt_prepare.REPORT_NAME:
+            raise PermissionError(13, "Permission denied", str(src), str(dst))
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with caplog.at_level("INFO"):
+        result = stt_split(tmp_path)
+    check = next(c for c in result.checks.checks if c.name == stt_prepare.REPORT_CHECK)
+    assert "Permission denied" in check.detail, check.detail
+    assert "-staging-" not in check.detail and "-staging-" not in caplog.text, check.detail
+    assert result.outcome is Outcome.UNCHECKED
+
+
+def test_a_marker_write_killed_part_way_leaves_no_marker(tmp_path, monkeypatch):
+    # Whole or not at all: a write that fails leaves no empty marker for later runs to refuse.
+    out = tmp_path / "t"
+    real = os.replace
+
+    def killed(src: Any, dst: Any) -> None:
+        if Path(dst).name == owned.MARKER:
+            raise KeyboardInterrupt
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", killed)
+    with pytest.raises(KeyboardInterrupt):
+        owned.write_marker(out, "first")
+    monkeypatch.setattr(os, "replace", real)
+    assert not (out / owned.MARKER).exists()
+    run_id, why = owned.claim(out, ["tune.json"])
+    assert why is None and run_id is not None

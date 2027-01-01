@@ -1660,7 +1660,12 @@ def run_vla_tune(request: VlaTuneRequest, events: EventStream | None = None) -> 
     run_id, why = owned.claim(request.output_dir, WRITTEN_NAMES)
     if why is not None or run_id is None:
         raise VlaTuneError(f"training was not attempted: {why}")
-    result = _run_vla_tune(request, events, run_id)
+    try:
+        result = _run_vla_tune(request, events, run_id)
+    except BaseException:
+        # The run ended without a report: its folder is given back here (`owned.hold`).
+        owned.release(request.output_dir)
+        raise
     result.run_id = run_id
     out = request.output_dir
     if os.path.isfile(out / owned.MARKER):
@@ -1839,7 +1844,11 @@ def _run(
     # directory's record lists what was written.
     workspace = request.output_dir
     OWNED["make_owned_dir"](workspace, workspace)
-    owned.write_marker(workspace, run_id)
+    try:
+        owned.write_marker(workspace, run_id)
+    except (OSError, owned.RecordRefused) as exc:
+        # Another run's marker, or one that does not read: a refusal, said in a line.
+        raise VlaTuneError(f"training was not attempted: {exc}") from None
     # A rerun replaces what an earlier run recorded here: LeRobot does not
     # train into an existing run directory, and a policy is not overwritten
     # file by file. Anything unrecorded was refused when the directory was claimed.

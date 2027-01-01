@@ -49,6 +49,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -295,6 +296,14 @@ class RecordRefused(ValueError):
 class NotOurs(Exception):
     """Something is where a stage would write or remove, and it cannot be shown to be the
     stage's own, so it is left as it is."""
+
+
+def _said(exc: BaseException) -> str:
+    """An `OSError` without its file names: a staging file's path is this run's, not the
+    reader's, and the message names the file it was moving already."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{type(exc).__name__}: {exc.strerror}"
+    return f"{type(exc).__name__}: {exc}"
 
 
 class InstallError(OSError):
@@ -647,6 +656,22 @@ class OwnedFolder:
             return "/".join(parts[:-1]) in folders
 
         root = output_root(root)
+        hold(root)
+        try:
+            return cls._claim(root, marker, files, folders, accepts)
+        except BaseException:
+            release(root)
+            raise
+
+    @classmethod
+    def _claim(
+        cls,
+        root: Path,
+        marker: str,
+        files: tuple[str, ...],
+        folders: tuple[str, ...],
+        accepts: Callable[[str], bool],
+    ) -> OwnedFolder:
         if root.is_symlink() or (os.path.lexists(root) and not real_folder(root)):
             raise RecordRefused(f"{root} exists and is not a folder; name a new or empty folder")
         empty = cls(record=OwnedRecord(root, marker, accepts), files=files, folders=folders)
@@ -673,6 +698,10 @@ class OwnedFolder:
                 **{k: d for k, d in record.pending.items() if os.path.lexists(root / k)},
             },
         )
+
+    def release(self) -> None:
+        """The folder given back for another process to claim (`release`): when the stage ends."""
+        release(self.root)
 
     def owned(self, relative: str) -> bool:
         """Whether `relative` is this stage's own: with the bytes this run moved there, or
@@ -745,7 +774,7 @@ class OwnedFolder:
             self.record.expect(digests)
         except OSError as exc:
             raise InstallError(
-                f"recording what moves into {self.root} failed ({exc}); installed nothing",
+                f"recording what moves into {self.root} failed ({_said(exc)}); installed nothing",
                 [],
                 order,
             ) from exc
@@ -758,7 +787,7 @@ class OwnedFolder:
             except OSError as exc:
                 missing = order[len(installed) :]
                 raise InstallError(
-                    f"moving {relative} into {self.root} failed ({exc}); installed "
+                    f"moving {relative} into {self.root} failed ({_said(exc)}); installed "
                     f"{', '.join(installed) or 'nothing'}, not {', '.join(missing)}",
                     installed,
                     missing,
@@ -848,28 +877,18 @@ def read_record(out: Path, names: Sequence[str]) -> OwnedRecord:
 def write_marker(out: Path, run_id: str) -> None:
     """Write `MARKER` naming `run_id` and recording nothing yet, unless it is there.
 
-    Created exclusively (`O_EXCL`), so of two runs that claimed one empty folder only the first
-    writes it; the other finds a marker naming another run and is refused, rather than writing
-    into that run's folder and replacing what it recorded there."""
+    Whole or not at all: written beside and renamed into place (`write_owned`), so a run killed
+    while writing it leaves no marker, rather than an empty one every later run refuses. One
+    process at a time writes it, since the run holds its folder (`hold`); a marker there
+    already that names another run is refused (`_refuse_another_run`)."""
     make_owned_dir(out, out)
+    if os.path.lexists(out / MARKER):
+        _refuse_another_run(out, run_id)
+        return
     record = OwnedRecord(out, MARKER)
     record.run_id = run_id
     record.written_by = "litetune tune"
-    data = json.dumps(record.as_dict(), indent=1).encode("utf-8")
-    try:
-        handle = os.open(out / MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    except FileExistsError:
-        _refuse_another_run(out, run_id)
-        return
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(out / MARKER)
-        raise
+    record.write()
 
 
 def _refuse_another_run(out: Path, run_id: str) -> None:
@@ -967,6 +986,16 @@ def write_report(
     Inside `out` only for a run that claimed it (`run_id`), and recorded there;
     anywhere else, beside the file it replaces and never through a link at it.
     """
+    try:
+        return _write_report(out, names, run_id, text, path)
+    finally:
+        # The report is the run's last write: the folder is given back (`hold`).
+        release(out)
+
+
+def _write_report(
+    out: Path, names: Sequence[str], run_id: str | None, text: bytes, path: Path | None
+) -> Path:
     target = Path(path) if path is not None else out / "tune.json"
     inside = os.path.abspath(target).startswith(os.path.abspath(out) + os.sep)
     if inside:
@@ -984,7 +1013,7 @@ def write_report(
     return target
 
 
-def claim(
+def _claim(
     out: Path,
     names: Sequence[str],
     resume: bool = False,
@@ -1039,6 +1068,116 @@ def claim(
     except (OSError, ValueError, RecordRefused) as exc:
         return None, f"{out} could not be read ({type(exc).__name__}: {exc})"
     return uuid.uuid4().hex, None
+
+
+def claim(
+    out: Path,
+    names: Sequence[str],
+    resume: bool = False,
+    also: Callable[[str], Callable[[Path], bool]] | None = None,
+) -> tuple[str | None, str | None]:
+    """`_claim`, with `out` held for this process until `release(out)` or its end (`hold`):
+    a second process that claims it while this one runs is refused, whether or not this one
+    has written its marker yet."""
+    try:
+        hold(out)
+    except FolderInUse as exc:
+        return None, str(exc)
+    run_id, why = _claim(out, names, resume, also)
+    if run_id is None:
+        release(out)
+    return run_id, why
+
+
+# ---------------------------------------------------------------------------
+# One process at a time in an output folder
+# ---------------------------------------------------------------------------
+#
+# A lock on a file of litetune's cache folder named by the output folder's path, taken
+# when a stage claims the folder and given back when the stage ends (`release`) -- or by
+# the operating system, whenever the process ends, however it ends: so a run stopped by a
+# crash or a kill leaves nothing that keeps the next one out, and `--resume` continues it.
+# In the cache folder, not the output folder: a run refused before it writes leaves nothing
+# there. Within one process a folder is held once, so a run that claims it again (a resume,
+# a report written after the stage) is not refused by itself.
+
+_HELD: dict[str, int] = {}
+
+
+class FolderInUse(RecordRefused):
+    """An output folder another running litetune process holds."""
+
+
+def _lock_key(root: Path) -> str:
+    # Case folded: on a case-insensitive disk two spellings are one folder. On a case-sensitive
+    # one this holds two folders whose names differ only in case as one, which only refuses.
+    return os.path.normcase(os.path.realpath(os.path.abspath(root))).casefold()
+
+
+def _lock_dir() -> Path:
+    # `envs.litetune_cache_root`, which imports this module.
+    override = os.environ.get("LITETUNE_CACHE_DIR")
+    if override:
+        return Path(override) / "locks"
+    home = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(home) / "litetune" / "locks"
+
+
+def _try_lock(fd: int) -> bool:
+    """An exclusive lock on `fd`'s file, without waiting; False when another process has it."""
+    # `sys.platform`, which the type checker narrows on, where `os.name` is the same answer.
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def hold(root: Path) -> None:
+    """Hold `root` for this process; `FolderInUse` when another process holds it. A lock file
+    that cannot be made (a read-only cache folder) is not a refusal: the run goes on unheld."""
+    key = _lock_key(root)
+    if key in _HELD:
+        return
+    name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32] + ".lock"
+    try:
+        folder = _lock_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        fd = os.open(folder / name, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return
+    if not _try_lock(fd):
+        os.close(fd)
+        raise FolderInUse(
+            f"{root} is in use by another litetune run that is still running; wait for it to "
+            "end, or pass a new --output-dir"
+        )
+    _HELD[key] = fd
+
+
+def release(root: Path) -> None:
+    """Give `root` back (`hold`); nothing when this process does not hold it."""
+    fd = _HELD.pop(_lock_key(root), None)
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def release_all() -> None:
+    """Every folder this process holds given back: for a test, between runs."""
+    for key in list(_HELD):
+        with contextlib.suppress(OSError):
+            os.close(_HELD.pop(key))
 
 
 def install_report(folder: OwnedFolder, name: str, text: str) -> None:

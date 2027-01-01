@@ -637,6 +637,7 @@ def run_stt_tune(request: SttTuneRequest, events: EventStream | None = None) -> 
             folder.discard_staging()
         except OSError:
             logger.exception("could not remove the staging folder in %s", folder.root)
+        folder.release()
     events.stage_finished(result.outcome.value, direction=stt_dataset.DIRECTION)
     return result
 
@@ -825,7 +826,7 @@ def _run(
     (staging / LOG_NAME).write_text((proc.stdout or "") + (proc.stderr or ""), encoding="utf-8")
     try:
         loaded = json.loads((staging / RESULT_NAME).read_text(encoding="utf-8"))
-        result.script = loaded if isinstance(loaded, dict) else {}
+        result.script = envs.masked_data(loaded) if isinstance(loaded, dict) else {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         result.script = {}
     stage = result.script.get("stage")

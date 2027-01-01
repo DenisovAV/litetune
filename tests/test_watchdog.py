@@ -167,6 +167,30 @@ def test_a_closed_stderr_does_not_keep_the_run_from_ending(monkeypatch):
         assert ended.wait(10)
 
 
+class _Blocked:
+    """A pipe that is still open and no longer read: every write waits for ever."""
+
+    def write(self, text: str) -> int:
+        threading.Event().wait()
+        return 0
+
+    def flush(self) -> None:
+        threading.Event().wait()
+
+    def fileno(self) -> int:
+        raise ValueError("not a file")
+
+
+def test_a_stderr_that_blocks_does_not_keep_the_run_from_ending(monkeypatch):
+    ended = threading.Event()
+    monkeypatch.setattr(sys, "__stderr__", _Blocked())
+    monkeypatch.setattr(sys, "stderr", _Blocked())
+    started = time.monotonic()
+    with deadline("slow", 0.1, end=lambda status: ended.set(), write_s=0.5):
+        assert ended.wait(10)
+    assert time.monotonic() - started < 5
+
+
 def test_a_capture_that_cannot_be_read_does_not_keep_the_run_from_ending():
     ended = threading.Event()
 

@@ -2055,3 +2055,18 @@ def test_the_scripts_main_leaves_groot_and_pi05_schedules_to_train_argv(script, 
     config = {"type": "groot", "scheduler_warmup_steps": 100}
     seen, _ = _run_script_main(script, tmp_path, "groot", config, accumulation=4)
     assert not [a for a in seen[0] if "scheduler_" in a]
+
+
+def test_a_run_refused_at_its_marker_is_a_refusal_in_a_line(
+    toolchain, split, tmp_path, monkeypatch
+):
+    from litetune import owned
+    from litetune.vla_tune import VlaTuneError
+
+    def refused(out: Path, run_id: str) -> None:
+        raise owned.OwnedPathError(f"{out} was claimed by another run (abc)")
+
+    monkeypatch.setattr(owned, "write_marker", refused)
+    with pytest.raises(VlaTuneError, match="training was not attempted: .* another run"):
+        run_vla_tune(_request(split, tmp_path))
+    assert owned._HELD == {}

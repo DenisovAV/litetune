@@ -86,7 +86,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -1346,40 +1346,50 @@ def _is_list_of(value: object, kind: type) -> bool:
 
 
 def _is_count(value: object) -> bool:
-    # bool is an int to isinstance, and a count of True is not one.
-    return value is None or (isinstance(value, int) and not isinstance(value, bool))
+    # `type(...) is int`: a bool is an int to isinstance, and a count of True is not one.
+    return value is None or type(value) is int
+
+
+def _is_flag(value: object) -> bool:
+    # `type(...) is bool`: 0 and 1 equal False and True, and are not the script's answer.
+    return value is None or type(value) is bool
+
+
+# Every field `drop_towers` and `add_towers` read by key, with the rule its value meets: each
+# must be there, where `None` is the script's own answer for some of them.
+_DROP_FIELDS: dict[str, tuple[Callable[[object], bool], str]] = {
+    "sections": (lambda v: _is_list_of(v, dict), "a list of objects"),
+    "builder": (lambda v: isinstance(v, str), "a string"),
+    "dropped": (lambda v: _is_list_of(v, dict), "a list of objects"),
+}
+_ADD_FIELDS: dict[str, tuple[Callable[[object], bool], str]] = {
+    "sections": _DROP_FIELDS["sections"],
+    "builder": _DROP_FIELDS["builder"],
+    "added": (lambda v: _is_list_of(v, dict), "a list of objects"),
+    "metadata_changes": (lambda v: _is_list_of(v, str), "a list of strings"),
+    "metadata_source": (lambda v: v in ("donor", "bundle"), "'donor' or 'bundle'"),
+    "metadata_raw_differs": (_is_flag, "a boolean or null"),
+    "tokens_checked": (_is_count, "a count or null"),
+    "embedding_width": (_is_count, "a count or null"),
+}
 
 
 def _report_problem(report: dict[str, Any], mode: str, work: Path) -> str | None:
     """Why the script's report cannot be used, or None: every field `drop_towers` and
-    `add_towers` read, with its type, checked before anything is published."""
+    `add_towers` read, there and with its type, checked before anything is published."""
     rebuilt = report.get("rebuilt")
     if not isinstance(rebuilt, str) or not Path(rebuilt).resolve().is_relative_to(work.resolve()):
         return "its 'rebuilt' is not a file in the run's own folder"
-    if not _is_list_of(report.get("sections"), dict):
-        return "its 'sections' is not a list of objects"
-    if not isinstance(report.get("builder"), str):
-        return "its 'builder' is not a string"
+    for name, (fits, kind) in (_DROP_FIELDS if mode == "drop" else _ADD_FIELDS).items():
+        if name not in report:
+            return f"it has no {name!r}"
+        if not fits(report[name]):
+            return f"its {name!r} is not {kind}"
     floors = report.get("min_runtime_version")
     if floors is not None and not (
         isinstance(floors, dict) and all(isinstance(v, str) for v in floors.values())
     ):
         return "its 'min_runtime_version' is not an object of versions"
-    if mode == "drop":
-        if not _is_list_of(report.get("dropped"), dict):
-            return "its 'dropped' is not a list of objects"
-        return None
-    if not _is_list_of(report.get("added"), dict):
-        return "its 'added' is not a list of objects"
-    if not _is_list_of(report.get("metadata_changes"), str):
-        return "its 'metadata_changes' is not a list of strings"
-    if report.get("metadata_source") not in ("donor", "bundle"):
-        return "its 'metadata_source' is neither 'donor' nor 'bundle'"
-    if report.get("metadata_raw_differs") not in (None, True, False):
-        return "its 'metadata_raw_differs' is not a boolean"
-    for name in ("tokens_checked", "embedding_width"):
-        if not _is_count(report.get(name)):
-            return f"its {name!r} is not a count"
     return None
 
 
@@ -1441,7 +1451,9 @@ def _rebuild(
         if not result.is_file():
             raise TowersError("the rebuild script exited 0 without writing its report")
         try:
-            report: dict[str, Any] = json.loads(result.read_text(encoding="utf-8"))
+            report: dict[str, Any] = envs.masked_data(
+                json.loads(result.read_text(encoding="utf-8"))
+            )
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise TowersError(
                 f"the rebuild script's report {result.name} could not be read: {exc}; "

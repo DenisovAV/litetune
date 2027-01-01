@@ -34,7 +34,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -345,12 +345,13 @@ class _Held:
 # grandchild outlives the stage, and nothing else would end that grandchild if pytest ended
 # before `_Tree.end` -- as the watchdog ends it, with `os._exit`. This job is kill-on-close,
 # and pytest holds its one handle until it exits: so whatever way pytest ends, the control
-# trees end with it. Only control trees: a job has one parent, and a real tree's processes
-# are already in their stage's job.
+# trees end with it. Born into it (`_born_in_pytests_job`), so no process of theirs is ever
+# outside it, not even before the test has read a pid. Only control trees: a job has one
+# parent, and a real tree's processes are already in their stage's job.
 _OUTER_JOB: list[int] = []
 
 
-def _into_the_outer_job(held: _Held) -> None:
+def _outer_job() -> int:
     if sys.platform != "win32":
         raise RuntimeError("a job is a Windows object")
     from litetune import winjob
@@ -359,10 +360,35 @@ def _into_the_outer_job(held: _Held) -> None:
         # The class's own method: the autouse fixture wraps the instance's, and this job is
         # pytest's, not one a test opened.
         _OUTER_JOB.append(winjob.Win32JobApi.create_job(winjob.API))
-    if not winjob._AssignProcessToJobObject(_OUTER_JOB[0], held.handle) and held.alive():
-        error = ctypes.WinError(ctypes.get_last_error())
-        held.end()
-        pytest.fail(f"pid {held.pid} of a control tree could not be put in pytest's job: {error}")
+    return _OUTER_JOB[0]
+
+
+def _plain(make: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    return make(*args, **kwargs)
+
+
+def _born_in_pytests_job(
+    make: Callable[..., Any], *args: Any, job: int | None = None, **kwargs: Any
+) -> Any:
+    """`make(*args, **kwargs)` (a `Popen`), started suspended, put in pytest's job, then let
+    run: so every process it starts is in that job from its birth, and ends when pytest does,
+    whatever happens before the test reads a pid."""
+    if sys.platform != "win32":
+        raise RuntimeError("a job is a Windows object")
+    from litetune import winjob
+
+    job = _outer_job() if job is None else job
+    kwargs["creationflags"] = kwargs.get("creationflags", 0) | envs._CREATE_SUSPENDED
+    proc = make(*args, **kwargs)
+    try:
+        winjob.API.assign(job, proc)
+        winjob.API.resume(proc)
+    except BaseException:
+        # Suspended, and outside the job if `assign` failed: killed and reaped here.
+        proc.kill()
+        proc.wait(10)
+        raise
+    return proc
 
 
 def _pid_in(path: Path, within: float = STARTUP_S) -> int:
@@ -407,13 +433,9 @@ class _Tree:
         if self.grandchild is None:
             self.grandchild = _Held(_pid_in(self.grandchild_file), self.since)
             self.held.append(self.grandchild)
-            if self.name == "control":
-                _into_the_outer_job(self.grandchild)
         if self.child is None:
             self.child = _Held(_pid_in(self.child_file), self.since)
             self.held.append(self.child)
-            if self.name == "control":
-                _into_the_outer_job(self.child)
 
     def end(self) -> None:
         for held in self.held:
@@ -440,7 +462,12 @@ def _popen_once_the_tree_is_up(monkeypatch, tree: _Tree) -> list[Any]:
             return super().communicate(*args, **kwargs)
 
     def popen(*args: Any, **kwargs: Any) -> Any:
-        proc = OnceUp(*args, **kwargs)
+        # A control runs with no stage job, so that its grandchild outlives the stage: it is
+        # born into pytest's job instead, which nothing but pytest's own end closes.
+        if tree.name == "control":
+            proc = _born_in_pytests_job(OnceUp, *args, **kwargs)
+        else:
+            proc = OnceUp(*args, **kwargs)
         made.append(proc)
         return proc
 
@@ -615,7 +642,9 @@ def test_a_forced_kill_of_litetune_ends_the_stage_tree(tmp_path):
     said: dict[str, str] = {}
 
     def run(mode: str, tree: _Tree) -> None:
-        driver = subprocess.Popen(
+        start = _born_in_pytests_job if mode == "control" else _plain
+        driver = start(
+            subprocess.Popen,
             [
                 sys.executable,
                 str(driver_file),
@@ -702,7 +731,9 @@ def test_ctrl_break_to_litetune_reports_an_interrupted_stage(tmp_path):
     drivers: list[subprocess.Popen] = []
 
     def run(mode: str, tree: _Tree) -> tuple[int, str, str]:
-        driver = subprocess.Popen(
+        start = _born_in_pytests_job if mode == "control" else _plain
+        driver = start(
+            subprocess.Popen,
             [
                 sys.executable,
                 str(driver_file),
@@ -756,7 +787,9 @@ def _run_keyboard_driver(
     capsys: Any,
 ) -> tuple[dict[str, float], str]:
     """One `DRIVER_KEYBOARD` run: its times, and what it said on stderr."""
-    driver = subprocess.Popen(
+    start = _born_in_pytests_job if mode == "control" else _plain
+    driver = start(
+        subprocess.Popen,
         [
             sys.executable,
             str(driver_file),
@@ -1165,3 +1198,38 @@ def _appears(path: Path, within: float = STARTUP_S) -> None:
         if time.monotonic() >= deadline:
             pytest.fail(f"{path.name} never appeared: the stage did not start")
         time.sleep(0.05)
+
+
+SPAWNS_A_GRANDCHILD = """
+import subprocess, sys, time
+grand = subprocess.Popen([sys.executable, "-c", "import time\\nwhile True: time.sleep(0.1)"])
+print(grand.pid, flush=True)
+time.sleep(600)
+"""
+
+
+@on_windows
+def test_a_control_process_s_grandchild_is_in_the_job_from_its_birth(tmp_path):
+    """The grandchild is started before the test knows its pid, and never named to the job:
+    closing the job ends it all the same, because its parent was born into the job."""
+    if sys.platform != "win32":
+        raise RuntimeError("a job is a Windows object")
+    from litetune import winjob
+
+    job = winjob.Win32JobApi.create_job(winjob.API)
+    parent = _born_in_pytests_job(
+        subprocess.Popen,
+        [sys.executable, "-c", SPAWNS_A_GRANDCHILD],
+        job=job,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert parent.stdout is not None
+    grandchild = _Held(int(parent.stdout.readline()), time.time() - 60)
+    try:
+        winjob.API.close(job)
+        assert grandchild.gone_within(10), "closing the job left the grandchild running"
+    finally:
+        grandchild.end()
+        parent.kill()
+        parent.wait(10)

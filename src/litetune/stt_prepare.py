@@ -390,7 +390,11 @@ def run_stt_prepare(
     except _Refused as refused:
         result.checks.add(refused.check)
         events.check(refused.check)
-    _write_report(result, events)
+    try:
+        _write_report(result, events)
+    finally:
+        if result.folder is not None:
+            result.folder.release()
     events.stage_finished(result.outcome.value, heldout=result.heldout)
     return result
 

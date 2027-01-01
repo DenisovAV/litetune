@@ -5075,6 +5075,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         raise
     finally:
         _discard_staging(folder)
+        folder.release()
 
 
 def _discard_staging(folder: OwnedFolder) -> None:

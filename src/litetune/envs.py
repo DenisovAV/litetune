@@ -159,12 +159,52 @@ def _masked(text: str) -> str:
     return _CREDENTIAL_IN_TEXT.sub(_mask_credential, text)
 
 
+# The value a credential's name, flag or scheme is written with, as `_masked_values` finds it:
+# the one word after it, quoted or not. Only those shapes: an ordinary line that names a token
+# ("token id 262144 is out of range") carries no value, and is left as it is.
+_VALUE_AFTER_NAME = re.compile(
+    rf"(?i)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
+    rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*)([\"']?)[^\s\"',;]+\2"
+)
+_SCHEME_VALUE = re.compile(r"(?i)\b(bearer|basic)([ \t]+)[^\s\"',;]+")
+
+
+def _masked_values(text: str) -> str:
+    """`text` with the values of credentials masked, and nothing else: `name=value`,
+    `name: value`, `--flag value`, `Bearer value`, a Hugging Face token anywhere, URL user
+    information, and the token variables' own values. `_masked` is the fail-closed mask for
+    pip's and docker's output, where a value can run to the end of its line."""
+    for name in _TOKEN_VARIABLES:
+        value = os.environ.get(name, "")
+        if len(value) >= 8:
+            text = text.replace(value, "***")
+    text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
+    text = _SCHEME_VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)}***", text)
+    return _VALUE_AFTER_NAME.sub(
+        lambda m: m.group(0) if m.group(0).endswith("***") else f"{m.group(1)}***", text
+    )
+
+
+def masked_data(value: Any) -> Any:
+    """A child's JSON report with every string in it `_masked_values`-ed: read once, where it
+    is loaded, so no reason, refusal or error taken from it carries a credential."""
+    if isinstance(value, str):
+        return _masked_values(value)
+    if isinstance(value, list):
+        return [masked_data(v) for v in value]
+    if isinstance(value, dict):
+        return {k: masked_data(v) for k, v in value.items()}
+    return value
+
+
 # How much of the end of a child's output `masked_tail` masks: a build's output runs to megabytes.
 TAIL_WINDOW = 64 * 1024
 
 
-def masked_tail(text: str | bytes | None, limit: int) -> str:
-    """The end of what a child said, credentials masked (`_masked`) before it is cut to
+def masked_tail(
+    text: str | bytes | None, limit: int, mask: Callable[[str], str] = _masked_values
+) -> str:
+    """The end of what a child said, credentials masked (`mask`) before it is cut to
     `limit`: a cut could part a value from its name. Only its last `TAIL_WINDOW` characters
     are masked, from a line's start, because masking goes by lines."""
     if isinstance(text, bytes):
@@ -176,14 +216,14 @@ def masked_tail(text: str | bytes | None, limit: int) -> str:
             # One line longer than the window: where its credential's name was is cut away.
             return f"one line of {TAIL_WINDOW} characters or more, not shown"
         said = said.split("\n", 1)[1]
-    return _masked(said).strip()[-limit:]
+    return mask(said).strip()[-limit:]
 
 
 def one_line(exc: BaseException, width: int = 300) -> str:
     """An exception as one line of a message: its first line, masked (`_masked`), at most
     `width` characters, or its type when it says nothing."""
     first = (str(exc).strip().splitlines() or [""])[0]
-    return _masked(first)[:width] or type(exc).__name__
+    return _masked_values(first)[:width] or type(exc).__name__
 
 
 def _build_errors(said: str, limit: int = 10, width: int = 300) -> list[str]:

@@ -553,6 +553,7 @@ def run_vla_prepare(
         return _run(request, events, result)
     finally:
         _discard_staging(folder)
+        folder.release()
 
 
 def _run(

@@ -20,6 +20,7 @@ so `x @ a_prime @ b_prime == scale * B(A(x))` exactly, whatever r <= R.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -339,6 +340,21 @@ def adapter_spec(
     }
 
 
+def _file_problem(report: dict[str, Any], output: Path) -> str | None:
+    """Why the report does not describe the file the script wrote, or None: its size and
+    sha256 are read from the file itself, since both name it (`lora_export`'s `<sha8>`)."""
+    try:
+        size = output.stat().st_size
+        digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    except OSError as exc:
+        return f"the file it describes could not be read ({type(exc).__name__})"
+    if report["bytes"] != size:
+        return f"it says {report['bytes']} bytes, and the file holds {size}"
+    if report["sha256"] != digest:
+        return "its 'sha256' is not the file's"
+    return None
+
+
 def write_adapter(
     spec: dict[str, Any],
     env: envs.StageEnv = envs.EXPORT,
@@ -391,7 +407,7 @@ def write_adapter(
                 {},
                 unchecked=True,
             )
-        problem = report_problem(report)
+        problem = report_problem(report) or _file_problem(report, output)
         if problem is not None:
             return AdapterWrite(
                 output,

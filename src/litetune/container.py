@@ -305,7 +305,9 @@ _TAIL_WINDOW: Final = envs.TAIL_WINDOW
 
 def _tail(proc: subprocess.CompletedProcess[str], limit: int = 600) -> str:
     """The end of what docker said, credentials masked before it is cut (`envs.masked_tail`)."""
-    said = envs.masked_tail((proc.stderr or "") + "\n" + (proc.stdout or ""), limit)
+    said = envs.masked_tail(
+        (proc.stderr or "") + "\n" + (proc.stdout or ""), limit, mask=envs._masked
+    )
     if said.startswith("one line of "):
         return f"exit {proc.returncode}; docker said {said}"
     return said or f"exit {proc.returncode}"

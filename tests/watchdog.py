@@ -28,6 +28,9 @@ from typing import Any
 # (`pytest.ExitCode.TESTS_FAILED`): the run failed, and a CI step reads it so.
 EXIT_STATUS = 1
 
+# How long the message may take before the process is ended without the rest of it.
+WRITE_S = 30.0
+
 
 def _flush() -> None:
     # pytest's terminal reporter writes to the stream it was started with, and
@@ -85,6 +88,7 @@ def deadline(
     capture: Any = None,
     failed: Callable[[], list[str]] = lambda: [],
     end: Callable[[int], None] = os._exit,
+    write_s: float = WRITE_S,
 ) -> Iterator[None]:
     """Run the block; if it is still running after `seconds`, end the process.
 
@@ -101,10 +105,12 @@ def deadline(
     `failed` gives the reports of the tests that had already failed: `os._exit` skips pytest's
     summary, where they would have been printed.
 
-    Whatever the printing does, `end` is called: it is in a `finally`.
+    Whatever the printing does, `end` is called, at most `write_s` after the deadline: the
+    printing runs on a thread of its own, since a write to a pipe no one reads blocks for ever
+    and raises nothing.
     """
 
-    def fire() -> None:
+    def say() -> None:
         try:
             said = _said(capture)
             _flush()
@@ -134,6 +140,14 @@ def deadline(
                 err.flush()
             except Exception:  # noqa: BLE001, S110 - the exit comes after, whatever this does
                 pass
+        except Exception:  # noqa: BLE001, S110 - the exit comes after, whatever this does
+            pass
+
+    def fire() -> None:
+        try:
+            printing = threading.Thread(target=say, name="watchdog-say", daemon=True)
+            printing.start()
+            printing.join(write_s)
         finally:
             end(EXIT_STATUS)
 

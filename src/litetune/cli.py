@@ -2630,6 +2630,9 @@ def _tune(args: argparse.Namespace) -> int:
     )
     result = run_tune(request, events=events)
     unwritten: str | None = None
+    if result.run_id is None or result.refused_over_another_run:
+        # Not written there: the folder is given back here (`owned.hold`), else by its report.
+        owned.release(request.output_dir)
     if result.run_id is not None and not result.refused_over_another_run:
         # Refused the directory (`run_id` None), or stopped before training in
         # one another run wrote into, the report is printed, not written there.
@@ -2811,6 +2814,7 @@ def _write_tune_report(
     report that could not be written is a limitation of the printed result, and its text is
     returned for `_tune_exit`, so the trained result is still printed."""
     if result.run_id is None:
+        owned.release(result.request.output_dir)
         return None
     try:
         events.artifact(str(write(result)), name="tune.json")
