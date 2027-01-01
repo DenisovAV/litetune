@@ -475,3 +475,25 @@ def test_a_sweep_mixing_an_int8_head_with_int4_everywhere_is_refused_before_gptq
     # Either kind alone, or with recipes GPTQ does not serve, is a convert as before.
     gptq_request(request_for, split, (int8_head, "dynamic_wi8_afp32"))
     gptq_request(request_for, split, ("dynamic_wi4b32_afp32", "dynamic_wi8_afp32"))
+
+
+def test_the_tuning_reads_general_text_whole_as_gptq_does_and_a_split_as_before(
+    tune_fake,
+    request_for,  # noqa: F811
+    split,  # noqa: F811
+):
+    """General text is whole paragraphs for a checkpoint without a chat template in GPTQ and the
+    tuning alike (`int4_gptq.calibration_ids`); a split's rows are not."""
+    run_export(request_for(("int4-tuned",), gptq=True))
+    (gptq,) = tune_fake.gptq_runs
+    (tune,) = tune_fake.tunes
+    assert gptq["rendering"]["whole_rows"] is True and tune["rendering"]["whole_rows"] is True
+    run_export(gptq_request(request_for, split, ("int4-tuned",)))
+    assert "whole_rows" not in tune_fake.gptq_runs[-1]["rendering"]
+    assert "whole_rows" not in tune_fake.tunes[-1]["rendering"]
+
+
+def test_the_tuning_script_reads_mobius_table_by_the_name_int4_onnx_gives_it():
+    from litetune import int4_onnx
+
+    assert f'"{int4_onnx.TABLE_8BIT_BLOCKS}"' in int4_tune.tune_script()

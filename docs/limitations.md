@@ -374,12 +374,14 @@
   ([int4 by GPTQ](formats.md#int4-by-gptq)).
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
-- **`int4-tuned` removed `int4`'s resolved cost on three of four checkpoints, and gained nothing
+- **`int4-tuned` removed `int4`'s resolved accuracy cost on three checkpoints, and gained nothing
   where `int4` cost nothing.** On nine checkpoints, one task and one tuning run per checkpoint and
   format, eleven in all, it removed `int4`'s resolved cost on Gemma 4 E2B (as a `.litertlm`) and on
-  gemma-3-270m-it and Qwen2.5-0.5B-Instruct (as ONNX folders). On LFM2.5-350M as a `.litertlm`
-  it did not: on emotion rows `int4-tuned` answered as the float model on 92.6% and `int4` on
-  93.5%, though the tuning removed `int4`'s resolved cost on held-out text
+  gemma-3-270m-it and Qwen2.5-0.5B-Instruct (as ONNX folders). On LFM2.5-350M, measured by how
+  often a file answers as the float model on emotion rows, as a `.litertlm` `int4-tuned` did so
+  on 92.6% and `int4` on 93.5%, a difference of -0.9 points [-1.86, -0.10] on the same rows,
+  though the tuning removed `int4`'s resolved cost on held-out text; as an ONNX CPU folder
+  `int4-tuned` did so on 93.8% and `int4` on 90.3%, +3.5 points [+2.13, +5.07]
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-with-an-int8-table-and-head)).
   Where `int4` already cost nothing that resolves (Nemotron 3.5 Bolt E2B and E4B, Gemma 4 E4B, a
   Gemma 4 E2B tuned on pictures, Qwen2.5-0.5B-Instruct and Qwen3.5-0.8B as `.litertlm` files,

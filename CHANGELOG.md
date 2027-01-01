@@ -6,9 +6,9 @@ Newest first. Full notes for each release are on
 ## Unreleased
 - Convert a language model's `int4` and `int4-tuned` `.litertlm` again: they keep the embedding table and the output projection at int8 per channel, with every fully connected weight int4 by GPTQ (#269).
 - `convert` calibrates GPTQ for a base model on general text (wikitext-2 and C4, built once and kept in the cache) where it had the model write its own rows (#269).
-- A block-32 int4 recipe GPTQ cannot compute fails, where it was exported rounded to nearest (#269).
+- A language model's block-32 int4 recipe that GPTQ cannot compute fails, where it was exported rounded to nearest (#269).
 - `convert litertlm` refuses `int4` or `int4-tuned` together with `dynamic_wi4b32_afp32` in one run, before GPTQ; convert them separately (#269).
-- `int4-tuned` trains against the int8 table and output projection the file stores, on ONNX against the builder's 8-bit lm_head, which the CPU folder is then checked to hold (#269).
+- `int4-tuned` trains against the int8 table and output projection the file stores, on ONNX against the exporter's 8-bit lm_head, which the CPU folder is then checked to hold, and the token table as the folder stores it (#269).
 - Convert a SmolVLA, π0.5 or GR00T N1.7 int4 again for the layout vendors ship: every linear weight is int4 (one scale a row where 32 does not divide its input), the embedding table int8, convolutions and position tables float, and the dtype audit fails a file with an int8 or float linear weight (#268).
 - `convert litertlm --recipe int4` of a SmolVLA computes its channelwise int4 weights by GPTQ too, and `convert onnx` writes every MatMul of a SmolVLA int4 as 4-bit, by GPTQ (#268).
 - `convert litertlm` and `convert onnx --recipe int4` of a π0.5 or GR00T policy compute every linear weight by GPTQ, graph by graph in the order the chain runs them (#268).

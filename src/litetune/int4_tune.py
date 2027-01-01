@@ -288,6 +288,9 @@ def run_tune(
         "rendering": (
             rendering | {"runtime_rendered": True}
             if isinstance(report.get("generated"), dict)
+            # General text, as GPTQ was given it (`int4_gptq.calibration_ids`).
+            else rendering | {"whole_rows": True}
+            if rows.origin == int4_gptq.GENERAL_TEXT
             else rendering
         ),
         "settings": tuning_spec(device_setting),
@@ -707,6 +710,25 @@ def int8_rows(torch, weight):
     # (`uniform_quantize_tensor.py:550,579`).
     scale = w.abs().amax(dim=1, keepdim=True).clamp_min(1e-9) / 127.0
     return (torch.clamp(torch.round(w / scale), -128, 127) * scale).to(weight.dtype)
+
+
+def blocks_8bit_rows(torch, weight, block=32):
+    """`weight` as mobius' embedding graph stores a token table and GatherBlockQuantized reads it
+    back (`onnx_mobius.gather_8bit`): symmetric in blocks of `block` along the row, one scale per
+    block of max |w| / 127, integers rounded to nearest and clamped to -127..127, a block of zeros
+    read as zeros."""
+    w = weight.detach().float().cpu()
+    rows, cols = w.shape
+    blocks = w.reshape(rows, cols // block, block)
+    scale = blocks.abs().amax(dim=-1, keepdim=True) / 127.0
+    safe = torch.where(scale == 0, torch.ones_like(scale), scale)
+    codes = torch.clamp(torch.round(blocks / safe), -127, 127)
+    return (codes * scale).reshape(rows, cols).to(weight.dtype)
+
+
+def per_layer_tables(model):
+    "The per-layer tables a Gemma 4 or Bolt language model looks up beside its token table."
+    return [n for n, _ in model.named_modules() if n.endswith("embed_tokens_per_layer")]
 
 
 def norm_form(torch, norm, device):
@@ -1280,6 +1302,12 @@ def tune_main(spec, result_path):
                 if tied_table and head8.get("table_reads_head"):
                     student_table = head_values.clone()
                     record["student_table"] = "the output projection's 8 bits, which it reads"
+                elif (head8.get("table") == "8 bits in blocks of 32, symmetric"
+                      and table is not None):
+                    # A table of its own graph's (mobius: `int4_onnx.TABLE_8BIT_BLOCKS`).
+                    student_table = blocks_8bit_rows(torch, table.weight)
+                    record["student_table"] = ("8 bits in blocks of 32, symmetric, as the "
+                                               "embedding graph stores it")
             elif head_int8:
                 # LiteRT: an output projection GPTQ left in float for the quantizer
                 # (`int4_gptq.HEAD_INT8_METHOD`), int8 per channel as the file stores it.
@@ -1289,11 +1317,14 @@ def tune_main(spec, result_path):
             SWAPS.append((table, "weight", table.weight,
                           torch.nn.Parameter(student_table, requires_grad=False)))
         # What the student computes in float that the file stores otherwise: on ONNX a table
-        # the projection's 8 bits are not, and what GPTQ left off the grid as the exporter keeps
-        # it (`dense`). The KL leaves their rounding out.
+        # the projection's 8 bits are not, the per-layer table mobius' embedding graph stores at
+        # 8 bits (Gemma 4, Bolt: `onnx_mobius.gather_8bit`), and what GPTQ left off the grid as
+        # the exporter keeps it (`dense`). The KL leaves their rounding out.
         record["student_in_float"] = sorted(
             {n for n, m in model.named_modules()
              if n and target == "onnx" and m is table and student_table is None}
+            | (set(per_layer_tables(model)) if target == "onnx" and head8 and head8.get("table")
+               else set())
             | set(gptq_report.get("dense") or ())
         )
         if head is not None and head_name not in weights:

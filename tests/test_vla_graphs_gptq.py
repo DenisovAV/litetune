@@ -511,10 +511,8 @@ def test_with_a_split_pi05s_int4_names_the_readback_rules_and_the_frames(tmp_pat
     result = _pi05(tmp_path, run, calibration_data=_split_file(tmp_path))
     spec = run.calls[-1]["spec"]
     (entry,) = spec["recipes"]
-    assert entry["gptq"] == {
-        "readback": str(recipes.readback_recipe(vla_litert.LLM_INT4)),
-        "off_grid_rule": vla_litert.off_grid_rule(),
-    }
+    assert Path(entry["gptq"]["readback"]).name == vla_litert.READBACK_RULES_NAME
+    assert entry["gptq"]["off_grid_rule"] == vla_litert.off_grid_rule()
     assert spec["calibration"]["episodes"] == SPLIT["train_episodes"]
     assert spec["calibration"]["block"] == vla_litert.INT4_BLOCK
     assert Path(spec["gptq_float_dir"]).name == vla_litert.GPTQ_FLOAT_DIR
@@ -1646,3 +1644,31 @@ def test_groots_tables_become_linear_only_inside_make_gptq():
     inner = inner[: inner.index("\n\n    ", 1)]
     assert "tables_as_linear(" in inner
     assert source.count("tables_as_linear(") == 2  # its definition and that one call
+
+
+def test_pi05s_gptq_graphs_are_given_the_readback_rules_its_report_records(tmp_path, run):
+    """The script is handed the LLM's readback rules without its output-projection rule
+    (`vla_litert.readback_rules`), the rules the report records for the graphs GPTQ wrote."""
+    given: list[Any] = []
+
+    def answer(spec: dict[str, Any]) -> dict[str, Any]:
+        (entry,) = spec["recipes"]
+        given.append(json.loads(Path(entry["gptq"]["readback"]).read_text(encoding="utf-8")))
+        got = pi05_base.FakePi05Run._answer(run, spec)
+        got["recipes"]["int4"]["int4_weights"] = account
+        return got
+
+    account = _gptq_answer()
+    run._answer = answer
+    result = _pi05(tmp_path, run, calibration_data=_split_file(tmp_path))
+    assert result.outcome is Outcome.PASSED, [
+        (n, v, detail(result, n)) for n, v in checks(result).items() if v != "passed"
+    ]
+    report = json.loads((tmp_path / "out" / "int4" / "convert.json").read_text("utf-8"))
+    recorded = report["recipe_rules"]["prefix"]
+    (rules,) = given
+    assert rules == recorded[: len(rules)] == vla_litert.readback_base()
+    assert recipes.HEAD_RULE_REGEX not in {r.get("regex") for r in rules}
+    assert recipes.HEAD_RULE_REGEX in {
+        r.get("regex") for r in recipes.readback_definition(vla_litert.LLM_INT4) or []
+    }

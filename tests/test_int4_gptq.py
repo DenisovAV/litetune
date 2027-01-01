@@ -2807,6 +2807,65 @@ def test_prerendered_calibration_rows_are_the_prompt_as_given(gptq_script_module
     assert ids == [tok("<start> card declined", True)["input_ids"][:3]]
 
 
+class CharTokenizer:
+    "One id a character, a BOS where special tokens are asked: the seam of two halves shows."
+
+    bos_token_id, eos_token_id, pad_token_id, chat_template = 1, 2, 0, None
+
+    def __call__(self, text, add_special_tokens=True):
+        return {"input_ids": ([1] if add_special_tokens else []) + [ord(c) for c in text]}
+
+    def decode(self, ids, **_):
+        return "".join(chr(i) for i in ids if i > 2)
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_general_text_without_a_template_is_one_paragraph_tokenized_once(gptq_script_module, whole):
+    """A checkpoint without a chat template calibrates on general text as the paragraph reads:
+    its halves joined by the space `general_text` split them at, tokenized once, BOS first and
+    the EOS last. Without `whole_rows` (rows of a task) the halves stay as training reads them."""
+    tok = CharTokenizer()
+    rows = [{"prompt": "Tower Bridge crosses", "completion": "the Thames in London"}]
+    rendering = {"runtime_rendered": False, "whole_rows": whole}
+    ids, terminator = gptq_script_module.calibration_ids(tok, rows, rendering, 512)
+    paragraph = [1] + [ord(c) for c in "Tower Bridge crosses the Thames in London"] + [2]
+    halves = [1] + [ord(c) for c in "Tower Bridge crossesthe Thames in London"] + [2]
+    assert ids == [paragraph if whole else halves]
+    assert terminator["ids"] == [2]
+
+
+def test_general_text_with_a_template_is_a_turn_and_its_reply_as_before(gptq_script_module):
+    """With a chat template general text's halves are a user turn and a reply: `whole_rows`
+    changes nothing, so the rows and the files built from them stay what they were."""
+    tok = WordTokenizer()
+    rows = [{"prompt": "card declined", "completion": "card_declined"}]
+    given = {"runtime_rendered": True, "tools": None, "call_probe": None}
+    assert gptq_script_module.calibration_ids(
+        tok, rows, given | {"whole_rows": True}, 512
+    ) == gptq_script_module.calibration_ids(tok, rows, given, 512)
+
+
+def test_general_text_is_marked_whole_in_gptqs_spec_and_no_other_rows_are(tmp_path):
+    source = int4_gptq.CalibrationSource(tmp_path / "rows.jsonl", int4_gptq.GENERAL_TEXT, "x")
+    rendering: dict[str, Any] = {"runtime_rendered": None}
+
+    def spec(given: int4_gptq.CalibrationSource) -> dict[str, Any]:
+        return int4_gptq._spec_dict(
+            model="m",
+            source=given,
+            work=tmp_path,
+            checkpoint=tmp_path / "out",
+            rendering=rendering,
+            untie_head=False,
+            keep_tied_head=False,
+            progress_out=None,
+        )
+
+    assert spec(source)["rendering"] == {"runtime_rendered": None, "whole_rows": True}
+    task = int4_gptq.CalibrationSource(tmp_path / "rows.jsonl", int4_gptq.FROM_FLAG, "x")
+    assert spec(task)["rendering"] == {"runtime_rendered": None}
+
+
 def test_a_calibration_row_holding_a_line_separator_is_read_whole(tmp_path):
     import time
 
@@ -3016,6 +3075,7 @@ INT8_HEAD = {
     "rows": 8,
     "quantized_dimension": 0,
     "zero_points": 0,
+    "values": {"equal": True, "values_off": 0, "scale_max_rel": 0.0},
 }
 
 
@@ -3034,6 +3094,10 @@ def test_a_head_stored_int8_per_channel_passes_and_is_said():
         {"scales": 1},  # one scale for the tensor, not one a row
         {"quantized_dimension": 1},
         {"zero_points": 3},
+        # Laid out right, its integers or scales not the checkpoint's projection rounded per row.
+        {"values": {"equal": False, "values_off": 8192, "scale_max_rel": 0.0}},
+        {"values": {"equal": False, "detail": "no checkpoint weight of its shape [8, 32]"}},
+        {"values": None},
     ],
 )
 def test_a_head_stored_otherwise_fails(wrong):
@@ -3073,7 +3137,7 @@ def test_gptq_leaves_the_head_to_the_quantizer_in_the_script():
     assert int4_gptq.HEAD_INT8_METHOD == "quantizer int8 channelwise"
 
 
-def _table(kind: int = 9, blockwise: bool = False, scales: int = 96) -> dict:
+def _table(kind: int = 9, blockwise: bool = False, scales: int = 96, values: bool = True) -> dict:
     return {
         "tensor": "embedder/table",
         "type": kind,
@@ -3082,6 +3146,7 @@ def _table(kind: int = 9, blockwise: bool = False, scales: int = 96) -> dict:
         "rows": 96,
         "quantized_dimension": 0,
         "zero_points": 0,
+        "values": {"equal": values},
     }
 
 
@@ -3092,6 +3157,7 @@ def _table(kind: int = 9, blockwise: bool = False, scales: int = 96) -> dict:
         ([], False),  # no lookup read at all: the embedder section was not reached
         ([_table(), _table(kind=17, blockwise=True, scales=96 * 2)], False),  # an int4 table
         ([_table(scales=1)], False),  # one scale for the whole table
+        ([_table(), _table(values=False)], False),  # its integers or scales not the table's
     ],
 )
 def test_an_int8_table_recipe_holds_every_embedding_lookup_to_int8_per_channel(found, passed):
@@ -3143,6 +3209,61 @@ def _compare_namespace() -> dict:
     space: dict = {"__name__": "_compare_under_test", "__file__": str(int4_gptq.CORE_FILE)}
     exec(source[: source.index("\ndef main(")], space)  # noqa: S102
     return space
+
+
+def _rounded(weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    "`weight` as the quantizer stores it int8 per channel."
+    scales = (np.maximum(np.abs(weight).max(axis=1), 1e-9) / 127.0).astype(np.float32)
+    return np.clip(np.rint(weight / scales[:, None]), -128, 127).astype(np.int8), scales
+
+
+@pytest.mark.parametrize(
+    "wrong", ["none", "negated", "zeros", "scale", "scale_slightly", "one_code"]
+)
+def test_the_compare_script_holds_int8_codes_and_scales_to_the_checkpoints_weight(wrong):
+    """The int8 projection and tables are the checkpoint's weight rounded per row: negated
+    integers, a table of zeros, a wrong scale (even one whose values all stay within half a step)
+    or one integer off fail; the right rounding passes."""
+    check = _compare_namespace()["per_channel_check"]
+    rng = np.random.default_rng(0)
+    weight = rng.normal(size=(16, 64)).astype(np.float32)
+    weight[3] = 0.0  # a row of zeros: the quantizer's 1e-9 floor
+    # A row on the grid itself: a scale a thousandth off keeps every value within half a step.
+    weight[5] = np.concatenate([[127.0], rng.integers(-127, 128, size=63)]).astype(np.float32) / 64
+    codes, scales = _rounded(weight)
+    if wrong == "negated":
+        codes = -codes
+    elif wrong == "zeros":
+        codes = np.zeros_like(codes)
+    elif wrong == "scale":
+        scales = scales.copy()
+        scales[5] *= 1.01
+    elif wrong == "scale_slightly":
+        # Every value within half a step still, the scale not the quantizer's.
+        scales = scales.copy()
+        scales[5] *= 1.001
+    elif wrong == "one_code":
+        codes = codes.copy()
+        codes[7, 9] += 2 if codes[7, 9] < 120 else -2
+    got = check(codes, scales, weight)
+    assert got["equal"] is (wrong == "none"), got
+
+
+def test_the_compare_script_reads_int8_values_against_the_weight_of_their_shape():
+    """Among the checkpoint's candidates the one of the stored tensor's shape is read; none of
+    its shape fails."""
+    space = _compare_namespace()
+    weight = np.random.default_rng(1).normal(size=(8, 32)).astype(np.float32)
+    codes, scales = _rounded(weight)
+    space["stored_int8"] = lambda *a: (codes, scales)
+    space["VALUES_READ"].clear()
+    tensor = type("T", (), {"buffer": 1})()
+    q = type("Q", (), {"scale": list(scales)})()
+    got = space["int8_values"](None, None, 0, tensor, q, {"other": np.zeros((4, 4)), "t": weight})
+    assert got["equal"] and got["weight"] == "t"
+    space["VALUES_READ"].clear()
+    got = space["int8_values"](None, None, 0, tensor, q, {"other": np.zeros((4, 4))})
+    assert not got["equal"] and "no checkpoint weight of its shape" in got["detail"]
 
 
 @pytest.mark.parametrize(

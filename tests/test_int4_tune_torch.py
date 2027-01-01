@@ -815,7 +815,33 @@ def test_an_onnx_student_reads_the_exporters_8_bit_head_and_the_teacher_the_floa
     assert seen["record"]["student_head"] == {"stored": "8-bit blocks of 32", "digest": "d" * 64}
 
 
-@pytest.mark.parametrize("reads_head", [True, False])
+def test_blocks_8bit_rows_are_what_mobius_embedding_graph_stores(script):
+    """`blocks_8bit_rows` reads a table back as `onnx_mobius`'s quantize step stores it
+    (`blocks_8bit`, which `gather_8bit` writes): the same codes and scales, a block of zeros as
+    zeros."""
+    from litetune import onnx_mobius
+
+    quantize: dict[str, Any] = {"__name__": "onnx_quantize"}
+    exec(compile(onnx_mobius.QUANTIZE_SOURCE, "onnx_quantize.py", "exec"), quantize)  # noqa: S102
+    rng = np.random.default_rng(0)
+    w = rng.normal(size=(6, 64)).astype(np.float32)
+    w[2, :32] = 0.0
+    codes, scales = quantize["blocks_8bit"](w, 32)
+    stored = (codes.astype(np.float32).reshape(6, 2, 32) - 128) * scales[..., None]
+    got = script["blocks_8bit_rows"](torch, torch.from_numpy(w))
+    assert torch.equal(got, torch.from_numpy(stored.reshape(6, 64)))
+    assert torch.equal(got[2, :32], torch.zeros(32))
+
+
+def test_a_gemma4s_per_layer_table_is_named_among_what_the_student_computes_in_float(script):
+    "mobius stores Gemma 4's per-layer table at 8 bits; the student computes it in float."
+    model = _gemma4_text()
+    names = script["per_layer_tables"](model)
+    assert names and all(n.endswith("embed_tokens_per_layer") for n in names)
+    assert script["per_layer_tables"](_model("qwen2")) == []
+
+
+@pytest.mark.parametrize("reads_head", [True, False, "blocks"])
 def test_an_onnx_students_tied_table_is_the_heads_8_bits_only_where_the_table_reads_them(
     script, tmp_path, monkeypatch, reads_head
 ):
@@ -828,7 +854,10 @@ def test_an_onnx_students_tied_table_is_the_heads_8_bits_only_where_the_table_re
     )
     assert (report.get("head") or {}).get("tied"), report.get("head")
     extra, values = _onnx_head8(tmp_path, model_dir)
-    extra["head8"]["table_reads_head"] = reads_head
+    extra["head8"]["table_reads_head"] = reads_head is True
+    if reads_head == "blocks":
+        # mobius: the table stored apart from the projection, at 8 bits in blocks of 32.
+        extra["head8"]["table"] = "8 bits in blocks of 32, symmetric"
     seen = {}
 
     def tune_int4(torch_, np_, core, model, rows, *args, **kwargs):
@@ -847,7 +876,12 @@ def test_an_onnx_students_tied_table_is_the_heads_8_bits_only_where_the_table_re
             script, tmp_path, monkeypatch, model_dir, data, work, result, extra | {"target": "onnx"}
         )
     record = seen["record"]
-    if reads_head:
+    if reads_head == "blocks":
+        blocks = script["blocks_8bit_rows"](torch, seen["teacher"])
+        assert torch.equal(seen["student"], blocks) and not torch.equal(blocks, seen["teacher"])
+        assert record["student_table"].startswith("8 bits in blocks of 32, symmetric")
+        assert "model.embed_tokens" not in record["student_in_float"]
+    elif reads_head:
         assert torch.equal(seen["student"], values.to(seen["student"].dtype))
         assert record["student_table"] == "the output projection's 8 bits, which it reads"
         assert "model.embed_tokens" not in record["student_in_float"]

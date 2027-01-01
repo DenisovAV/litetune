@@ -85,6 +85,12 @@ def head_digest(np, codes, scale, zero):
 """
 
 
+# A token table the exporter stores apart from the output projection as 8-bit
+# GatherBlockQuantized, symmetric, in blocks of 32 (`onnx_mobius.gather_8bit`): the student
+# reads it rounded so (`int4_tune`'s `blocks_8bit_rows`).
+TABLE_8BIT_BLOCKS: Final = "8 bits in blocks of 32, symmetric"
+
+
 def head8(
     env: envs.StageEnv,
     model: str,
@@ -94,6 +100,7 @@ def head8(
     table_reads_head: bool,
     auto_model: str | None,
     timeout: int | None,
+    table: str | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """The exporter's 8-bit output projection, computed where the exporter computes it: in
     `env`, the ONNX build environment, by onnxruntime's MatMulNBitsQuantizer called as that
@@ -101,7 +108,8 @@ def head8(
     `onnx_convert`'s `k_quant_last`, mobius' symmetric, `onnx_mobius.quantize_decoder`), on the
     checkpoint's float projection (`get_output_embeddings`). Returns what `int4_tune.run_tune`
     hands the student -- the dequantised values (`values`, a .npy), the digest of what is stored
-    (`head_digest`), and whether the token table reads the same 8 bits -- or None and why."""
+    (`head_digest`), whether the token table reads the same 8 bits, and `table`, how the folder
+    stores a table it does not (`TABLE_8BIT_BLOCKS`), where one was given -- or None and why."""
     result = work / "head8.json"
     try:
         work.mkdir(parents=True, exist_ok=True)
@@ -144,6 +152,8 @@ def head8(
         "shape": said.get("shape"),
         "stored": stored,
         "table_reads_head": table_reads_head,
+        # Only where given: a build whose table reads the projection keys its rerun as before.
+        **({"table": table} if table is not None else {}),
     }, stored
 
 

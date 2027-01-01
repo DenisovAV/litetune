@@ -1513,7 +1513,11 @@ def _spec_dict(
         "seed": SEED,
         "max_tokens": MAX_TOKENS,
         "batch": BATCH,
-        "rendering": rendering,
+        # General text is whole paragraphs for a checkpoint without a chat template
+        # (`calibration_ids`); with one, a turn and a reply as any other row.
+        "rendering": (
+            rendering | {"whole_rows": True} if source.origin == GENERAL_TEXT else rendering
+        ),
         # Rows with a picture: the spec they were trained with, and the directory their
         # `image` paths are relative to (the split's, as `tune` reads it). Only for a
         # checkpoint `tune` trained on pictures; a text one's spec is what it was.
@@ -1691,13 +1695,16 @@ INT8 = 9  # TensorType.INT8 in the flatbuffer schema
 
 
 def head_is_int8(found: dict[str, Any]) -> bool:
-    """A projection stored int8 per channel: one scale per row, along the rows, no zero points."""
+    """A projection or table stored int8 per channel -- one scale per row, along the rows, no
+    zero points -- whose integers and scales are the checkpoint's weight rounded so
+    (`COMPARE_SCRIPT`'s `per_channel_check`)."""
     return (
         found.get("type") == INT8
         and not found.get("blockwise")
         and found.get("scales") == found.get("rows")
         and found.get("quantized_dimension") == 0
         and not found.get("zero_points")
+        and bool((found.get("values") or {}).get("equal"))
     )
 
 
@@ -2109,6 +2116,15 @@ def generated_rows(tok, model, torch, gen, rows, out, enable_thinking=None):
 
 def calibration_ids(tok, rows, rendering, max_tokens):
     "Each row as training tokenized it (`build_examples`), cut to `max_tokens`."
+    # General text for a checkpoint without a chat template (`whole_rows`) is one paragraph the
+    # row halves: joined again by the space it was split at and tokenized once, as the raw text
+    # reads, closed by the same terminator. With a template its halves are a turn and a reply,
+    # rendered as training renders them.
+    if rendering.get("whole_rows") and not rendering["runtime_rendered"]:
+        _, _, _, terminator = build_examples(tok, [], 1 << 30, False)
+        ids = [list(tok(row["prompt"] + " " + row["completion"])["input_ids"]) + terminator["ids"]
+               for row in rows]
+        return [i[:max_tokens] for i in ids], terminator
     examples, _, _, terminator = build_examples(
         tok, rows, 1 << 30, rendering["runtime_rendered"], rendering.get("tools"),
         rendering.get("call_probe"), rendering.get("enable_thinking"),
@@ -2522,6 +2538,8 @@ def main(spec_path, result_path):
     state = {}
     report = {"method": "gptq", "rows": len(calib), "tokens": tokens,
               "rendering": {"runtime_rendered": rendering["runtime_rendered"],
+                            "whole_rows": bool(rendering.get("whole_rows")
+                                               and not rendering["runtime_rendered"]),
                             "tools": bool(rendering.get("tools")),
                             "source": rendering.get("source"), "terminator": terminator},
               "torch": torch.__version__, "transformers": transformers.__version__,
@@ -3015,11 +3033,13 @@ def is_head(head, name, shape):
     )
 
 
-def head_reading(graph, tensor, q, name):
-    "How the bundle stores the output projection: its type, and its scales' layout."
+def head_reading(graph, tensor, q, name, values=None):
+    """How the bundle stores the output projection or a token table: its type, and its scales'
+    layout; with `values` (`int8_values`), also whether its integers and scales are the
+    checkpoint's weight rounded per channel."""
     scales = getattr(q, "scale", None) if q is not None else None
     zeros = getattr(q, "zeroPoint", None) if q is not None else None
-    return {
+    found = {
         "tensor": name,
         "type": int(tensor.type),
         "blockwise": q is not None and q.detailsType == BLOCKWISE,
@@ -3028,6 +3048,71 @@ def head_reading(graph, tensor, q, name):
         "quantized_dimension": None if q is None else int(q.quantizedDimension),
         "zero_points": None if zeros is None else int(np.count_nonzero(np.asarray(zeros))),
     }
+    if values is not None:
+        found["values"] = values
+    return found
+
+
+INT8 = 9  # TensorType.INT8
+
+
+def stored_int8(model, litertlm, section, tensor, q):
+    """An int8 per-channel weight's integers (rows x columns) and its scales, as stored; None
+    where it is not one."""
+    if int(tensor.type) != INT8 or q is None or q.scale is None or tensor.shape is None:
+        return None
+    rows, cols = (int(x) for x in tensor.shape)
+    scales = np.asarray(q.scale, dtype=np.float32)
+    if scales.size != rows:
+        return None
+    raw = data_of(model, litertlm, section, tensor)
+    return raw.view(np.int8)[: rows * cols].reshape(rows, cols), scales
+
+
+def per_channel_check(codes, scales, weight):
+    """Whether `codes` at `scales` are `weight` rounded as the quantizer rounds an int8 per-channel
+    tensor: one scale a row of max(max |w|, 1e-9) / 127, each integer the nearest within
+    -128..127. Scales are held to 1e-5 of that, every value to half a step of its weight (with a
+    thousandth of a step for the float arithmetic of a tie)."""
+    expected = np.maximum(np.abs(weight).max(axis=1), 1e-9) / 127.0
+    scale_rel = float(np.max(np.abs(scales - expected) / expected))
+    err = np.abs(codes.astype(np.float32) * scales[:, None] - weight)
+    off = int(np.count_nonzero(err > 0.5005 * scales[:, None] + 1e-12))
+    return {"scale_max_rel": scale_rel, "values_off": off,
+            "equal": bool(scale_rel <= 1e-5 and off == 0)}
+
+
+VALUES_READ = {}
+
+
+def int8_values(model, litertlm, section, tensor, q, candidates):
+    """How a stored int8 table or projection compares with the checkpoint's weight it rounds:
+    among `candidates` (name -> float array) the one of its shape it is closest to. Once per
+    buffer and scales: several signatures read one table."""
+    key = (section, int(tensor.buffer), tuple(q.scale) if q is not None and q.scale is not None
+           else None)
+    if key not in VALUES_READ:
+        VALUES_READ[key] = _int8_values(model, litertlm, section, tensor, q, candidates)
+    return VALUES_READ[key]
+
+
+def _int8_values(model, litertlm, section, tensor, q, candidates):
+    stored = stored_int8(model, litertlm, section, tensor, q)
+    if stored is None:
+        return {"equal": False, "detail": "not int8 with one scale a row"}
+    codes, scales = stored
+    best = None
+    for key, weight in candidates.items():
+        if weight.shape != codes.shape:
+            continue
+        got = per_channel_check(codes, scales, weight)
+        if best is None or (got["values_off"], got["scale_max_rel"]) < (
+            best["values_off"], best["scale_max_rel"]
+        ):
+            best = dict(got, weight=key)
+    if best is None:
+        return {"equal": False, "detail": f"no checkpoint weight of its shape {list(codes.shape)}"}
+    return best
 
 
 def main(spec_path, result_path):
@@ -3047,6 +3132,16 @@ def main(spec_path, result_path):
             if name == table_key:
                 table = value.astype(np.float32)
     missing = sorted(wanted - set(checkpoint))
+    # The float weights the int8 projection and tables round: every two-dimensional weight that
+    # is an embedding table, and the projection GPTQ named, where the checkpoint holds it apart.
+    int8_candidates = {}
+    head_spec = spec.get("head_int8") or None
+    if head_spec is not None or spec.get("tables_int8"):
+        head_key = f"{head_spec['name']}.weight" if head_spec else None
+        for path in sorted(Path(spec["checkpoint"]).glob("*.safetensors")):
+            for name, value in load_file(str(path)).items():
+                if value.ndim == 2 and ("embed" in name or name == head_key):
+                    int8_candidates[name] = value.astype(np.float32)
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
     shipped, other, seen, tied, lookups, fc_tables = [], [], set(), [], {}, set()
     # The output projection GPTQ left in float for the readback rules to round to int8 per
@@ -3083,7 +3178,9 @@ def main(spec_path, result_path):
                     ) == "EMBEDDING_LOOKUP":
                         t = graph.tensors[op.inputs[1]]
                         table_readings.append(head_reading(
-                            graph, t, t.quantization, t.name.decode("utf-8", "replace")))
+                            graph, t, t.quantization, t.name.decode("utf-8", "replace"),
+                            int8_values(model, bundle, section, t, t.quantization,
+                                        int8_candidates)))
             continue
         encoder = "prefill_decode" not in kind
         # The tables an embedding lookup reads: a fully connected weight among them is an output
@@ -3105,7 +3202,9 @@ def main(spec_path, result_path):
                 if op_name == "EMBEDDING_LOOKUP" and tables_int8:
                     t = graph.tensors[op.inputs[1]]
                     table_readings.append(head_reading(
-                        graph, t, t.quantization, t.name.decode("utf-8", "replace")))
+                        graph, t, t.quantization, t.name.decode("utf-8", "replace"),
+                        int8_values(model, bundle, section, t, t.quantization,
+                                    int8_candidates)))
                 if op_name == "EMBEDDING_LOOKUP":
                     # The table each lookup reads: its integers' buffer and how its scales are
                     # read (buffer, type, shape). It shares the projection's table when an int4
@@ -3148,7 +3247,9 @@ def main(spec_path, result_path):
                         encoder_int4.append({"tensor": name})
                     continue
                 if is_head(head, name, tensor.shape):
-                    heads.append(head_reading(graph, tensor, q, name))
+                    heads.append(head_reading(
+                        graph, tensor, q, name,
+                        int8_values(model, bundle, section, tensor, q, int8_candidates)))
                     continue
                 if tensor.type != INT4 or q is None or q.detailsType != BLOCKWISE:
                     bad = {"tensor": name, "type": int(tensor.type)}

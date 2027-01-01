@@ -2296,24 +2296,25 @@ def _build_one(
         _remove_staging(result, staging)
 
 
-def tuned_table_problem(family: str | None) -> str | None:
-    """Why `int4-tuned` is not built for `family` on ONNX, or None. The tuning's student reads the
-    token table as the decoder graph stores it; a family whose table is in a graph of its own --
-    Mobius's embedding graph, which quantizes its tables apart (Gemma 4, Bolt), or the builder's
-    embeddings graph beside a decoder taking `inputs_embeds` (`exclude_embeds=true`) -- would be
-    tuned against a table other than the one its folder computes."""
+def student_table(family: str | None) -> str:
+    """How the tuning's student reads `family`'s token table on ONNX: as the folder stores the
+    table the decoder's input is computed from.
+
+    - "head": the builder's decoder, where a tied table reads the output projection's 8 bits
+      (`int4_onnx.head8`), and an untied one stays float (`int4_tune`);
+    - "float": the builder's decoder takes `inputs_embeds` (`exclude_embeds=true`) from an
+      embeddings graph whose table is float -- the builder's own for LFM2.5-VL, which it never
+      quantizes (onnxruntime-genai 0.20.0 builders/lfm2_vl.py `LFM2VLModel`), litetune's for
+      SmolVLM2 and InternVL3 (`onnx_own_layout.embeddings`);
+    - `int4_onnx.TABLE_8BIT_BLOCKS`: mobius' embedding graph (Gemma 4, Bolt), whose Gather of the
+      token table `onnx_mobius.gather_8bit` makes 8-bit GatherBlockQuantized, symmetric, in blocks
+      of 32, the embedding scale multiplied after it (mobius models/gemma4.py
+      `Gemma4ScaledWordEmbedding`)."""
     if isinstance(exporter_for(family), MobiusPath):
-        return (
-            f"int4-tuned is not built for {family} on ONNX: its token tables are quantized in an "
-            "embedding graph of their own, which the tuning does not read as stored; int4 is"
-        )
+        return int4_onnx.TABLE_8BIT_BLOCKS
     if "exclude_embeds=true" in FAMILY_OPTIONS.get(family or "", ()):
-        return (
-            f"int4-tuned is not built for {family} on ONNX: its decoder takes inputs_embeds from "
-            "an embeddings graph of its own, whose table the tuning does not read as stored; "
-            "int4 is"
-        )
-    return None
+        return "float"
+    return "head"
 
 
 def _tuned_int4(
@@ -2328,11 +2329,6 @@ def _tuned_int4(
     tuning that made no file leaves `result.tuned_reason` and the folders unbuilt."""
     from litetune import devices
 
-    table = tuned_table_problem(result.family)
-    if table is not None:
-        result.tuned_reason = table
-        result.limitations.append(int4_tune.tuned_limitation(table))
-        return None
     env = request.tuning_env
     try:
         setting = devices.device_setting(os.environ)
@@ -2384,15 +2380,17 @@ def _tuned_int4(
         return None
     # The exporter's 8-bit output projection, computed in the build environment, where its
     # quantizer is (the tuning's may not have onnxruntime: `envs.EXPORT_VISION`), as that exporter
-    # quantizes it. Only the builder's families reach here (`tuned_table_problem` refuses the
-    # others): its projection has zero points, and a tied table in its decoder reads the same 8
-    # bits. The student reads it as stored, and the write step holds the CPU folder to it.
+    # quantizes it: the builder's with zero points, mobius' symmetric. The student reads it as
+    # stored, and its token table as the folder stores that (`student_table`); the write step
+    # holds the CPU folder's projection to it.
+    table = student_table(result.family)
     head8, said = int4_onnx.head8(
         request.build_env,
         request.model,
         work / "head8",
-        symmetric=False,
-        table_reads_head=True,
+        symmetric=table == int4_onnx.TABLE_8BIT_BLOCKS,
+        table_reads_head=table == "head",
+        table=table if table == int4_onnx.TABLE_8BIT_BLOCKS else None,
         auto_model=int4_gptq.loader_fields(request.model, request.base_model).get("auto_model"),
         timeout=request.tune_timeout_s,
     )

@@ -624,6 +624,23 @@ def external(onnx, array, name, folder, location):
     return tensor
 
 
+def blocks_8bit(x, block):
+    """`x`, a float32 table, at 8 bits in blocks of `block` along the row, symmetric: the uint8
+    codes round(x / s) + 128 and the scales s = max|x| / 127 per block (`gather_8bit`)."""
+    rows, cols = x.shape
+    q = np.empty((rows, cols), np.uint8)
+    s = np.empty((rows, cols // block), np.float32)
+    step = 4096
+    for r in range(0, rows, step):
+        xb = x[r:r + step].reshape(-1, cols // block, block)
+        scale = np.abs(xb).max(-1) / 127.0
+        safe = np.where(scale == 0, 1.0, scale)
+        q[r:r + step] = (np.clip(np.rint(xb / safe[..., None]), -127, 127) + 128).astype(
+            np.uint8).reshape(-1, cols)
+        s[r:r + step] = scale
+    return q, s
+
+
 def gather_8bit(onnx, graph, block, folder=None, location=None):
     """Each Gather of a 2-D float initializer on axis 0 as GatherBlockQuantized, 8 bits in blocks
     of `block` along the row, symmetric: q = round(x / s) + 128 with s = max|x| / 127 per block,
@@ -649,17 +666,7 @@ def gather_8bit(onnx, graph, block, folder=None, location=None):
         dtype = (helper.tensor_dtype_to_np_dtype(table.data_type) if table.data_type != 16
                  else np.float32)
         x = numpy_helper.to_array(table).astype(np.float32, copy=False)
-        rows, cols = x.shape
-        q = np.empty((rows, cols), np.uint8)
-        s = np.empty((rows, cols // block), np.float32)
-        step = 4096
-        for r in range(0, rows, step):
-            xb = x[r:r + step].reshape(-1, cols // block, block)
-            scale = np.abs(xb).max(-1) / 127.0
-            safe = np.where(scale == 0, 1.0, scale)
-            q[r:r + step] = (np.clip(np.rint(xb / safe[..., None]), -127, 127) + 128).astype(
-                np.uint8).reshape(-1, cols)
-            s[r:r + step] = scale
+        q, s = blocks_8bit(x, block)
         x = None
         q_name, s_name = table.name + "_Q8G%d" % block, table.name + "_scale"
         graph.initializer.remove(table)

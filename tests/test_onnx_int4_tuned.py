@@ -231,31 +231,43 @@ def test_the_cpu_folders_head_is_held_to_the_build_envs_8_bits_and_the_gpu_folde
 
 
 @pytest.mark.parametrize(
-    ("family", "refused"),
+    ("family", "table"),
     [
-        ("gemma-4-e2b", "embedding graph of their own"),
-        ("nemotron-3.5-bolt-e4b", "embedding graph of their own"),
-        ("lfm2.5-vl", "embeddings graph of its own"),
-        ("smolvlm2", "embeddings graph of its own"),
-        ("internvl3", "embeddings graph of its own"),
-        ("qwen-3", None),
-        ("gemma-3-text", None),
-        ("lfm2.5", None),
+        ("gemma-4-e2b", int4_onnx.TABLE_8BIT_BLOCKS),
+        ("nemotron-3.5-bolt-e4b", int4_onnx.TABLE_8BIT_BLOCKS),
+        ("lfm2.5-vl", "float"),
+        ("smolvlm2", "float"),
+        ("internvl3", "float"),
+        ("qwen-3", "head"),
+        ("gemma-3-text", "head"),
+        ("lfm2.5", "head"),
     ],
 )
-def test_a_family_whose_table_is_not_the_decoders_is_not_tuned_on_onnx(family, refused):
-    """The student reads the token table as the decoder graph stores it. A family whose table is
-    in a graph of its own would be tuned against another table than its folder computes."""
-    said = onnx_convert.tuned_table_problem(family)
-    assert (said is None) is (refused is None)
-    if refused is not None:
-        assert refused in said and family in said
+def test_every_family_is_tuned_on_onnx_reading_its_table_as_its_folder_stores_it(family, table):
+    """The student reads the token table as the folder stores it: mobius' embedding graph at 8
+    bits in blocks of 32, an embeddings graph of its own in float, the builder's decoder through
+    the projection it may share."""
+    assert onnx_convert.student_table(family) == table
 
 
-def test_an_onnx_int4_tuned_of_a_separate_embeddings_graph_stops_before_gptq(run, tmp_path):
+def test_an_onnx_int4_tuned_of_a_separate_embeddings_graph_reads_its_table_in_float(run, tmp_path):
+    """LFM2.5-VL's decoder takes inputs_embeds from the builder's embeddings graph, whose table is
+    float: tuned as the builder's others are, its projection with zero points and no table read
+    through it."""
+    from test_onnx_convert import HEAD8_DIGEST
+
+    run.tune_answer = {
+        "method": "tuned",
+        "tuning": TUNING | {"student_head": {"stored": "8 bits", "digest": HEAD8_DIGEST}},
+    }
     result = run_onnx_export(_request(_vl_checkpoint(tmp_path), tmp_path, recipes=("int4-tuned",)))
-    assert run.gpu_probes == [] and run.gptq_specs == [] and run.tune_specs == []
-    assert "embeddings graph of its own" in (result.tuned_reason or ""), result.tuned_reason
+    # This fake builder writes no vision graph, so the folders stop at their picture check before
+    # the write; the tuning is what is held here.
+    assert result.tuned_reason is None, result.tuned_reason
+    assert len(run.gptq_specs) == 1 and len(run.tune_specs) == 1
+    assert run.head8_specs[0]["symmetric"] is False
+    assert run.tune_specs[0]["head8"]["table_reads_head"] is False
+    assert "table" not in run.tune_specs[0]["head8"]
 
 
 def test_a_head_the_build_env_could_not_compute_builds_no_tuned_folder(run, tmp_path):

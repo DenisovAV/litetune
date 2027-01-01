@@ -217,8 +217,8 @@ size do not change. How:
   above, each row the first 300 words of a paragraph or document of at least 40. An evaluation on that shard
   can hold documents the calibration read; the file named below lists them. A checkpoint with a
   chat template takes each row through it, the first half as the user's turn and the rest as the
-  reply, as the runtime renders what it is given; one without a chat template takes the row as
-  raw text.
+  reply, as the runtime renders what it is given; one without a chat template takes the
+  paragraph whole, as raw text, its two halves joined again and tokenized once.
   The file is built once, in an environment of its own
   (`calibration-text`), checked against its sha256 and kept in litetune's cache under
   `calibration/`. The text is downloaded from the Hugging Face Hub on the first such convert and
@@ -246,9 +246,9 @@ size do not change. How:
   `dynamic_wi4b32_afp32`; under `dynamic_wi4b32_emb8_afp32` GPTQ leaves it in float and the
   export rounds it to int8 per channel, and the check requires it stored so. When it
   shares its weights with the embedding table, it gets its own copy, because the
-  embedding is exported as a section of its own and holds the table already. With
-  `--no-externalize-embedder` the embedding stays inside the language model and the
-  lookup and the projection read one table: GPTQ leaves it tied, rounds it to nearest
+  embedding is exported as a section of its own and holds the table already. Under
+  `dynamic_wi4b32_afp32` with `--no-externalize-embedder`, and only there, the embedding stays
+  inside the language model and the lookup and the projection read one table: GPTQ leaves it tied, rounds it to nearest
   (min-max scales; in a block the readback below could not otherwise read, the
   smallest integer is set to ±1, as for every GPTQ weight) and quantises the rest, and the check below also requires the lookup to read the
   projection's integers and scales. GPTQ'd as the projection, that one table cost a tuned
@@ -363,13 +363,15 @@ toward the float model's answers:
   a measurement on rows the choice did not see. The student computes as
   LiteRT-LM's CPU does: its inputs dynamic int8 a row, as XNNPACK makes them, its scales in the
   format the bundle stores. It reads the token table and the output projection as the file
-  stores them: int8 per channel in a `.litertlm`, and on ONNX the builder's 8 bits in blocks of
-  32 for the projection and for a table that shares it, which the write step then requires the
-  CPU folder to hold, code for code (`student_table`, `student_head`). A decoder's table of its
-  own is computed in float, and the record names it (`student_in_float`). A family whose ONNX
-  token table sits in an embeddings graph of its own (Gemma 4, Nemotron 3.5 Bolt, LFM2.5-VL,
-  SmolVLM2, InternVL3) is not tuned on ONNX, and the report says why; its `int4` is
-  exported. A norm that takes more than its input (Qwen 3.5's gated norm) is
+  stores them: int8 per channel in a `.litertlm`, and on ONNX the exporter's 8 bits in blocks
+  of 32 for the projection (the builder's with zero points, mobius' symmetric) and for a table
+  that shares it, which the write step then requires the CPU folder's projection to hold, code
+  for code (`student_table`, `student_head`). Gemma 4's and Nemotron 3.5 Bolt's token table,
+  which mobius' embedding graph stores at 8 bits in blocks of 32 apart from the projection, is
+  read rounded the same way; their per-layer table is computed in float. A table the folder
+  keeps in float (a decoder's own, or the embeddings graph of LFM2.5-VL, SmolVLM2 and
+  InternVL3) is computed in float too, and the record names what is (`student_in_float`). A
+  norm that takes more than its input (Qwen 3.5's gated norm) is
   left as it is, and the record lists it.
 - **Kept only if it helps.** If the held-back KL does not fall by at least 10%, nothing is
   exported for the recipe, and the report says why: `int4` is that file already. The recipe's
@@ -575,10 +577,11 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   and biases into it. Each tuned weight goes to the 4-bit node whose weights it is, found by
   value, and each norm and bias to the initializer holding its float value; convert then loads
   the folder again and reads every one back exactly. A tensor it cannot place, or a decoder
-  layer's 4-bit node with no tuned weight, stops the folder. The lm_head
-  and the embedding table stay the builder's int8; the student reads the lm_head as those 8
-  bits (onnxruntime's own quantizer, run on that one weight), and a folder whose lm_head
-  codes differ from the student's is failed. One GPTQ run and one tuning serve every
+  layer's 4-bit node with no tuned weight, stops the folder. The lm_head and the embedding
+  table stay as the exporter stores them; the student reads the lm_head as its 8 bits
+  (onnxruntime's own quantizer, run on that one weight), and a CPU folder whose lm_head codes
+  differ from the student's is failed. The CUDA and WebGPU folders store their lm_head in
+  float16 scales of their own, and their lm_head codes are not compared. One GPTQ run and one tuning serve every
   provider. Two pairs are not built, each with its reason in the report:
   `cuda-fp32`, because the builder's CUDA fp32 graph does not load (it declares KV-cache
   outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails while it

@@ -664,24 +664,61 @@ def test_the_graph_names_script_renames_a_graph_and_leaves_its_weights_where_the
     assert not list((folder / "decoder").glob("*.renamed"))
 
 
-def test_int4_tuned_of_a_bolt_is_refused_before_gptq_its_tables_being_mobius_own(
+def test_int4_tuned_writes_the_tuned_weights_into_the_decoder_s_own_folder(
     monkeypatch,
     provisions,  # noqa: F811
     tmp_path,
 ):
-    # Mobius quantizes the token tables in an embedding graph of its own, which the tuning's
-    # student does not read as stored (`onnx_convert.tuned_table_problem`): int4-tuned is not
-    # built, before GPTQ runs, and the reason says so.
     from test_onnx_int4_tuned import TunedRun
+
+    from litetune import int4_gptq, int4_onnx
 
     fake = TunedRun()
     monkeypatch.setattr(envs.StageEnv, "run", fake)
     monkeypatch.delenv("LITETUNE_DEVICE", raising=False)
     model = _bolt_with_split(tmp_path)
     result = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    assert result.outcome is Outcome.PASSED, _not_passed(result)
+    assert fake.gptq_specs[0]["grid"] == int4_gptq.ONNX_GRID
+    # mobius' 8-bit projection is symmetric, and its embedding graph stores the token table at
+    # 8 bits in blocks of 32 apart from it: the student reads each so.
+    assert fake.head8_specs[0]["symmetric"] is True
+    head8 = fake.tune_specs[0]["head8"]
+    assert head8["table"] == int4_onnx.TABLE_8BIT_BLOCKS and head8["table_reads_head"] is False
+    # Built as int4 by mobius and the quantize step, then written where genai_config.json puts
+    # the decoder.
+    assert [s["bits"] for s in fake.quantize_specs] == [4, 4, 4]
+    assert [Path(w[2]).name for w in fake.writes] == ["decoder"] * 3
+    assert all(Path(w[2]).parent.name == "out" for w in fake.writes)
+    name = int4_onnx.WRITE_CHECK.format(variant="cpu-int4-tuned")
+    assert name in _checks(result)
+
+
+def test_a_decoder_graph_the_writer_does_not_take_stops_the_write(
+    monkeypatch,
+    provisions,  # noqa: F811
+    tmp_path,
+):
+    from test_onnx_int4_tuned import TunedRun
+
+    from litetune import int4_onnx
+
+    fake = TunedRun()
+
+    def renamed(out: Path) -> None:
+        # int4_onnx's writer takes a folder and the model.onnx in it.
+        (out / "decoder" / "model.onnx").rename(out / "decoder" / "graph.onnx")
+        _edit(out, lambda c: c["model"]["decoder"].update(filename="decoder/graph.onnx"))
+
+    fake.on_mobius = renamed
+    monkeypatch.setattr(envs.StageEnv, "run", fake)
+    monkeypatch.delenv("LITETUNE_DEVICE", raising=False)
+    model = _bolt_with_split(tmp_path)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
     assert result.outcome is not Outcome.PASSED
-    assert fake.gptq_specs == [] and fake.tune_specs == [] and not fake.writes
-    assert "embedding graph of their own" in (result.tuned_reason or ""), _not_passed(result)
+    assert not fake.writes
+    said = dict(_not_passed(result))[int4_onnx.WRITE_CHECK.format(variant="cpu-int4-tuned")]
+    assert "names the decoder decoder/graph.onnx, not a model.onnx" in said
 
 
 def test_int4_tuned_on_an_audio_checkpoint_calibrates_where_its_processor_loads(

@@ -2920,8 +2920,8 @@ with their paired 95% interval.
 | ONNX `cpu-int4` | 90.3% [88.3, 92.0] | | | |
 | ONNX `cpu-int4-tuned` | 93.8% [92.1, 95.1] | | | |
 
-int8 answered as the float model on 96.3% of emotion rows, int4 on 93.5%, resolved below int8,
-and int4-tuned on 92.6%, resolved below int4. Tuning took the text NLL from +0.234 to a cost that
+int8 answered as the float model on 96.3% of emotion rows and int4 on 93.5%, -2.8 points
+[-4.11, -1.70] on the same rows, and int4-tuned on 92.6%, -0.9 points [-1.86, -0.10] from int4. Tuning took the text NLL from +0.234 to a cost that
 does not resolve, and no file's ARC-Easy difference resolves.
 
 ## One table for the embedding and the head
