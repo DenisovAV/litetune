@@ -61,7 +61,7 @@ Newest first. Full notes for each release are on
 - A report written but not recorded as the stage's is named as written, and a report or file that could not be written is named with the error alone, without a temporary path or a traceback (#273).
 - `tune`, `prepare` and a Whisper's `convert` hold their output directory while they run: another litetune process is refused it until the first ends, and where the cache disk cannot lock, a folder an earlier run marked is refused with the way out; a run that was stopped can be resumed into its folder (#273).
 - A Whisper int4 `convert` reads its trained weights from `LITETUNE_CACHE_DIR` also when a block of zeros is stored with a scale of 0, as GPTQ stores it, where it trained them again (#273).
-- A stage's Python started with `-c` or `-m` does not import a module from the folder litetune was started in, such as a `torch.py` there, in the library's place (#273).
+- A module in the folder litetune was started in, such as a `torch.py`, is no longer imported in the library's place by a stage environment's Python that litetune starts with `-c` or `-m`, the robot tune's training module, the Whisper ONNX builder or the NPU robot's GPU-library probe (#273).
 ## 0.13.3 — 2026-12-29
 - π0.5 policies such as `lerobot/pi05_libero_finetuned_v044`: `tune` with LoRA; `convert litertlm` and `convert onnx` in fp32, fp16, int8 and int4; `verify` offline on the CPU and the GPU, and in LIBERO (#255).
 - Convert a `webgpu-fp16` or `webgpu-int8` folder again: `convert onnx` now has WebGPU add up their MatMuls in float32 (`enableMatmulFp32Accumulation`) (#253).

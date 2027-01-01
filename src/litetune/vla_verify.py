@@ -996,7 +996,7 @@ def probe(code, variables):
     env.update(variables)
     try:
         proc = subprocess.run(
-            [sys.executable, "-P", "-c", code],
+            [sys.executable, "-c", code],
             env=env,
             capture_output=True,
             text=True,

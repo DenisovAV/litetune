@@ -1338,15 +1338,23 @@ def test_no_stage_python_is_started_with_the_working_directory_on_its_path():
     # scripts litetune stages as much as in `StageEnv.run`.
     import re
 
+    from litetune import vla_verify
+
     source = Path(towers.__file__).parent
     bare = re.compile(r"""sys\.executable,\s*["']-[cm]["']""")
+    # The closed-loop script's text is part of a robot's float-reference key
+    # (`closed_loop_script_sha256`): a `-P` there would change the key and orphan every saved
+    # LIBERO reference. Its probe stays as it is.
+    keyed = {("vla_verify.py", '            [sys.executable, "-c", code],')}
     found = [
-        f"{path.name}:{n}"
+        (path.name, line)
         for path in sorted(source.glob("*.py"))
-        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        for line in path.read_text(encoding="utf-8").splitlines()
         if bare.search(line)
     ]
-    assert found == []
+    assert [hit for hit in found if hit not in keyed] == []
+    assert sorted(set(found) & keyed) == sorted(keyed)
+    assert all(line in vla_verify.CLOSED_LOOP_SCRIPT for _, line in keyed)
 
 
 def test_a_vla_tune_records_its_training_command_without_the_interpreter_s_flags():
