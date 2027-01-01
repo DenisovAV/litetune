@@ -5480,10 +5480,17 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
 def other_weights(rows):
     """The kinds of weight (`weight_audit`'s rows) that are not what the tuned int4 file holds: a
     fully connected one int4, in blocks unless blocks do not fit it or it is one block wide, then
-    channelwise; every other one int8. The host's `expected_weight` refuses a file for the same."""
+    channelwise; a constant batch matmul operand int4 channelwise; a convolution kernel float32
+    (one the audit could not read back to a constant, UNRESOLVED_KERNEL, is not); every other
+    one int8. The host's `expected_weight` refuses a file for the same (a test holds the two
+    to each other over every op the audit reads)."""
     wrong = []
     for op, dtype, quantized, blockwise, unaligned, single, *_, count in rows:
-        if op != "FULLY_CONNECTED":
+        if op in CONVOLUTION_KINDS:
+            wanted = ("FLOAT32", False, False)
+        elif op == "BATCH_MATMUL":
+            wanted = ("INT4", True, False)
+        elif op != "FULLY_CONNECTED":
             wanted = ("INT8", True, False)
         else:
             wanted = ("INT4", True, not (single or unaligned))

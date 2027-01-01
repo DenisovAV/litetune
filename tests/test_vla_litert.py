@@ -817,6 +817,26 @@ def test_a_robot_int4_whose_convolution_kernel_is_computed_from_constants_fails_
         assert audit_verdict(recipe, other).outcome is Outcome.PASSED
 
 
+def test_the_tuned_files_check_in_the_script_wants_what_the_hosts_audit_wants():
+    # The script refuses a tuned int4 by `other_weights` before the host's audit would
+    # (`expected_weight`): over every op `weight_audit` reads, every dtype and flag, the two agree.
+    import itertools
+    import re
+
+    ns = _script()
+    body = EXPORT_SCRIPT[EXPORT_SCRIPT.index("def weight_audit(path, block, marked=None):") :]
+    ops = re.findall(r'schema\.BuiltinOperator\.\w+: \("(\w+)", \d\)', body)
+    assert {"FULLY_CONNECTED", "BATCH_MATMUL", "CONV_2D", "TRANSPOSE_CONV"} <= set(ops)
+    dtypes = ("INT4", "INT8", "FLOAT32", "FLOAT16", "UNRESOLVED_CONSTANT")
+    flags = list(itertools.product((False, True), repeat=5))
+    for op, dtype, (quantized, blockwise, unaligned, single, flattening) in itertools.product(
+        ops, dtypes, flags
+    ):
+        row = [op, dtype, quantized, blockwise, unaligned, single, flattening, 1]
+        host = vla_litert.weight_problems(vla_litert.VLA_INT4, [row])
+        assert (host == []) is (ns["other_weights"]([row]) == []), row
+
+
 def test_a_vla_recipe_without_its_weights_is_could_not_check():
     for recipe in ("fp32", "fp16", "int8", "int4"):
         assert audit_verdict(recipe, {**_audit(recipe), "weights": None}).outcome is (
