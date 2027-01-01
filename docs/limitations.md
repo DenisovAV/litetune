@@ -520,9 +520,7 @@ LiteRT-LM session keeps LFM2's short-convolution state: 9.3 s a decision on one
 thread of an Apple M5 Pro's CPU for the 350M, where rewinding took 0.25 s and missed
 its float twin by 6.67 nats. An app has to score them the same way: the decision
 section `bundle` writes says so (`method` `fresh_engine`), and `verify` refuses such a
-decision on the GPU (`--backend cpu`). flutter_edge_ai 2.9.6's `createDecider` reads `rewind`
-sections, so for a `fresh_engine` one `bundle` prints a call that has the model write the
-option's id: the same prompt, a reply without a probability or the abstain threshold. LFM2.5-VL-450M's text rows decide the same way,
+decision on the GPU (`--backend cpu`). LFM2.5-VL-450M's text rows are scored the same way,
 measured on emotion on the CPU ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
 A decision fine-tune of
 LFM2.5-1.2B-Thinking, a checkpoint that thinks before it answers, scored its options
@@ -530,6 +528,10 @@ this way too: the runtime's top option was the reference's on all 100 rows score
 19 s a decision on four threads of a CPU; with 500 calibration rows no
 abstain threshold was certified, so `verify` stopped at that gate and `bundle` wrote
 nothing ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
+
+flutter_edge_ai 2.9.6's `createDecider` reads `rewind` sections. For a `fresh_engine` one
+`bundle` prints a call that sends the same prompt and has the model write the option's id;
+its reply carries no probability, so the abstain threshold is not applied.
 
 **Templates.** Each bundle carries LiteRT-LM's LFM2 template, which renders every
 single-turn case checked as the checkpoint's own does, LFM2.5-VL-450M's every one without

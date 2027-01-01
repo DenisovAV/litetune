@@ -50,6 +50,7 @@ from typing import Any, Final, Literal
 from litetune import envs, jsonfile, llm_video, owned, structured, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_section import (
+    METHOD_FRESH_ENGINE,
     SECTION_NAME,
     dart_call,
     payload_bytes,
@@ -291,11 +292,17 @@ class Contract:
                 "must not apply a template of its own (litert-lm: --no-template)"
             )
         if self.decision is not None:
-            return (
-                "the serving runtime applies its own chat template to the one user turn the "
-                "decider renders from the decision section (the input, the question and one "
-                "option per line), then scores each option; no tools are declared"
+            turn = (
+                "the serving runtime applies its own chat template to one user turn: the input, "
+                "then the decision section's question and one option per line"
             )
+            payload = self.decision.get("payload") or {}
+            if payload.get("method") == METHOD_FRESH_ENGINE:
+                return (
+                    f"{turn}; the model answers with the option's id, generated as the contract's "
+                    "decision.dart does, and no tools are declared"
+                )
+            return f"{turn}; the decider scores each option, and no tools are declared"
         if self.structured_output is not None:
             return (
                 "the serving runtime applies its own chat template to the conversation; no tools "

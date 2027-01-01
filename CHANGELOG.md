@@ -28,8 +28,7 @@ Newest first. Full notes for each release are on
 - `tune` takes `--epochs`, `--learning-rate`, `--batch-size`, `--seed` and `--max-seq-length` for an embedding model, and `--lora-dropout` for a Whisper, where it refused them; without them a run trains exactly as before (#259).
 - `tune` takes `--micro-batch-size` for a VLA policy and a Whisper, `--dtype` for GR00T and π0.5 (and `--dtype float32` for a Whisper), where it refused them, and says why it refuses `--max-seq-length` and `--lora-dropout` on a VLA split and `--max-seq-length` on a speech split (#259).
 - `tune` on an embedding model, a VLA split or a speech split refuses a flag it does not read when it is given as 0, such as `--lora-rank 0`, where it took the run without it (#259).
-- `bundle` prints a decision's Dart call with the `question` and `calibration` flutter_edge_ai 2.9.6's experimental `createDecider` requires, and for a decision scored on an Engine per option, as Qwen 3.5's, LFM2's and LFM2.5's are, a call that reads the option's id from the model's own reply; `contract.json` holds either as `decision.dart`, where it held `create_decider` (#TBD).
-
+- `bundle` prints a decision's Dart call as flutter_edge_ai 2.9.6 takes it, and for one scored on an Engine per option a call that has the model write the option's id; `contract.json` holds it as `decision.dart`, no longer `create_decider` (#TBD).
 ## 0.13.3 — 2026-12-29
 - π0.5 policies such as `lerobot/pi05_libero_finetuned_v044`: `tune` with LoRA; `convert litertlm` and `convert onnx` in fp32, fp16, int8 and int4; `verify` offline on the CPU and the GPU, and in LIBERO (#255).
 - Convert a `webgpu-fp16` or `webgpu-int8` folder again: `convert onnx` now has WebGPU add up their MatMuls in float32 (`enableMatmulFp32Accumulation`) (#253).

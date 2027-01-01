@@ -535,19 +535,34 @@ What each stage does differently for a decision:
   section, and one whose error-budget threshold was not certified, or was
   verified before thresholds were certified, has none it may ship: bundle
   refuses both whatever their status, bundling nothing (exit 4). With the
-  section, it prints the call:
+  section, the app makes its decider from the file:
 
   ```dart
+  // ignore_for_file: experimental_member_use
   final decider = await model.createDecider(
-    options: [DeciderOption('sadness'), DeciderOption('joy'), DeciderOption('anger')],
+    question: 'Which emotion does the text express?',
+    options: [
+      DeciderOption('sadness'),
+      DeciderOption('joy'),
+      DeciderOption('anger', description: 'cross or annoyed'),
+    ],
+    calibration: const InferenceDeciderCalibration.fromModel(),
   );
+  final answer = await decider.choose(
+    DeciderInput(EmbeddingInput.text('i finally got the job and cannot stop smiling')),
+  );
+  print(answer.choice);
   ```
 
-The app passes every trained option, in any order, and never the
-`none_option`: the prompt lists them in the trained order, and the question,
-the `none_option` and the calibration come from the section.
-flutter_edge_ai's `createDecider` for a `.litertlm` is a proposal at the time
-of writing; until it ships, that call throws `DeciderUnsupportedException`.
+The app passes the trained question and every trained option with its
+description, in any order; the prompt lists them in the trained order. The
+temperature, the threshold and the `none_option` come from the section, through
+`InferenceDeciderCalibration.fromModel()`, so the `none_option` may be left out.
+`createDecider` for a `.litertlm` is experimental in flutter_edge_ai 2.9.6: with
+`flutter_edge_ai_litertlm` it scores natively, on the CPU and the GPU, a file whose
+section's `method` is `rewind`
+([Decision models and prompt modes](apps.md#decision-models-and-prompt-modes)). Load the
+model with `PreferredBackend.cpu` for the calibration as it was fitted.
 
 What has and has not been measured:
 

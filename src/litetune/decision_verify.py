@@ -93,8 +93,8 @@ logger = logging.getLogger(__name__)
 SCORER = "option-scoring"
 SCORER_MEANS = (
     "the option whose shortest unique prefix has the highest summed log-probability, as "
-    "flutter_edge_ai's createDecider scores it; a Choice answer abstains below "
-    "the fitted threshold or on the none_option"
+    "verify scores it through the runtime; a Choice answer abstains below the fitted "
+    "threshold or on the none_option"
 )
 SCORING = "unique_prefix"
 

@@ -45,8 +45,9 @@ SECTION_NAME = "litetune.decision"
 # How the runtime scores one decision's options, which the section carries so
 # that a decider scores them the same way: `rewind`, one session prefilled once
 # and rewound to a checkpoint after each option; `fresh_engine`, an Engine and
-# a session of their own for each option, never rewound, for a family whose
-# rule gives every prompt an Engine (`models.ModelRules.engine_per_prompt_reason`).
+# a session of their own for each option, never rewound, for a family whose rule
+# gives every prompt an Engine (`models.ModelRules.engine_per_prompt_reason`) or
+# refuses scores taken after a rewind (`rewind_refused_reason`).
 # A section without one was scored by rewinding.
 METHOD_REWIND = "rewind"
 METHOD_FRESH_ENGINE = "fresh_engine"
@@ -396,6 +397,12 @@ def _generate_call(payload: dict[str, Any]) -> str:
 
     `text` is the app's; the rest of the message is `Decision.render`'s. The reply
     has no probability, so the section's temperature and threshold are not used.
+
+    Every decision opens a session on the same loaded model. LiteRT-LM#3165 (state left
+    by an earlier conversation) is open, its part for a new conversation fixed in
+    v0.20.0. Checked on 2027-01-01 with flutter_edge_ai 2.9.6 and LiteRT-LM 0.21.0, on
+    the CPU and the GPU of a Mac: Qwen3.5-0.8B int8 and LFM2.5-VL-450M int8 each gave
+    the same 20 replies on one model as on a model loaded for each prompt.
     """
     decision = decision_from(
         {key: value for key, value in payload.items() if key in CONTRACT_KEYS},
@@ -405,16 +412,20 @@ def _generate_call(payload: dict[str, Any]) -> str:
     message = ["'$text\\n\\n'", *(dart_string(line)[:-1] + "\\n'" for line in lines)]
     message.append(dart_string(last))
     return (
-        "// This model's options were scored on an Engine each (method fresh_engine), which\n"
-        "// createDecider in flutter_edge_ai 2.9.6 refuses. Trained to answer with an option's\n"
-        "// id, the model writes it here, without the probability a decider gives.\n"
+        "// verify scored this model's options on an Engine each (method fresh_engine). Trained\n"
+        "// to answer with an option's id, the model writes the id here; the reply carries no\n"
+        "// probability.\n"
         "final session = await model.openSession(topK: 1);\n"
-        "await session.addQueryChunk(\n"
-        "  Message.text(\n"
-        "    text:\n" + "".join(f"        {line}\n" for line in message)[:-1] + ",\n"
-        "    isUser: true,\n"
-        "  ),\n"
-        ");\n"
-        "final answer = (await session.getResponse()).trim();\n"
-        "await session.close();"
+        "final String answer;\n"
+        "try {\n"
+        "  await session.addQueryChunk(\n"
+        "    Message.text(\n"
+        "      text:\n" + "".join(f"          {line}\n" for line in message)[:-1] + ",\n"
+        "      isUser: true,\n"
+        "    ),\n"
+        "  );\n"
+        "  answer = (await session.getResponse()).trim();\n"
+        "} finally {\n"
+        "  await session.close();\n"
+        "}"
     )
