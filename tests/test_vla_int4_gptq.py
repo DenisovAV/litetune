@@ -2776,10 +2776,10 @@ def test_sequential_gptq_replayed_modulelist_takes_every_camera_whatever_frame_0
     assert np.allclose(h["blocks.0.a"], (2.0 / len(imgs)) * (imgs.T @ imgs).numpy(), atol=1e-5)
 
 
-def test_sequential_gptq_with_fixed_calls_refuses_a_frame_running_the_list_fewer_times():
+def test_sequential_gptq_with_fixed_calls_refuses_a_frame_running_the_list_another_count():
     # A graph whose calls a frame are fixed (`after_last_call`: π0.5's and GR00T's) stops each
     # frame once the list has run as often as on frame 0; a frame that runs it fewer times is
-    # refused, as a group reading fewer inputs is.
+    # refused, as a group reading fewer inputs is, and so is one that runs it more times.
     torch = pytest.importorskip("torch")
     np = pytest.importorskip("numpy")
     core = _core()
@@ -2801,6 +2801,18 @@ def test_sequential_gptq_with_fixed_calls_refuses_a_frame_running_the_list_fewer
             0,
             quantise,
             after_last_call=True,
+        )
+    # A frame that runs it more times than frame 0 (the cameras one, then two) is refused too: a
+    # frame stopped at frame 0's count would lose the second camera's rows.
+    m = tower().eval()
+    more = [{"imgs": [torch.randn(3, 64) + i for i in range(n)]} for n in (1, 2)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    _, quantise = _quantise_in_place(torch, np, core, targets)
+    with pytest.raises(
+        ValueError, match="blocks ran 2 time\\(s\\) on frame 1, not the 1 of frame 0"
+    ):
+        ns["sequential_gptq"](
+            torch, np, core, policy(m), targets, iter(more), 0, quantise, after_last_call=True
         )
     # The same count on every frame: taken.
     m = tower().eval()

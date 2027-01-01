@@ -1360,9 +1360,9 @@ def test_a_layer_called_several_times_a_frame_stops_after_its_last_call_with_the
             ns["sequential_gptq"] = seq
         got[after] = (hs[0], len(trailing))
     assert np.array_equal(got[True][0], got[False][0])
-    # Measuring: 3 frames through the work after the last call, or none of them; without fixed
-    # calls, frames 1 and 2 also run once whole to count their own calls.
-    assert got[False][1] - got[True][1] == 3 + 2
+    # Measuring: 3 frames through the work after the last call, or none of them (frames 1 and 2
+    # also run once whole to count their own calls, either way).
+    assert got[False][1] - got[True][1] == 3
 
 
 def test_a_frame_that_calls_the_layer_fewer_times_than_frame_0_stops_gptq():
@@ -1377,6 +1377,22 @@ def test_a_frame_that_calls_the_layer_fewer_times_than_frame_0_stops_gptq():
         torch.tanh(a(item)) for _ in range(3 if float(item.sum()) > 0 else 2)
     ][-1]
     with pytest.raises(ValueError, match="read 2 inputs on frame 1, not the 3 of frame 0"):
+        ns["graphs_gptq"](torch, np, core, [stage], {"a": a}, 0, 32, ns["fresh_report"](), {})
+
+
+def test_a_frame_that_calls_the_layer_more_times_than_frame_0_stops_gptq():
+    # Stopped at frame 0's count, frame 1's third input would be lost without a word.
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _ns()
+    a, stage = _repeating_stage(torch, lambda item: 3, [])
+    # Frame 0 calls `a` twice, frame 1 three times.
+    stage["items"] = lambda: [-torch.ones(4, 64), torch.ones(4, 64)]
+    stage["run"] = lambda item: [
+        torch.tanh(a(item)) for _ in range(3 if float(item.sum()) > 0 else 2)
+    ][-1]
+    with pytest.raises(ValueError, match="read 3 inputs on frame 1, not the 2 of frame 0"):
         ns["graphs_gptq"](torch, np, core, [stage], {"a": a}, 0, 32, ns["fresh_report"](), {})
 
 

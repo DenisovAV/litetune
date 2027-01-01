@@ -3277,7 +3277,7 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
       layer-by-layer, advancing quantized `hidden`; a list the frame runs more than once (the
       encoder, once a camera) is captured on every run of every frame, whatever frame 0 ran, so
       each layer's Hessian holds them all; with `after_last_call`, a frame that runs it fewer
-      times than frame 0 fails.
+      or more times than frame 0 fails.
     - Stage B: once all targets inside `policy.model.embed_prefix` are quantized, `embed_prefix`
       outputs are memoized per frame (cloned on read).
     - Stage C: once all targets inside call #0 of `policy.model.vlm_with_expert.forward` are
@@ -3289,7 +3289,8 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
       Euler denoising steps) run the full frame, or with
       `after_last_call` (a graph whose calls a frame are fixed: π0.5's and GR00T's unrolled
       heads) stop once they have read as many inputs as on frame 0, the rest of the frame
-      being computed for nothing; a frame that reads fewer fails.
+      being computed for nothing; a frame whose calls differ from frame 0's, fewer or more,
+      fails before any group is measured.
 
     Restores modified target weights (with `restore`, from a copy of them taken first) and
     temporary wrappers on any exception. Returns `(frames, counts, mode_description)`."""
@@ -3525,11 +3526,12 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
         # `prepare_images`: the image features present, then padding up to `empty_cameras`)
         # runs its encoder and connector once a camera, and one frame's count is not another's;
         # a frame stopped at frame 0's count would lose its other cameras' rows. A graph whose
-        # calls a frame are fixed (`after_last_call`) is held to frame 0's instead.
+        # calls a frame are fixed (`after_last_call`) is held to frame 0's: a frame whose count
+        # differs, more or fewer, fails (below).
         frame_calls = [dict(call_counts)]
         frame_runs = [{ml_name: invoked_ml[ml_name].count(len(ml) - 1)
                        for ml_name, ml, _ in ml_candidates}]
-        if not after_last_call and frames > 1:
+        if frames > 1:
             now_calls, now_runs = {}, {}
 
             def count_hook(name):
@@ -3587,6 +3589,18 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
             ml_by_start[g_indices[0]] = (ml_name, ml, child_targets, g_indices)
             ml_group_indices.update(g_indices)
             ml_reps[ml_name] = reps
+
+        if after_last_call:
+            # Stopping at frame 0's count would cut a frame that calls more, silently.
+            for f in range(1, len(frame_calls)):
+                for ml_name in ml_reps:
+                    if runs_on(f, ml_name) != runs_on(0, ml_name):
+                        raise ValueError(f"{ml_name} ran {runs_on(f, ml_name)} time(s) on frame "
+                                         f"{f}, not the {runs_on(0, ml_name)} of frame 0")
+                for name in targets:
+                    if calls_on(f, name) != calls_on(0, name):
+                        raise ValueError(f"{name} read {calls_on(f, name)} inputs on frame {f}, "
+                                         f"not the {calls_on(0, name)} of frame 0")
 
         def measure_full(names, stop_early, stop_after=None):
             leader = names[0]
