@@ -90,16 +90,15 @@ def judge(
                 False, f"no weight was found in {' or '.join(SECTIONS[key])}", sections
             )
         for section in held:
-            for op, types in sections[section].items():
-                allowed = {want} if op in CAST_OPS else {"FLOAT32"}
-                wrong = {t: n for t, n in types.items() if t not in allowed}
-                if wrong:
-                    return WeightTypes(
-                        False,
-                        f"{section} holds {', '.join(f'{n} {op} {t}' for t, n in wrong.items())} "
-                        f"where {recipe} stores {' or '.join(sorted(allowed))}",
-                        sections,
-                    )
+            wrong = [
+                f"{n} {op} {stored} where {recipe} stores {wanted}"
+                for op, types in sections[section].items()
+                for wanted in [want if op in CAST_OPS else "FLOAT32"]
+                for stored, n in types.items()
+                if stored != wanted
+            ]
+            if wrong:
+                return WeightTypes(False, f"{section} holds {'; '.join(wrong)}", sections)
     if not judged:
         return WeightTypes(True, "the encoders' recipes are the caller's own", sections)
     return WeightTypes(True, f"the encoders hold {recipe}'s own types", sections)

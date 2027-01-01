@@ -183,6 +183,21 @@ def test_an_fp16_encoder_casts_its_linears_and_holds_no_integer(changed, passes)
     assert held.passed is passes, held.detail
 
 
+def test_a_refusal_names_every_wrong_operator_of_the_section():
+    vision = {
+        "CONV_2D": {"INT8": 1},
+        "ADD": {"FLOAT32": 1},
+        "FULLY_CONNECTED": {"INT8": 144, "FLOAT32": 2, "FLOAT16": 3},
+    }
+    held = tower_types.judge(_towers(vision_encoder=vision), "fp16", BOTH)
+    assert not held.passed
+    assert held.detail == (
+        "vision_encoder holds 1 CONV_2D INT8 where fp16 stores FLOAT32; "
+        "144 FULLY_CONNECTED INT8 where fp16 stores FLOAT16; "
+        "2 FULLY_CONNECTED FLOAT32 where fp16 stores FLOAT16"
+    )
+
+
 def test_an_fp32_encoder_holds_no_fp16_weight():
     assert not tower_types.judge(_towers(), "fp32", BOTH).passed
 
