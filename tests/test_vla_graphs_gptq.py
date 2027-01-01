@@ -1550,6 +1550,81 @@ def test_both_multi_graph_scripts_build_int4_last_and_write_their_answer_whole(s
     assert "write_answer(spec, answer)" in tail and "json.dump(" not in tail
 
 
+@pytest.mark.parametrize("script", ["pi05", "groot"])
+def test_both_onnx_scripts_answer_their_recipes_in_turn_and_write_their_answer_whole(script):
+    from litetune import vla_groot_onnx, vla_pi05_onnx
+
+    source = (
+        vla_pi05_onnx.PI05_ONNX_EXPORT_SCRIPT
+        if script == "pi05"
+        else vla_groot_onnx.GROOT_ONNX_EXPORT_SCRIPT
+    )
+    main = source[source.index("\ndef main(spec, answer):") :]
+    assert main.count("return recipes_in_turn(spec, answer, lambda entry: onnx_recipe(") == 1
+    tail = source[source.index('if __name__ == "__main__":') :]
+    assert "write_answer(spec, answer)" in tail and "json.dump(" not in tail
+
+
+def test_recipes_in_turn_writes_the_answer_after_each_recipe_and_answers_a_stop(tmp_path):
+    ns = _ns()
+    spec = _four_recipes_spec(tmp_path)
+    seen: list[Any] = []
+
+    def one(entry):
+        if Path(spec["answer"]).exists():
+            seen.append(json.loads(Path(spec["answer"]).read_text(encoding="utf-8")))
+        if entry["name"] == "fp32":
+            raise ns["Stopped"]("export", "no room")
+        return {"ok": True}
+
+    got = ns["recipes_in_turn"](spec, {"ok": True, "recipes": {}}, one)
+    stopped = {"ok": False, "phase": "export", "reason": str(ns["Stopped"]("export", "no room"))}
+    assert [sorted(s["recipes"]) for s in seen] == [
+        ["int4"],
+        ["fp32", "int4"],
+        ["fp16", "fp32", "int4"],
+    ]
+    assert [s[vla_litert.PENDING_RECIPES] for s in seen] == [
+        ["fp32", "fp16", "int8"],
+        ["fp16", "int8"],
+        ["int8"],
+    ]
+    assert seen[1]["recipes"]["fp32"] == stopped
+    assert vla_litert.PENDING_RECIPES not in got and sorted(got["recipes"]) == [
+        "fp16",
+        "fp32",
+        "int4",
+        "int8",
+    ]
+    assert json.loads(Path(spec["answer"]).read_text(encoding="utf-8")) == got
+
+
+@pytest.mark.parametrize(
+    ("killed_in", "before"), [("fp32", ["int4"]), ("int8", ["int4", "fp32", "fp16"])]
+)
+def test_a_kill_during_an_onnx_recipe_leaves_the_recipes_answered_before_it(
+    tmp_path, killed_in, before
+):
+    ns = _ns()
+    spec = _four_recipes_spec(tmp_path)
+    names = [e["name"] for e in spec["recipes"]]
+
+    def one(entry):
+        if entry["name"] == killed_in:
+            raise KeyboardInterrupt
+        return {"ok": True}
+
+    with pytest.raises(KeyboardInterrupt):
+        ns["recipes_in_turn"](spec, {"ok": True, "recipes": {}}, one)
+    got = vla_litert.answer_before_gptq(Path(spec["answer"]), "killed", names)
+    assert got is not None
+    for name in names:
+        said = got["recipes"][name]
+        assert (said == {"ok": True}) is (name in before), name
+        if name not in before:
+            assert said["reason"] == "not built: the script ended (killed)"
+
+
 def test_the_answer_is_written_beside_and_renamed_over_the_answer_file(tmp_path, monkeypatch):
     # A host reading after a kill sees the previous answer or the new one, never half.
     import os

@@ -284,8 +284,9 @@ FROM_FLAG: Final = int4_gptq.FROM_FLAG
 FROM_TUNE: Final = int4_gptq.FROM_TUNE
 GPTQ_FLOAT_DIR: Final = "_float_gptq"
 # The keys a multi-graph script's answer carries while it is still building (`recipes_then_int4`):
-# the int4 recipes by GPTQ not answered yet, and the other recipes not answered yet. The host reads
-# such an answer after a timeout or a kill (`answer_before_gptq`).
+# the int4 recipes by GPTQ not answered yet, and the other recipes not answered yet; the ONNX
+# scripts' `recipes_in_turn` writes the second alone. The host reads such an answer after a timeout
+# or a kill (`answer_before_gptq`).
 PENDING_INT4: Final = "pending_int4"
 PENDING_RECIPES: Final = "pending_recipes"
 # The phase of a recipe the script ended before it answered: not the policy's.
@@ -4465,6 +4466,30 @@ def gptq_will_run(spec):
     """Whether `recipes_then_int4` runs GPTQ: an int4 recipe by GPTQ and calibration frames.
     Without it a script frees the policy before the recipes."""
     return bool(spec.get("calibration")) and any(e.get("gptq") for e in spec["recipes"])
+
+
+def recipes_in_turn(spec, answer, one):
+    """Every recipe of the spec in its order, the answer written after each with the recipes
+    still to come under `PENDING_RECIPES`: a run that ends during one leaves those before it
+    answered for the host to publish. For the ONNX scripts, whose GPTQ runs before every recipe.
+    `one(entry)` builds one recipe."""
+    import gc
+
+    names = [e["name"] for e in spec["recipes"]]
+    for i, entry in enumerate(spec["recipes"]):
+        try:
+            answer["recipes"][entry["name"]] = one(entry)
+        except Stopped as exc:
+            answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
+                                                "reason": str(exc)}
+        gc.collect()
+        rest = names[i + 1:]
+        if rest:
+            answer[PENDING_RECIPES] = rest
+        else:
+            answer.pop(PENDING_RECIPES, None)
+        write_answer(spec, answer)
+    return answer
 
 
 def recipes_then_int4(spec, answer, one, make_gptq):

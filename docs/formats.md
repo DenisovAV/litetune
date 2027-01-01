@@ -1842,7 +1842,10 @@ embedding included, and written as `MatMulNBits` holding GPTQ's integers; a weig
 layer equals, or whose layer no frame reached, would be rounded to nearest, and leaves `int4`
 unpublished with the weights named in its check.
 Every written graph is read back and must hold each packed weight as written, or nothing is
-published. Without GPTQ, `int4` is not written, as above.
+published. Without GPTQ, `int4` is not written, as above. GPTQ runs before every recipe, and the
+answer is written after each: a run that ends during a recipe, at `--timeout-s` or by a crash,
+writes the recipes it finished, and the recipe it was building and those after it are not
+written, each check saying why.
 
 ```bash
 litetune convert onnx --model tuned --output-dir onnx \

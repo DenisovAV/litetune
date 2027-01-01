@@ -983,33 +983,49 @@ def _run_script(
     )
     started = time.monotonic()
 
+    said = "no stderr"
+
     def unchecked(detail: str) -> None:
         _add(result.checks, events, Check.unchecked(EXPORT_CHECK, detail))
+
+    def ended(detail: str) -> dict[str, Any] | None:
+        # A script that ended during a recipe leaves the answer it wrote after the one before:
+        # the recipes answered are kept, the others not built. One that ended after its final
+        # answer was in place leaves that answer (`vl.answer_before_gptq`). Either is checked as
+        # usual.
+        kept = vl.answer_before_gptq(staging.answer, detail, [e["name"] for e in spec["recipes"]])
+        if kept is None:
+            unchecked(detail)
+        else:
+            events.note(f"the export script did not end normally ({detail}); its answer is checked")
+        return kept
 
     try:
         proc = env.run(
             ["python", str(staging.script), str(staging.spec)], timeout=request.timeout_s
         )
     except subprocess.TimeoutExpired:
-        unchecked(f"no result within {request.timeout_s}s")
-        return None
+        result.seconds["script"] = round(time.monotonic() - started, 3)
+        answer = ended(f"no result within {request.timeout_s}s")
     except OSError as exc:
         logger.exception("the export script could not be started")
         unchecked(f"the export script could not be started: {type(exc).__name__}: {exc}")
         return None
-    result.seconds["script"] = round(time.monotonic() - started, 3)
-    said = (proc.stderr or "").strip()[-600:] or "no stderr"
-    reading = read_returncode(proc.returncode)
-    if not reading.conclusive:
-        unchecked(f"{reading.describe('the export script')}: {said}")
-        return None
-    if proc.returncode != 0:
-        unchecked(f"the export script exited {proc.returncode}: {said}")
-        return None
-    try:
-        answer = json.loads(staging.answer.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        unchecked(f"the export script exited 0 with no readable answer ({exc}): {said}")
+    else:
+        result.seconds["script"] = round(time.monotonic() - started, 3)
+        said = (proc.stderr or "").strip()[-600:] or "no stderr"
+        reading = read_returncode(proc.returncode)
+        if not reading.conclusive:
+            answer = ended(f"{reading.describe('the export script')}: {said}")
+        elif proc.returncode != 0:
+            answer = ended(f"the export script exited {proc.returncode}: {said}")
+        else:
+            try:
+                answer = json.loads(staging.answer.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                unchecked(f"the export script exited 0 with no readable answer ({exc}): {said}")
+                return None
+    if answer is None:
         return None
     if not isinstance(answer, dict):
         unchecked(f"the export script's answer is not an object: {said}")
@@ -2683,15 +2699,8 @@ def main(spec, answer):
                 else groot_int4_by_gptq(spec, torch, np, policy, modules, lay, table))
     del modules, policy, backbone, lm
     gc.collect()
-    for entry in spec["recipes"]:
-        try:
-            answer["recipes"][entry["name"]] = onnx_recipe(spec, entry, np, torch, inputs,
-                                                           records, lay, post, gptq)
-        except Stopped as exc:
-            answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
-                                                "reason": str(exc)}
-        gc.collect()
-    return answer
+    return recipes_in_turn(spec, answer, lambda entry: onnx_recipe(
+        spec, entry, np, torch, inputs, records, lay, post, gptq))
 
 
 if __name__ == "__main__":
@@ -2702,8 +2711,7 @@ if __name__ == "__main__":
     except Stopped as exc:
         answer.update({"ok": False, "phase": exc.phase, "reason": str(exc)})
     answer["peak_rss_bytes"] = peak_rss()
-    with open(spec["answer"], "w", encoding="utf-8") as f:
-        json.dump(answer, f)
+    write_answer(spec, answer)
 '''
 )
 
