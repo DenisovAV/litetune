@@ -5,12 +5,12 @@
 // The language is, in this order: ?lang= in the address, the one last clicked
 // on any model page, the first. ?format= opens a format. A click puts both in
 // the address, and in the page's links to its own sections, so the address
-// names what is on screen.
+// names what is on screen. Back and Forward bring an address back, and the
+// tabs follow it.
 (function () {
   var root = document.querySelector('.run-it');
   if (!root) return;
   var KEY = 'litetune-lang';
-  var query = new URLSearchParams(location.search);
 
   function stored() {
     try { return localStorage.getItem(KEY); } catch (e) { return null; }
@@ -87,14 +87,21 @@
   function show(name) {
     Object.keys(selects).forEach(function (key) { language[key] = selects[key](name); });
   }
-  show(query.get('lang') || stored());
 
+  var select;
   if (formats.length > 1) {
-    var select = tabs(formats, 'Format', 'run-', formats[0], function (name) {
+    select = tabs(formats, 'Format', 'run-', formats[0], function (name) {
       format = select(name);
       address();
     });
-    format = select(query.get('format'));
+  }
+  // Opens what the address names, and writes nothing to the history.
+  function open() {
+    var query = new URLSearchParams(location.search);
+    show(query.get('lang') || stored());
+    if (select) format = select(query.get('format'));
+    links();
+    return query.has('lang') || query.has('format');
   }
 
   // Puts the format and the language on screen in the address.
@@ -111,10 +118,10 @@
       if (link.origin === location.origin && link.pathname === location.pathname) link.search = location.search;
     });
   }
-  if (query.has('lang') || query.has('format')) {
-    address();
-    document.addEventListener('DOMContentLoaded', links);
-  }
+  if (open()) address();
+  document.addEventListener('DOMContentLoaded', links);
+  window.addEventListener('popstate', open);
+  window.addEventListener('pageshow', function (event) { if (event.persisted) open(); });
 
   // A copy button on each block.
   if (navigator.clipboard) {

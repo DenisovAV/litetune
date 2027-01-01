@@ -5,6 +5,8 @@
 // without a run fails here.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:jaspr/server.dart';
 import 'package:litetune_website/models/capabilities.dart';
@@ -259,6 +261,75 @@ void main() {
       }
     });
   });
+
+  test(
+    "Whisper's Dart finds the samples of a recording, as it is shown",
+    () async {
+      final code = exampleOf(
+        bySlug['whisper-tiny']!,
+        ModelFormat.litert,
+        RunLanguage.dart,
+      ).code.code;
+      final from = code.indexOf('  final sizes =');
+      final to = code.indexOf('\n', code.indexOf('  final samples ='));
+      expect(from, isNonNegative);
+      final program = Uri.dataFromString(
+        "import 'dart:typed_data';\n"
+        "import 'dart:isolate';\n"
+        'void main(List<String> _, Object? message) {\n'
+        '  final [SendPort port, Uint8List wav] = message! as List;\n'
+        '${code.substring(from, to)}\n'
+        '  port.send(samples);\n'
+        '}\n',
+        mimeType: 'application/dart',
+        encoding: utf8,
+      );
+      Future<Object?> samplesOf(List<int> wav) async {
+        final port = ReceivePort();
+        await Isolate.spawnUri(program, const [], [
+          port.sendPort,
+          Uint8List.fromList(wav),
+        ], onError: port.sendPort);
+        final answer = await port.first;
+        return answer is Uint8List ? answer.toList() : answer;
+      }
+
+      List<int> chunk(String name, List<int> bytes, {int? size}) => [
+        ...ascii.encode(name),
+        ...(ByteData(4)..setUint32(0, size ?? bytes.length, Endian.little))
+            .buffer
+            .asUint8List(),
+        ...bytes,
+        if (bytes.length.isOdd) 0,
+      ];
+      const samples = [1, 2, 3, 4, 5, 6];
+      final head = [
+        ...chunk('RIFF', const []),
+        ...ascii.encode('WAVE'),
+        ...chunk('fmt ', List.filled(16, 0)),
+      ];
+      for (final (what, wav) in [
+        ('plain', [...head, ...chunk('data', samples)]),
+        (
+          'an odd LIST before, another after',
+          [
+            ...head,
+            ...chunk('LIST', const [9, 9, 9]),
+            ...chunk('data', samples),
+            ...chunk('LIST', const [8, 8]),
+          ],
+        ),
+        (
+          'a pipe, 0xFFFFFFFF',
+          [...head, ...chunk('data', samples, size: 0xFFFFFFFF)],
+        ),
+        ('a pipe, 0', [...head, ...chunk('data', samples, size: 0)]),
+        ('cut short', [...head, ...chunk('data', samples, size: 100)]),
+      ]) {
+        expect(await samplesOf(wav), samples, reason: what);
+      }
+    },
+  );
 
   group('docs/apps.md', () {
     final apps = docsMarkdown['apps']!;

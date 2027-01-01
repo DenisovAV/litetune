@@ -3,6 +3,7 @@
 @TestOn('browser')
 library;
 
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 
@@ -169,6 +170,58 @@ void main() {
       expect(addressed(), wanted);
       expect(shown(), wanted);
     }
+  });
+
+  group('Back and Forward', () {
+    /// Goes one entry [back] or forward, and waits until the page is told.
+    Future<void> go({required bool back}) async {
+      final told = Completer<void>();
+      final listener = ((Event _) => told.complete()).toJS;
+      window.addEventListener('popstate', listener);
+      back ? window.history.back() : window.history.forward();
+      await told.future.timeout(const Duration(seconds: 10));
+      window.removeEventListener('popstate', listener);
+      await pumpEventQueue();
+    }
+
+    test('open what the address they bring back names', () async {
+      open(_lfm, query: '?format=onnx&lang=dart');
+      contentsLink().click();
+      tab('Swift').click();
+      expect(shown(), 'onnx swift');
+      final entries = window.history.length;
+
+      await go(back: true);
+      expect(addressed(), 'onnx dart');
+      expect(shown(), 'onnx dart');
+      expect(window.location.hash, '');
+      expect(contentsLink().search, window.location.search);
+
+      await go(back: false);
+      expect(addressed(), 'onnx swift');
+      expect(shown(), 'onnx swift');
+      expect(window.location.hash, '#run-it');
+      expect(window.history.length, entries);
+      await go(back: true);
+    });
+
+    test('open the format too, and what a page kept whole names', () async {
+      open(_lfm, query: '?format=litertlm&lang=cpp');
+      contentsLink().click();
+      tab('ONNX folder').click();
+      await go(back: true);
+      expect(shown(), 'litertlm cpp');
+
+      window.history.replaceState(null, '', '?format=onnx&lang=kotlin');
+      window.dispatchEvent(
+        PageTransitionEvent(
+          'pageshow',
+          PageTransitionEventInit(persisted: true),
+        ),
+      );
+      expect(shown(), 'onnx kotlin');
+      expect(addressed(), 'onnx kotlin');
+    });
   });
 
   group('the keyboard', () {

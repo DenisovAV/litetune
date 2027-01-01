@@ -257,12 +257,13 @@ void main() {
         reason: place.name,
       );
     }
-    // LoRA only where it was run: litertlm_dart, the Python package, the C API.
+    // LoRA only where the version a card names ran one: litertlm_dart, the
+    // Python package. The C API's run was v0.20.1's library, not v0.21.0's.
     final withLora = {
       for (final place in WhereToRun.all)
         if (place.note.contains('LoRA')) place.name,
     };
-    expect(withLora, {'litertlm_dart', 'Python', 'C and C++'});
+    expect(withLora, {'litertlm_dart', 'Python'});
   });
 
   test('model cards avoid recommendations not established by one run', () {

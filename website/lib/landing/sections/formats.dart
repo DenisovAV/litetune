@@ -239,7 +239,8 @@ class Formats extends StatelessComponent {
               " — in a browser, Google's JavaScript API, an early preview, runs "
               'a .litertlm: a prompt, a picture, a tool call or a sentence to a '
               'vector; flutter_edge_ai runs one on the web as a preview. A LoRA '
-              'file runs natively',
+              "file is applied natively, by litertlm_dart and Google's Python "
+              'package',
             ),
           ]),
         ]),

@@ -21,9 +21,9 @@ import '../../theme/brand.dart';
 ///   operating systems) and `envs.RUNTIME`, the wheel verify runs;
 /// - the C API: the v0.21.0 release's `litert_lm_c_api-1.2.0.zip` (libraries
 ///   for Android, Linux, macOS and Windows, and the headers, `engine.h` among
-///   them), which the model pages' C++ programs ran on. Its LoRA call is
-///   `litert_lm_session_config_set_lora_path` in `engine.h`, and the run is
-///   MEASUREMENTS.md, *Through the C API in LiteRT-LM's release*;
+///   them), which the model pages' C++ programs ran on. The card says
+///   nothing of a LoRA file: the run with one (MEASUREMENTS.md, *Through the C
+///   API in LiteRT-LM's release*) was the v0.20.1 release's library;
 /// - C++, Kotlin, Swift and the web: Google's guides, and the status each has
 ///   in the "Supported Language APIs" table of LiteRT-LM's README (v0.20.1)
 ///   and in the LiteRT-LM overview: C++ and Kotlin stable, Swift and
@@ -111,9 +111,9 @@ class WhereToRun extends StatelessComponent {
         (
           name: 'C and C++',
           note:
-              "LiteRT-LM's C API, prebuilt in its v0.21.0 release, which "
-              "takes a LoRA file, and its C++ API; ONNX Runtime GenAI's "
-              'C/C++ API, prebuilt in its v0.20.0 release.',
+              "LiteRT-LM's C API, prebuilt in its v0.21.0 release, and its "
+              "C++ API; ONNX Runtime GenAI's C/C++ API, prebuilt in its "
+              'v0.20.0 release.',
           links: [
             (
               'LiteRT-LM C',

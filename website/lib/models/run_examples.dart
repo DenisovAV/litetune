@@ -1514,7 +1514,11 @@ Future<void> main() async {
   while (String.fromCharCodes(wav, at, at + 4) != 'data') {
     at += 8 + (sizes.getUint32(at + 4, Endian.little) + 1) ~/ 2 * 2;
   }
-  final samples = wav.sublist(at + 8, at + 8 + sizes.getUint32(at + 4, Endian.little));
+  final size = sizes.getUint32(at + 4, Endian.little);
+  var end = at + 8 + size;
+  // A recording written to a pipe has 0 or 0xFFFFFFFF for its size.
+  if (size == 0 || end > wav.length) end = wav.length;
+  final samples = wav.sublist(at + 8, end);
   print(await recognizer.transcribe(samples));
   await recognizer.close();
 }
