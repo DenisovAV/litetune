@@ -1688,7 +1688,7 @@ def resolved_cost_limitation(
     `cost` is reference minus candidate, so positive is the candidate scoring worse. Only a
     cost whose 95 % interval excludes zero on that side earns one: an unresolved difference
     or a resolved improvement does not. Informational: it changes no status, the
-    --max-conversion-cost gate stays the only one.
+    --max-conversion-cost gate stays the only one on this cost.
     """
     if not cost.resolved or cost.value <= 0:
         return None

@@ -8920,11 +8920,13 @@ def _schema_rows(tmp_path):
 def test_tune_says_once_before_training_what_type_an_app_takes(
     trainer, request_for, tmp_path, kind
 ):
+    from litetune import structured
+
     schema = {"type": "object", "properties": {"name": {"type": kind}}}
     path = tmp_path / "schema.jsonl"
     rows = [
         {"prompt": f"p{i}", "schema": schema, "target": {"name": f"N{i}"}}
-        | {"completion": json.dumps({"name": f"N{i}"})}
+        | {"completion": structured.render({"name": f"N{i}"}, schema)}
         for i in range(8)
     ]
     path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
@@ -8965,7 +8967,7 @@ def test_a_structured_split_records_its_schema_digest(trainer, request_for, tmp_
     assert trainer.configs[0]["structured_output_sha256"] == digest
 
 
-def test_a_structured_split_0_13_2_prepared_is_refused(trainer, request_for, tmp_path):
+def test_a_structured_split_0_13_3_prepared_is_refused(trainer, request_for, tmp_path):
     """#233: its completions have spaces the constraint cannot write on a ByteLevel tokenizer."""
     data, _ = _schema_rows(tmp_path)
     rows = [json.loads(line) for line in data.read_text(encoding="utf-8").splitlines()]

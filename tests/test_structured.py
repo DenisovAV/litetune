@@ -658,6 +658,8 @@ def test_constrained_replies_of_nulls_hold_the_schema_and_fail_the_loss_check(
     gates = {g["name"]: g for g in manifest["gates"]}
     assert gates["constraint_effect"]["outcome"] == "failed"
     assert manifest["status"] == "failed_gate" and code != 0
+    assert gates["conversion_cost"]["outcome"] == "could_not_check"
+    assert "passed" not in gates["conversion_cost"]["detail"]
 
     from litetune.cli import summarise
 
@@ -737,8 +739,6 @@ def test_a_loss_under_the_constraint_outranks_an_inconclusive_cost(
 def test_a_loss_under_the_constraint_against_a_reference_not_the_source(
     tmp_path, capsys, write_split, backends, lost, extra, status
 ):
-    import hashlib
-
     from litetune import litertlm_source
 
     rows = [row(i) for i in range(40)]
@@ -761,7 +761,7 @@ def test_a_loss_under_the_constraint_against_a_reference_not_the_source(
     assert manifest["status"] == status
 
 
-def test_a_split_0_13_2_prepared_is_read_by_verify(tmp_path, capsys, write_split, backends):
+def test_a_split_0_13_3_prepared_is_read_by_verify(tmp_path, capsys, write_split, backends):
     rows = [row(i) for i in range(4)]
     spaced = [{**r, "completion": structured.render_spaced(r["target"], r["schema"])} for r in rows]
     assert ': "' in spaced[0]["completion"]
@@ -774,7 +774,7 @@ def test_a_split_0_13_2_prepared_is_read_by_verify(tmp_path, capsys, write_split
     "record, spelling, said",
     [
         ({"structured_output_spelling": "compact"}, "compact", "no space after a comma"),
-        # A checkpoint 0.13.2 trained: the schema's digest and no spelling.
+        # A checkpoint 0.13.3 trained: the schema's digest and no spelling.
         ({}, "spaced", "json.dumps's default separators"),
     ],
 )
@@ -786,16 +786,121 @@ def test_the_contract_states_the_spelling_the_model_was_trained_on(
     reference = _reference_with_record(
         tmp_path, structured_output_sha256=structured.schema_digest(SCHEMA), **record
     )
-    argv = ["verify", "--model", str(tmp_path / "m.litertlm"), "--reference", str(reference)]
-    main([*argv, "--data", str(write_split(rows)), "--json"])
-    manifest = json.loads(capsys.readouterr().out)
+    _converted_from(tmp_path, reference)
+    manifest, answer = _verified_contract(tmp_path, capsys, write_split(rows), reference)
+    assert manifest["reference"]["twin"]["relation"] == "same"
     assert manifest["structured_output"]["spelling"] == spelling
+    assert said in answer
+
+
+def _converted_from(tmp_path: Path, checkpoint: Path, **more: Any) -> None:
+    """`model.litertlm` with the `source.json` convert writes beside it, `more` added to it."""
+    from litetune import litertlm_source
+
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"converted")
+    source = litertlm_source.describe(str(checkpoint)) | more
+    litertlm_source.write(model, hashlib.sha256(b"converted").hexdigest(), source)
+
+
+def _verified_contract(
+    tmp_path: Path, capsys, data: Path, reference: Path, *extra: str
+) -> tuple[dict[str, Any], str]:
+    """The manifest of a verify against `reference`, and its contract's `answer`."""
+    _, manifest = _verify(tmp_path, capsys, data, "--reference", str(reference), *extra)
     section = structured.bundle_section(manifest)
-    assert section is not None and said in section["answer"]
+    assert section is not None
+    return manifest, section["answer"]
+
+
+SAID = {
+    "compact": "no space after a comma",
+    "spaced": "json.dumps's default separators",
+    None: "in a spelling that is not on record",
+}
+
+
+@pytest.mark.parametrize("role", ["float_twin", "untuned_base"])
+@pytest.mark.parametrize(
+    "converted, of_reference, expected",
+    [
+        ({"structured_output_spelling": "compact"}, "spaced", "compact"),
+        ({"structured_output_spelling": "spaced"}, "compact", "spaced"),
+        # The checkpoint convert read recorded no spelling.
+        ({"structured_output_spelling": None}, "compact", None),
+        # A `source.json` from before convert recorded the spelling.
+        ({}, "compact", None),
+    ],
+)
+def test_the_contract_s_spelling_is_the_candidate_s_and_not_another_checkpoint_s(
+    tmp_path, capsys, write_split, backends, role, converted, of_reference, expected
+):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    reference = _reference_with_record(
+        tmp_path,
+        structured_output_sha256=structured.schema_digest(SCHEMA),
+        structured_output_spelling=of_reference,
+    )
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.json").write_text("{}", encoding="utf-8")
+    _converted_from(tmp_path, source, **converted)
+    manifest, answer = _verified_contract(
+        tmp_path, capsys, write_split(rows), reference, "--reference-role", role
+    )
+    assert manifest["structured_output"]["spelling"] == expected
+    assert SAID[expected] in answer
+
+
+@pytest.mark.parametrize("record", ["absent", "of another file"])
+def test_the_contract_guesses_no_spelling_for_a_candidate_without_a_record_of_its_source(
+    tmp_path, capsys, write_split, backends, record
+):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    reference = _reference_with_record(
+        tmp_path,
+        structured_output_sha256=structured.schema_digest(SCHEMA),
+        structured_output_spelling="compact",
+    )
+    if record == "absent":
+        (tmp_path / "model.litertlm").write_bytes(b"converted")
+    else:
+        _converted_from(tmp_path, reference, structured_output_spelling="compact")
+        (tmp_path / "model.litertlm").write_bytes(b"another file put there since")
+    manifest, answer = _verified_contract(tmp_path, capsys, write_split(rows), reference)
+    assert manifest["structured_output"]["spelling"] is None
+    assert SAID[None] in answer
+
+
+def test_a_lora_file_s_spelling_is_its_twin_s_and_not_the_base_s(tmp_path):
+    """With `--lora-file` the base's `source.json` does not describe the tuned model; the
+    reference does, which the LoRA checks hold to the adapter the file was written from."""
+    from litetune import verify
+    from litetune.events import EventStream
+
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text("{}", encoding="utf-8")
+    _converted_from(tmp_path, base, structured_output_spelling="spaced")
+    reference = _reference_with_record(
+        tmp_path,
+        structured_output_sha256=structured.schema_digest(SCHEMA),
+        structured_output_spelling="compact",
+    )
+    request = verify.VerifyRequest(
+        model=tmp_path / "model.litertlm",
+        reference=str(reference),
+        data=tmp_path / "heldout.jsonl",
+        lora_file=tmp_path / "task.lora.tflite",
+    )
+    run = verify._Run(request=request, events=EventStream(echo_json=False))
+    assert verify._candidate_spelling(run, request) == "compact"
 
 
 def test_a_manifest_from_before_the_spelling_was_recorded_is_the_spaced_one():
-    # 0.13.2 and earlier wrote one spelling, and no key for it.
+    # 0.13.3 and earlier wrote one spelling, and no key for it.
     section = structured.bundle_section(_structured_manifest())
     assert section is not None and "json.dumps's default separators" in section["answer"]
 
@@ -804,7 +909,7 @@ def test_the_contract_says_when_the_spelling_is_not_recorded():
     manifest = _structured_manifest()
     manifest["structured_output"]["spelling"] = None
     section = structured.bundle_section(manifest)
-    assert section is not None and "does not record" in section["answer"]
+    assert section is not None and SAID[None] in section["answer"]
 
 
 def test_a_constrained_difference_against_a_reference_not_shown_to_be_the_source_is_no_cost(
@@ -812,8 +917,6 @@ def test_a_constrained_difference_against_a_reference_not_shown_to_be_the_source
 ):
     """Codex 2026-12-17: the constrained run called its difference a conversion cost before
     the twin check, so a reference that is not the candidate's source got one anyway."""
-    import hashlib
-
     from litetune import litertlm_source
     from litetune.metrics import COST_RESOLVED
 

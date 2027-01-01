@@ -146,7 +146,7 @@ A model trained on rows that give a schema
 ([Structured output](tasks.md#structured-output-json-by-a-schema)) ships with
 that schema in its contract (`structured_output.schema`, digest beside it). The
 model was trained to write the keys in the schema's `properties` order with no
-space after a comma or a colon (up to 0.13.2, with `json.dumps`'s spacing);
+space after a comma or a colon (up to 0.13.3, with `json.dumps`'s spacing);
 compare a reply by value, not as text.
 
 To hold every reply to the schema, LiteRT-LM needs the conversation opened with
@@ -168,7 +168,7 @@ litert-lm 0.20.0's macOS wheel on a Mac's CPU and a Gemma 3 270M bundle:
 - without the provider the runtime drops the schema and the reply is
   unconstrained (`conversation.cc:683` at 20a7fbbf, `:711` at v0.21.0).
 
-A model trained with 0.13.2 or earlier learned `json.dumps`'s spacing, which the
+A model trained with 0.13.3 or earlier learned `json.dumps`'s spacing, which the
 constraint cannot write on every tokenizer. The grammar allows the space, but
 LiteRT-LM 0.21 hands llguidance the vocabulary without mapping ByteLevel's `Ġ` to
 a space (it maps SentencePiece's `▁`), so on Qwen2.5, Qwen3 and LFM2.5 no token
@@ -179,7 +179,7 @@ were all of that type answered `null` for every one
 again if your app constrains replies.
 
 Compact JSON settles the spaces between tokens only. With LiteRT-LM 0.21.0 and a
-ByteLevel tokenizer, an `enum` or `const` value, a `pattern` or a property name
+ByteLevel tokenizer, an `enum` or `const` value or a property name
 that needs a space still cannot be completed: the reply stops there with no error.
 Give such values without spaces (`new_york`) and map them in your app. A free
 string value may hold spaces.

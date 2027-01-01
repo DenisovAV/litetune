@@ -49,7 +49,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from litetune import wheels
+from litetune import structured, wheels
 from litetune.checks import Check, Outcome, worst
 from litetune.fast_vlm_export import (
     INTERNVL3_FILE,
@@ -3249,6 +3249,25 @@ def read_training_record(reference: str) -> tuple[dict, Path] | None:
     if not isinstance(data, dict):
         raise ValueError(f"{sidecar} does not contain a JSON object")
     return data, sidecar
+
+
+def trained_spelling(checkpoint: str) -> str | None:
+    """How a checkpoint's structured-output completions were spelled, or `None` if unrecorded.
+
+    `tune` records it beside the schema's digest from the version that wrote them compact;
+    a checkpoint with the digest alone was trained on `structured.SPACED`.
+    """
+    try:
+        read = read_training_record(checkpoint)
+    except (OSError, ValueError):
+        # Unknown, and not this reader's to report: `verify`'s prompt-mode check reads the
+        # same record of its reference, and fails on one it cannot read.
+        logger.warning("could not read the training record of %s", checkpoint, exc_info=True)
+        return None
+    if read is None or read[0].get("structured_output_sha256") is None:
+        return None
+    recorded = read[0].get("structured_output_spelling", structured.SPACED)
+    return recorded if isinstance(recorded, str) else None
 
 
 def _is_a_directory(path: Path) -> bool:

@@ -35,8 +35,8 @@ Qwen2.5, Qwen3 and LFM2.5 no token the constraint sees contains one, and JSON
 needs none between its tokens. After `{"name":`, for a field of type
 `["string", "null"]`, only a quote or `null` may follow, and a model trained to
 write `": "` picks `null` (#233). This settles the separators only: on such a
-tokenizer an `enum` or `const` value, a `pattern` or a property name that needs a
-space still cannot be completed under the constraint. Up to 0.13.2 the
+tokenizer an `enum` or `const` value or a property name that needs a
+space still cannot be completed under the constraint. Up to 0.13.3 the
 text had `json.dumps`'s default separators (`SPACED`): `prepare` and `tune`
 refuse such a completion, and a checkpoint trained on one is still described as
 what it is (`answer_rule`).
@@ -577,7 +577,7 @@ SPACED = "spaced"
 
 
 def render_spaced(value: Any, schema: Mapping[str, Any]) -> str:
-    """`value` as `prepare` wrote it up to 0.13.2, to recognise a split it made."""
+    """`value` as `prepare` wrote it up to 0.13.3, to recognise a split it made."""
     return json.dumps(_ordered(value, schema), ensure_ascii=False)
 
 
@@ -753,13 +753,14 @@ _SPELLED = {
 def answer_rule(spelling: object) -> str:
     """What the contract says of the answer's text, for the spelling the model was trained on.
 
-    `spelling` is what `tune` recorded beside the checkpoint; anything else is a checkpoint
-    that records none, and the rule says so rather than guessing.
+    `spelling` is what `tune` recorded beside the checkpoint the file was converted from;
+    anything else is a file whose checkpoint or its spelling is not on record, and the rule
+    says so rather than guessing.
     """
     spelled = _SPELLED.get(spelling) if isinstance(spelling, str) else None
     return (
         "the model was trained to answer with one JSON value its schema accepts, "
-        f"{spelled or 'in a spelling its checkpoint does not record'}, UTF-8 left as UTF-8, each "
+        f"{spelled or 'in a spelling that is not on record'}, UTF-8 left as UTF-8, each "
         "object's keys in the order its schema's 'properties' lists them; a reply is not "
         "guaranteed to keep that spelling (a reply constrained by the runtime may space it "
         f"differently), so compare by value: {SCORER} compares values after sorting keys and "
@@ -826,7 +827,7 @@ def bundle_section(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
         "schema": schema,
         "schema_sha256": digest,
         "scorer": SCORER,
-        # A manifest without the key is from 0.13.2 or before, when there was one spelling.
+        # A manifest without the key is from 0.13.3 or before, when there was one spelling.
         "answer": answer_rule(recorded.get("spelling", SPACED)),
         "constrained_decoding": measured,
     }

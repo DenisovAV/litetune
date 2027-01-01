@@ -1753,7 +1753,7 @@ def _rows_from(
                     )
                     raise PrepareError(
                         f"{path}:{lineno}: the 'completion' is spelled as `prepare` wrote it up to "
-                        "0.13.2, with a space after each comma and colon, which LiteRT-LM cannot "
+                        "0.13.3, with a space after each comma and colon, which LiteRT-LM cannot "
                         "write on a ByteLevel tokenizer when it holds the reply to the schema. "
                         f"{remedy}"
                     )

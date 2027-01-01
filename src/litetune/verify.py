@@ -2720,21 +2720,30 @@ def trained_schema_refusal(reference: str, contract: Any) -> str | None:
     )
 
 
-def trained_spelling(reference: str) -> str | None:
-    """How the reference's structured-output completions were spelled, or `None` if unrecorded.
+def _candidate_spelling(run: _Run, request: VerifyRequest) -> str | None:
+    """How the completions the candidate was trained on were spelled; `None` when unknown.
 
-    `tune` records it beside the schema's digest from the version that wrote them compact;
-    a checkpoint with the digest alone was trained on `structured.SPACED`.
+    The bundle's contract states it of the candidate, so it is the candidate's own: what
+    `convert` recorded in the `source.json` beside the file, whatever the reference is. The
+    reference's record is read only where the reference is shown to be the candidate's source,
+    for a `source.json` from before convert recorded the spelling; and with `--lora-file`,
+    whose twin the LoRA checks hold to the adapter the file was written from, while the
+    base's `source.json` does not describe the tuned model (`_twin`).
     """
-    try:
-        read = read_training_record(reference)
-    except (OSError, ValueError):
-        # The prompt-mode check's to report, as in `trained_schema_refusal`.
+    if request.lora_file is not None:
+        return models.trained_spelling(request.reference)
+    sha = _mapping_of(run.manifest.get("model")).get("sha256")
+    sha = sha if isinstance(sha, str) else None
+    source, _ = litertlm_source.read(_resolved(Path(request.model)), sha)
+    if source is None:
         return None
-    if read is None or read[0].get("structured_output_sha256") is None:
+    if litertlm_source.SPELLING in source:
+        recorded = source[litertlm_source.SPELLING]
+        return recorded if isinstance(recorded, str) else None
+    twin = litertlm_source.twin_check(Path(request.model), sha, request.reference)
+    if twin.relation is not litertlm_source.Relation.SAME:
         return None
-    recorded = read[0].get("structured_output_spelling", structured.SPACED)
-    return recorded if isinstance(recorded, str) else None
+    return models.trained_spelling(request.reference)
 
 
 def run_verify(
@@ -3071,7 +3080,7 @@ def _verify_artifact(
         run.manifest["structured_output"] = {
             "schema": dict(contract.schema),
             "schema_sha256": contract.schema_sha256,
-            "spelling": trained_spelling(request.reference),
+            "spelling": _candidate_spelling(run, request),
         }
     if split.n < MIN_HELDOUT_EXAMPLES:
         run.limitation(
@@ -4773,8 +4782,8 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
             {
                 "name": "conversion_cost",
                 "outcome": Outcome.UNCHECKED.value,
-                "detail": "no threshold configured; 'passed' here means the model was measured, "
-                "not that it met a bar",
+                "detail": "no threshold configured: this says the model was measured, not that "
+                "it met a bar",
             }
         )
         return Status.PASSED
