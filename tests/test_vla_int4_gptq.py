@@ -530,6 +530,7 @@ class _Op:
 
 BMM, GATHER, LOOKUP = 126, 36, 7
 TRANSPOSE, RESHAPE = 39, 22
+CONV, DEPTHWISE, CONV3D, TRANSPOSE_CONV = 3, 4, 113, 67
 
 
 def _fake_file(
@@ -605,6 +606,12 @@ def _fake_file(
             "EMBEDDING_LOOKUP": LOOKUP,
             "TRANSPOSE": TRANSPOSE,
             "RESHAPE": RESHAPE,
+            "EXPAND_DIMS": 70,
+            "SQUEEZE": 43,
+            "CONV_2D": CONV,
+            "DEPTHWISE_CONV_2D": DEPTHWISE,
+            "CONV_3D": CONV3D,
+            "TRANSPOSE_CONV": TRANSPOSE_CONV,
         },
     )
     schema.TensorType = type(  # type: ignore[attr-defined]
@@ -1005,7 +1012,16 @@ def test_the_script_counts_the_off_grid_weights_no_gptq_weight_explains(monkeypa
     (m,) = got["multiples"]
     assert m["weight"] == "m.narrow" and m["factor"] == pytest.approx(0.5, rel=1e-5)
     assert m["subgraph"] == 0 and m["tensor"] == "narrow_scaled"
-    assert ns["multiples_of"](got) == {(0, "narrow_scaled"): {"m.narrow": [m["factor"]]}}
+    assert ns["multiples_of"](got) == {
+        (0, "narrow_scaled"): {"m.narrow": [m["factor"]]},
+        # The op that read it, by its output's name.
+        "consumers": {
+            (0, "narrow_scaled;out"): {
+                "tensor": "narrow_scaled",
+                "factors": {"m.narrow": [m["factor"]]},
+            }
+        },
+    }
 
 
 def test_nothing_off_the_grid_appends_no_rule(monkeypatch, tmp_path):
@@ -1816,6 +1832,9 @@ def test_a_channelwise_weight_with_a_negative_folded_constant_is_matched_by_its_
     assert np.array_equal(fq, -q)
     layout = _rows_layout(np, [(fq, fs, 0)])
     layout[0][1] = _T("arith.constant2", I4, [32, 720], 10, _RowQuant(fs, 0))
+    # Its op keeps the float file's scope.
+    layout[0].append(_T("arith.constant2;out", F32, [1, 32], 0))
+    layout[1][0].output = len(layout[0]) - 1
     _fake_file(monkeypatch, *layout)
     graph = tmp_path / "model.tflite"
     graph.write_bytes(b"")
@@ -1862,6 +1881,9 @@ def _int4_named(np, core, weights: list[tuple[str, Any]]):
     tensors, ops, buffers = _rows_layout(np, [(*core.minmax_rows(v), 0) for _, v in weights])
     for i, (name, _) in enumerate(weights):
         tensors[1 + i].name = name
+        # Each op's output named as `_float_named`'s, as the quantizer keeps an op's scope.
+        tensors.append(_T(f"w{i};out", F32, [1, 32], 0))
+        ops[i].output = len(tensors) - 1
     return tensors, ops, buffers
 
 
@@ -1892,12 +1914,20 @@ def test_a_file_that_lost_the_fold_the_float_file_records_is_no_match(monkeypatc
     folded = (tuned * np.float32(-0.1)).astype(np.float32)
     off = _account(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant2", folded)])
     assert ns["multiples_of"](off) == {
-        (0, "arith.constant2"): {"model.action_out_proj": [pytest.approx(-0.1, rel=1e-5)]}
+        (0, "arith.constant2"): {"model.action_out_proj": [pytest.approx(-0.1, rel=1e-5)]},
+        "consumers": {
+            (0, "w0;out"): {
+                "tensor": "arith.constant2",
+                "factors": {"model.action_out_proj": [pytest.approx(-0.1, rel=1e-5)]},
+            }
+        },
     }
     got = _held(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant2", tuned)], off)
     # Its values are GPTQ's own, so by value alone it would pass: the fold on record refuses it.
     assert got["not_int4_block32"] == [
-        {"tensor": "arith.constant2", "fold_not_held": [pytest.approx(-0.1, rel=1e-5)]}
+        {"tensor": "arith.constant2", "fold_not_held": [pytest.approx(-0.1, rel=1e-5)]},
+        # And its op reads no weight at the fold's factor.
+        {"tensor": "arith.constant2", "subgraph": 0, "op": "w0;out", "fold_not_read": True},
     ]
     assert got["channelwise"] == {"by_integers": 0, "scaled": []}
     from litetune import int4_gptq
@@ -1909,6 +1939,161 @@ def test_a_file_that_lost_the_fold_the_float_file_records_is_no_match(monkeypatc
     assert int4_gptq.judge(kept).passed
     (scaled,) = kept["channelwise"]["scaled"]
     assert scaled["factor"] == pytest.approx(-0.1, rel=1e-5)
+
+
+def test_a_fold_whose_tensor_the_quantizer_renamed_refuses_the_file(monkeypatch, tmp_path):
+    # The float file computes arith.constant2 = -0.1 x action_out_proj; the int4 file holds
+    # GPTQ's integers and scales as they are under another name (arith.constant3). No constant
+    # is on record for that name, so by value alone it would pass at factor 1 with the Euler
+    # step lost: the fold on record is held by no tensor of the file, which refuses it.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    grid = {"model.action_out_proj": _folded_pair(np, core)["model.action_out_proj"]}
+    tuned = grid["model.action_out_proj"]
+    folded = (tuned * np.float32(-0.1)).astype(np.float32)
+    off = _account(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant2", folded)])
+    from litetune import int4_gptq
+
+    lost = _held(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant3", tuned)], off)
+    assert lost["not_int4_block32"] == [
+        {"tensor": "arith.constant2", "subgraph": 0, "fold_not_found": True},
+        {"tensor": "arith.constant2", "subgraph": 0, "op": "w0;out", "fold_not_read": True},
+    ]
+    # Read by its integers it is GPTQ's weight at 1: only the record refuses it.
+    assert lost["channelwise"] == {"by_integers": 1, "scaled": []}
+    assert lost["unmatched"] == [] and lost["absent"] == []
+    assert not int4_gptq.judge(lost).passed
+    # Renamed with the fold kept: still no tensor the record binds the constant to.
+    moved = _held(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant3", folded)], off)
+    assert {"tensor": "arith.constant2", "subgraph": 0, "fold_not_found": True} in moved[
+        "not_int4_block32"
+    ]
+    assert not int4_gptq.judge(moved).passed
+
+
+def _shared_fold_files(np, core, second):
+    """A float file whose two fully connected ops read one folded weight, arith.constant2 =
+    -0.1 x action_out_proj (SmolVLA's Euler steps, unrolled, share it), and an int4 file whose
+    first op reads the folded weight under that name and whose second reads `second`, under
+    arith.constant3, or the first op's weight too (None): (grid, float layout, int4 layout)."""
+    grid = {"model.action_out_proj": _folded_pair(np, core)["model.action_out_proj"]}
+    tuned = grid["model.action_out_proj"]
+    folded = (tuned * np.float32(-0.1)).astype(np.float32)
+    tensors = [
+        _T("x", F32, [1, 720], 0),
+        _T("arith.constant2", F32, [32, 720], 10),
+        _T("step0;out", F32, [1, 32], 0),
+        _T("step1;out", F32, [1, 32], 0),
+    ]
+    buffers = {10: _Buf(np.ascontiguousarray(folded, np.float32).view(np.uint8).reshape(-1))}
+    ops = [_Op(0, [0, 1], output=2), _Op(0, [0, 1], output=3)]
+    fq, fs = core.minmax_rows(folded)
+    sq, ss = core.minmax_rows(tuned if second is None else second)
+    int4 = [
+        _T("x", F32, [1, 720], 0),
+        _T("arith.constant2", I4, [32, 720], 10, _RowQuant(fs, 0)),
+        _T("arith.constant3", I4, [32, 720], 11, _RowQuant(ss, 0)),
+        _T("step0;out", F32, [1, 32], 0),
+        _T("step1;out", F32, [1, 32], 0),
+    ]
+    int4_buffers = {10: _Buf(_pack(np, fq)), 11: _Buf(_pack(np, sq))}
+    int4_ops = [_Op(0, [0, 1], output=3), _Op(0, [0, 1 if second is None else 2], output=4)]
+    return grid, (tensors, ops, buffers), (int4, int4_ops, int4_buffers)
+
+
+def test_a_shared_folded_weight_one_of_whose_readers_lost_the_fold_refuses_the_file(
+    monkeypatch, tmp_path
+):
+    # Both ops of the float file read -0.1 x action_out_proj. The int4 file keeps the fold for
+    # the first and gives the second GPTQ's weight as it is, under another name: read at 1 it is
+    # GPTQ's weight, a duplicate of the first, and that op has lost its Euler step. Every op
+    # that read the folded weight must read it folded.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    from litetune import int4_gptq
+
+    grid0 = {"model.action_out_proj": _folded_pair(np, core)["model.action_out_proj"]}
+    tuned = grid0["model.action_out_proj"]
+    grid, float_layout, int4_layout = _shared_fold_files(np, core, tuned)
+    float_file = tmp_path / "gptq.tflite"
+    float_file.write_bytes(b"")
+    _fake_file(monkeypatch, *float_layout)
+    off = ns["off_grid_fully_connected"](np, core, str(float_file), grid, 32)
+    graph = tmp_path / "model.tflite"
+    graph.write_bytes(b"")
+    _fake_file(monkeypatch, *int4_layout)
+    got = ns["grid_check"](np, core, str(graph), grid, 32, (), ns["multiples_of"](off))
+    assert {
+        "tensor": "arith.constant2",
+        "subgraph": 0,
+        "op": "step1;out",
+        "fold_not_read": True,
+    } in got["not_int4_block32"]
+    assert not int4_gptq.judge(got).passed
+    # Each reader of the folded weight is on record, by its op.
+    assert sorted(m["op"] for m in off["multiples"]) == ["step0;out", "step1;out"]
+    # Both readers on the folded weight, as the float file has them: passes.
+    grid, float_layout, int4_layout = _shared_fold_files(np, core, None)
+    _fake_file(monkeypatch, *int4_layout)
+    ok = ns["grid_check"](np, core, str(graph), grid, 32, (), ns["multiples_of"](off))
+    assert ok["not_int4_block32"] == [] and ok["unmatched"] == []
+    assert int4_gptq.judge(ok).passed
+    # The second reader on a tensor of its own over the folded weight's integers and scales
+    # (one buffer): it reads what the first does, the fold with it.
+    grid, float_layout, int4_layout = _shared_fold_files(np, core, None)
+    tensors, int4_ops, buffers = int4_layout
+    tensors[2] = _T("arith.constant2_1", I4, [32, 720], 10, tensors[1].q)
+    int4_ops[1].inputs = [0, 2]
+    _fake_file(monkeypatch, tensors, int4_ops, buffers)
+    same = ns["grid_check"](np, core, str(graph), grid, 32, (), ns["multiples_of"](off))
+    assert same["not_int4_block32"] == [] and same["readings_differ"] == []
+    assert int4_gptq.judge(same).passed
+
+
+def test_a_fold_on_a_name_two_float_weights_carry_refuses_the_file_whatever_the_int4_names(
+    monkeypatch, tmp_path
+):
+    # The constant was folded into one of two float weights of one name: it binds to neither,
+    # so the int4 file is refused even when its tensors are renamed out of the way.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    grid = _folded_pair(np, core)
+    folded = (grid["model.action_out_proj"] * np.float32(-0.1)).astype(np.float32)
+    plain = grid["model.other_proj"]
+    off = _account(
+        monkeypatch,
+        tmp_path,
+        np,
+        core,
+        ns,
+        grid,
+        [("arith.constant2", folded), ("arith.constant2", plain)],
+    )
+    written = [("arith.constant3", grid["model.action_out_proj"]), ("arith.constant4", plain)]
+    got = _held(monkeypatch, tmp_path, np, core, ns, grid, written, off)
+    assert {"tensor": "arith.constant2", "subgraph": 0, "fold_not_bound": True} in got[
+        "not_int4_block32"
+    ]
+    from litetune import int4_gptq
+
+    assert not int4_gptq.judge(got).passed
+    # Two float weights of one name with no constant folded into either bind nothing either
+    # way, and refuse nothing by themselves.
+    off = _account(
+        monkeypatch,
+        tmp_path,
+        np,
+        core,
+        ns,
+        grid,
+        [("arith.constant2", grid["model.action_out_proj"]), ("arith.constant2", plain)],
+    )
+    ok = _held(monkeypatch, tmp_path, np, core, ns, grid, written, off)
+    assert ok["not_int4_block32"] == [] and ok["unmatched"] == []
+    assert int4_gptq.judge(ok).passed
 
 
 @pytest.mark.parametrize("written", [-0.2, 0.1])
@@ -1926,7 +2111,9 @@ def test_a_file_holding_another_factor_than_the_recorded_fold_is_no_match(
     wrong = (tuned * np.float32(written)).astype(np.float32)
     got = _held(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant2", wrong)], off)
     assert got["not_int4_block32"] == [
-        {"tensor": "arith.constant2", "fold_not_held": [pytest.approx(-0.1, rel=1e-5)]}
+        {"tensor": "arith.constant2", "fold_not_held": [pytest.approx(-0.1, rel=1e-5)]},
+        # And its op reads no weight at the fold's factor.
+        {"tensor": "arith.constant2", "subgraph": 0, "op": "w0;out", "fold_not_read": True},
     ]
     assert got["channelwise"]["scaled"] == []
     from litetune import int4_gptq
@@ -1963,7 +2150,12 @@ def test_a_channelwise_weight_whose_name_is_not_unique_is_not_matched(
         ("arith.constant7" if repeated == "float" else "arith.constant2", plain),
     ]
     got = _held(monkeypatch, tmp_path, np, core, ns, grid, written, off)
-    assert got["not_int4_block32"] == [{"tensor": "arith.constant2", "name_not_unique": True}]
+    unbound = {"tensor": "arith.constant2", "subgraph": 0, "fold_not_bound": True}
+    # The float file's reader of the fold reads no weight matched at it either.
+    read = {"tensor": "arith.constant2", "subgraph": 0, "op": "w0;out", "fold_not_read": True}
+    assert got["not_int4_block32"] == [{"tensor": "arith.constant2", "name_not_unique": True}] + (
+        [unbound, read] if repeated == "float" else [read]
+    )
     assert got["channelwise"]["scaled"] == []
     from litetune import int4_gptq
 
@@ -2426,6 +2618,213 @@ def test_sequential_gptq_replays_modulelist_and_falls_back_when_replay_mismatche
         x1 = torch.cat([m_bad.blocks[0](b["imgs"][0]) + 10.0 * b["imgs"][1] for b in batches])
     expected = (2.0 / len(x1)) * (x1.double().T @ x1.double()).numpy()
     assert np.allclose(seen_bad[2][1], expected, atol=1e-5)
+
+
+def test_sequential_gptq_replayed_modulelist_hessians_hold_every_camera():
+    # A vision list run once a camera with a target after each camera's run (SmolVLA's encoder
+    # and connector): every layer's Hessian is over both cameras' rows, the replayed list's as
+    # the connector's, each from the layers before it as quantized.
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+
+    class Block(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = torch.nn.Linear(64, 64, bias=False)
+            self.b = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, x: Any) -> Any:
+            return x + self.b(torch.relu(self.a(x)))
+
+    class Tower(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self.proj = torch.nn.Linear(64, 64, bias=False)
+            self.head = torch.nn.Linear(64, 64, bias=False)
+
+        def encode(self, img: Any) -> Any:
+            h = img
+            for blk in self.blocks:
+                h = blk(h)
+            return h
+
+        def forward(self, imgs: list[Any]) -> Any:
+            return self.head(sum(self.proj(self.encode(img)) for img in imgs))
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 4})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model(batch["imgs"])
+
+    def hessian(rows: list[Any]) -> Any:
+        x = torch.cat(rows).double()
+        return (2.0 / len(x)) * (x.T @ x).numpy()
+
+    torch.manual_seed(3)
+    m = Tower().eval()
+    # The two cameras differ: the second is shifted and scaled, so one camera's Hessian is not
+    # the pair's.
+    batches = [{"imgs": [torch.randn(3, 64), 3.0 * torch.randn(3, 64) + 1.0]} for _ in range(3)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    seen, quantise = _quantise_in_place(torch, np, core, targets)
+    frames, counts, mode = ns["sequential_gptq"](
+        torch, np, core, Policy(m), targets, iter(batches), 0, quantise
+    )
+    assert frames == 3 and "replayed ModuleList(s): blocks" in mode
+    # 2 cameras x 3 frames x 3 tokens = 18 rows for each layer run once a camera.
+    assert counts == {
+        "blocks.0.a": 18,
+        "blocks.0.b": 18,
+        "blocks.1.a": 18,
+        "blocks.1.b": 18,
+        "proj": 18,
+        "head": 9,
+    }
+    h = {g[0]: hm for g, hm in seen}
+    imgs = [img for b in batches for img in b["imgs"]]
+    assert np.allclose(h["blocks.0.a"], hessian(imgs), atol=1e-5)
+    with torch.no_grad():
+        after0 = [m.blocks[0](img) for img in imgs]
+        assert np.allclose(h["blocks.1.a"], hessian(after0), atol=1e-4)
+        assert np.allclose(h["proj"], hessian([m.encode(img) for img in imgs]), atol=1e-4)
+    first = [b["imgs"][0] for b in batches]
+    assert not np.allclose(h["blocks.0.a"], hessian(first), atol=1e-2)
+
+
+def _camera_tower(torch: Any) -> tuple[Any, Any]:
+    """A vision list run once a camera, a connector after each camera's run and a head (SmolVLA's
+    encoder, connector and the rest), and a policy over it."""
+
+    class Block(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = torch.nn.Linear(64, 64, bias=False)
+            self.b = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, x: Any) -> Any:
+            return x + self.b(torch.relu(self.a(x)))
+
+    class Tower(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self.proj = torch.nn.Linear(64, 64, bias=False)
+            self.head = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, imgs: list[Any]) -> Any:
+            out = 0
+            for img in imgs:
+                h = img
+                for blk in self.blocks:
+                    h = blk(h)
+                out = out + self.proj(h)
+            return self.head(out)
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 4})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model(batch["imgs"])
+
+    return Tower, Policy
+
+
+@pytest.mark.parametrize("cameras", [(1, 2), (2, 1)])
+def test_sequential_gptq_replayed_modulelist_takes_every_camera_whatever_frame_0_holds(cameras):
+    # lerobot's SmolVLA embeds the cameras a frame holds (`prepare_images`: the image features
+    # present, then padding up to `empty_cameras`), so the count is not fixed by the policy:
+    # frames of one and two cameras, in either order, give every layer all three cameras' rows.
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    tower, policy = _camera_tower(torch)
+    torch.manual_seed(5)
+    m = tower().eval()
+    batches = [{"imgs": [torch.randn(3, 64) + i for i in range(n)]} for n in cameras]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    seen, quantise = _quantise_in_place(torch, np, core, targets)
+    frames, counts, mode = ns["sequential_gptq"](
+        torch, np, core, policy(m), targets, iter(batches), 0, quantise
+    )
+    assert frames == 2 and "replayed ModuleList(s): blocks" in mode
+    # 3 cameras x 3 tokens for each layer run once a camera; 2 frames x 3 tokens for the head.
+    assert counts == {
+        "blocks.0.a": 9,
+        "blocks.0.b": 9,
+        "blocks.1.a": 9,
+        "blocks.1.b": 9,
+        "proj": 9,
+        "head": 6,
+    }
+    imgs = torch.cat([img for b in batches for img in b["imgs"]]).double()
+    h = {g[0]: hm for g, hm in seen}
+    assert np.allclose(h["blocks.0.a"], (2.0 / len(imgs)) * (imgs.T @ imgs).numpy(), atol=1e-5)
+
+
+def test_sequential_gptq_with_fixed_calls_refuses_a_frame_running_the_list_another_count():
+    # A graph whose calls a frame are fixed (`after_last_call`: π0.5's and GR00T's) stops each
+    # frame once the list has run as often as on frame 0; a frame that runs it fewer times is
+    # refused, as a group reading fewer inputs is, and so is one that runs it more times.
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    tower, policy = _camera_tower(torch)
+    torch.manual_seed(6)
+    m = tower().eval()
+    batches = [{"imgs": [torch.randn(3, 64) + i for i in range(n)]} for n in (2, 1)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    _, quantise = _quantise_in_place(torch, np, core, targets)
+    with pytest.raises(ValueError, match="blocks ran 1 time"):
+        ns["sequential_gptq"](
+            torch,
+            np,
+            core,
+            policy(m),
+            targets,
+            iter(batches),
+            0,
+            quantise,
+            after_last_call=True,
+        )
+    # A frame that runs it more times than frame 0 (the cameras one, then two) is refused too: a
+    # frame stopped at frame 0's count would lose the second camera's rows.
+    m = tower().eval()
+    more = [{"imgs": [torch.randn(3, 64) + i for i in range(n)]} for n in (1, 2)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    _, quantise = _quantise_in_place(torch, np, core, targets)
+    with pytest.raises(
+        ValueError, match="blocks ran 2 time\\(s\\) on frame 1, not the 1 of frame 0"
+    ):
+        ns["sequential_gptq"](
+            torch, np, core, policy(m), targets, iter(more), 0, quantise, after_last_call=True
+        )
+    # The same count on every frame: taken.
+    m = tower().eval()
+    same = [{"imgs": [torch.randn(3, 64) + i for i in range(2)]} for _ in range(2)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    _, quantise = _quantise_in_place(torch, np, core, targets)
+    _, counts, mode = ns["sequential_gptq"](
+        torch, np, core, policy(m), targets, iter(same), 0, quantise, after_last_call=True
+    )
+    assert "replayed ModuleList(s): blocks" in mode and counts["blocks.1.b"] == 12
 
 
 def test_sequential_gptq_memoizes_embed_prefix_and_prefix_kv_cache_without_mutation():
@@ -2940,7 +3339,13 @@ def test_a_channelwise_weight_under_scales_no_folded_constant_explains_does_not_
     assert got["channelwise"]["by_integers"] == 0
     assert got["absent"] == ["m.r0"]
     if stored in ("zero", "nan"):
-        assert [b["tensor"] for b in got["not_int4_block32"]] == ["row0"]
+        assert [b["tensor"] for b in got["not_int4_block32"] if "fold_not_found" not in b] == [
+            "row0"
+        ]
+    # The constants on record for a tensor the file does not hold refuse it by themselves.
+    assert [
+        (b["subgraph"], b["tensor"]) for b in got["not_int4_block32"] if "fold_not_found" in b
+    ] == [(0, "elsewhere"), (1, "row0")]
     from litetune import int4_gptq
 
     assert not int4_gptq.judge(got).passed
