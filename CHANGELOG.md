@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- `convert litertlm` of a π0.5 or GR00T policy reports an export answer of JSON null as invalid, where it recorded no export check (#TBD).
 - `convert litertlm` and `convert onnx` of a π0.5 or GR00T policy write each recipe they finished when the run ends while a later one is built, where they kept none (#TBD).
 - The int4 check of a robot policy also fails a file in which an op that read a weight as GPTQ wrote it reads a copy with a constant folded in (#TBD).
 - The int4 check of a robot policy fails a file in which two fully connected ops of one graph share an output name the check would hold to a folded constant or the int4 rule's rounding, and compares an op of another graph that carries a rounded op's name, where it matched or skipped them (#TBD).

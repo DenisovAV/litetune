@@ -275,6 +275,8 @@ class FakeGrootRun:
 
     calls: list[dict[str, Any]] = field(default_factory=list)
     answer: Any = None
+    # The answer file's text as the script left it, in place of `answer` ("null", say).
+    answer_text: str | None = None
     graph_over: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     e2e_over: dict[str, dict[str, Any]] = field(default_factory=dict)
     recipe_answer: dict[str, Any] = field(default_factory=dict)
@@ -302,7 +304,8 @@ class FakeGrootRun:
         answer = self.answer if self.answer is not None else self._answer(spec)
         if self.ends is not None:
             return self._ended(args, timeout, spec, answer)
-        Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+        text = self.answer_text if self.answer_text is not None else json.dumps(answer)
+        Path(spec["answer"]).write_text(text, encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
 
     def _killed(self, args, spec: dict[str, Any]):
@@ -2205,3 +2208,13 @@ def test_a_script_killed_during_gptq_publishes_every_other_recipe_as_before(tmp_
     assert not (tmp_path / "out" / "int4").exists()
     assert said["vla litert int4 weights int4"] == "could_not_check"
     assert "GPTQ or the int4 build did not end" in detail(result, "vla litert int4 weights int4")
+
+
+@pytest.mark.parametrize("text", ["null", "[1]", '"done"'])
+def test_a_script_that_exits_0_with_an_answer_that_is_no_object_is_not_checked(tmp_path, run, text):
+    # JSON null included: it is no answer the script wrote, and no recipe is published on it.
+    run.answer_text = text
+    result = export(tmp_path, recipes=("fp32",))
+    assert checks(result)["vla litert export"] == "could_not_check"
+    assert "the export script's answer is not an object" in detail(result, "vla litert export")
+    assert not (tmp_path / "out" / "fp32").exists()
