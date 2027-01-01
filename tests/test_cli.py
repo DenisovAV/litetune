@@ -971,8 +971,10 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     bge-small-en-v1.5 fine-tune builds all four precisions when none is given,
     --timeout-s' default for a π0.5 policy's export, --calibration-data's that a SmolVLA
     policy's int4 reads it, and --npu's that a SmolVLA policy also compiles on a Mac in a Linux
-    x86-64 container where Docker runs, and --timeout-s' default for a Whisper's whole
-    conversion."""
+    x86-64 container where Docker runs, and --calibration-data's that every VLA policy's int4
+    reads it, the splits taken without it in order, and that with none int4 is not written, and
+    that a split given with it that cannot be read stops the run before anything is converted,
+    and --timeout-s' default for a Whisper's whole conversion."""
     fixture = Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json"
     expected = json.loads(fixture.read_text(encoding="utf-8"))
     parser = _convert_format(build_parser(), "litertlm")

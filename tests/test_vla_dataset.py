@@ -220,11 +220,43 @@ def test_a_missing_file_name_is_not_a_hub_id(name, tmp_path, monkeypatch):
     assert not looks_like_lerobot_dataset(name)
 
 
-def test_a_name_whose_first_component_exists_here_is_a_path(tmp_path, monkeypatch):
+def test_a_folder_named_like_the_owner_does_not_make_a_hub_id_a_path(tmp_path, monkeypatch):
+    """HF_LEROBOT_HOME=./lerobot leaves a `lerobot` folder here; `lerobot/libero` is still the
+    Hub's (the 2026-12-31 convert that rounded int4 to nearest for want of it)."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "data").mkdir()
-    assert hub_dataset_id("data/train") is None
+    (tmp_path / "lerobot" / "lerobot").mkdir(parents=True)
     assert hub_dataset_id("lerobot/libero") == "lerobot/libero"
+    assert looks_like_lerobot_dataset("lerobot/libero")
+    # The whole path existing is a path, as before.
+    (tmp_path / "lerobot" / "libero").mkdir()
+    assert hub_dataset_id("lerobot/libero") is None
+
+
+def test_a_windows_spelled_hub_id_beside_its_owners_folder_is_a_hub_id(tmp_path, monkeypatch):
+    from pathlib import PureWindowsPath
+
+    from litetune import vla_dataset
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "lerobot").mkdir()
+    monkeypatch.setattr(vla_dataset, "PurePath", PureWindowsPath)
+    assert hub_dataset_id("lerobot\\libero") == "lerobot/libero"
+    assert hub_dataset_id(".\\lerobot\\libero") is None
+
+
+def test_the_hubs_refusal_names_a_folder_called_like_the_owner(tmp_path, monkeypatch):
+    from litetune.vla_dataset import owner_folder_note
+
+    monkeypatch.chdir(tmp_path)
+    assert owner_folder_note("data/train") == ""
+    assert owner_folder_note(None) == ""
+    (tmp_path / "data").write_text("", encoding="utf-8")
+    assert owner_folder_note("data/train") == "", "a file is not the folder a path would be in"
+    (tmp_path / "data").unlink()
+    (tmp_path / "data").mkdir()
+    note = owner_folder_note("data/train")
+    assert "there is a folder data here, but no train in it" in note
+    assert "misspelt" in note
 
 
 def test_a_windows_spelled_hub_id_comes_back_with_slashes(tmp_path, monkeypatch):
