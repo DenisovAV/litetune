@@ -5,9 +5,9 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - Convert a SmolVLA int4 again, from `convert litertlm` or `convert onnx`, if its `convert.json` records `int4_weights.method` `gptq` with `tuning.tuned` false: GPTQ now calibrates its vision encoder on every camera, where it took the first camera's rows only (#TBD).
-- The GPTQ of an untuned SmolVLA int4 reads each frame's own cameras, not as many as frame 0 holds, and a π0.5 or GR00T int4 stops when a frame runs a layer list fewer times than frame 0 (#TBD).
-- The int4 check of a robot policy fails a file where a constant folded into a weight, such as SmolVLA's Euler step, is not on the tensor it was folded into (#TBD).
-- The dtype audit of a robot policy's int4 fails a file with a quantized convolution kernel (#TBD).
+- The GPTQ of an untuned SmolVLA int4 reads each frame's own cameras, not as many as frame 0 holds, and a π0.5 or GR00T int4 stops when a frame calls a layer, or runs a layer list, more or fewer times than frame 0 (#TBD).
+- The int4 check of a robot policy fails a file in which an op that read a weight with a constant folded in, such as SmolVLA's Euler step, reads it without that constant (#TBD).
+- The dtype audit of a robot policy's int4 fails a file whose convolution kernel is quantized or is computed from constants it cannot read back to one float32 constant (#TBD).
 - Convert a SmolVLA, π0.5 or GR00T N1.7 int4 again for the layout vendors ship: every linear weight is int4 (one scale a row where 32 does not divide its input), the embedding table int8, convolutions and position tables float, and the dtype audit fails a file with an int8 or float linear weight (#268).
 - `convert litertlm --recipe int4` of a SmolVLA computes its channelwise int4 weights by GPTQ too, and `convert onnx` writes every MatMul of a SmolVLA int4 as 4-bit, by GPTQ (#268).
 - `convert litertlm` and `convert onnx --recipe int4` of a π0.5 or GR00T policy compute every linear weight by GPTQ, graph by graph in the order the chain runs them (#268).
