@@ -56,6 +56,7 @@ from litetune import (
     models,
     owned,
     template_checks,
+    tower_types,
     wheels,
 )
 from litetune.checks import Check, CheckSet, Outcome, guard
@@ -1234,16 +1235,32 @@ class ExportRequest:
         GPTQ leaves the encoders out as for any bundle, and the exporter quantizes them itself;
         the bundle check reads their sections too, to hold that none of their weights was read
         back from a grid GPTQ never wrote (`int4_gptq.check_bundle(encoders=)`)."""
-        # As Fire reads the flag (`models.flag_key`): any spelling of the name, and a bare flag
-        # or a true value. The last setting of each name wins, as on Fire's command line.
-        keys = {"export_vision_encoder", "export_audio_encoder"}
+        return bool(self.exported_encoders)
+
+    @property
+    def exported_encoders(self) -> frozenset[str]:
+        """The flags of the encoders the bundle carries (`tower_types.RECIPE_KEYS`).
+
+        As Fire reads the flag (`models.flag_key`): any spelling of the name, and a bare flag
+        or a true value. The last setting of each name wins, as on Fire's command line."""
         set_to: dict[str, bool] = {}
         for flag in self.extra_flags:
             key = models.flag_key(flag.strip())
-            if key in keys:
+            if key in tower_types.RECIPE_KEYS:
                 value = flag.split("=", 1)[1].strip().lower() if "=" in flag else "true"
                 set_to[key] = value in ("true", "1", "t", "yes", "y")
-        return any(set_to.values())
+        return frozenset(key for key, on in set_to.items() if on)
+
+    @property
+    def encoder_recipes(self) -> dict[str, bool]:
+        """Each exported encoder's recipe keyword, and whether litetune sets it for a float
+        recipe: False where the caller's own flag does."""
+        given = {models.flag_key(flag.strip()) for flag in self.extra_flags}
+        return {
+            key: key not in given
+            for encoder, key in tower_types.RECIPE_KEYS.items()
+            if encoder in self.exported_encoders
+        }
 
     def argv(
         self,
@@ -1281,6 +1298,9 @@ class ExportRequest:
         if len(table) != len(flags):
             raise ValueError(f"{self.model}: {flags} set a keyword more than once")
         flags += [f for f in self.exporter_settings if models.flag_key(f) not in table]
+        # The exporter quantizes the encoders to int8 unless told otherwise, so a float
+        # recipe names theirs too (`tower_types`).
+        flags += tower_types.flags_for(recipe, self.exported_encoders, table)
         return [
             "litert-torch",
             "export_hf",
@@ -1588,6 +1608,9 @@ class RecipeExport:
     # rounded to nearest, and why), and the check that the bundle holds them
     # (`int4_gptq.Int4Weights.as_dict`). `None` for every other export.
     int4: dict[str, Any] | None = None
+    # A bundle that carries an encoder: the types its weights are stored in, by section and
+    # operator (`tower_types.WeightTypes.as_dict`). `None` for every other bundle.
+    weight_types: dict[str, Any] | None = None
     # The rules the toolchain received in the recipe's place: the readback rules when GPTQ
     # wrote the weights.
     toolchain_override: str | None = None
@@ -1657,6 +1680,9 @@ class RecipeExport:
         # Only for a block-32 int4 recipe under `convert litertlm`.
         if self.int4 is not None:
             shown["int4"] = self.int4
+        # Only for a bundle that carries an encoder.
+        if self.weight_types is not None:
+            shown["weight_types"] = self.weight_types
         return shown
 
 
@@ -5160,6 +5186,18 @@ def _export_recipe_staged(
         )
     ):
         check()
+    if refused is None and request.exports_encoders:
+        held_types = tower_types.read(
+            request.env, artifact, recipe, request.encoder_recipes, environ=_cpu_only_environ()
+        )
+        base["weight_types"] = held_types.as_dict()
+        # An int8 or int4 recipe's encoders are the exporter's: recorded, never refused.
+        if not held_types.passed and resolve(recipe) in tower_types.FLOAT_RECIPES:
+            refused = Check.failed(
+                name,
+                f"{artifact.name}'s encoders are not {recipe}: {held_types.detail}",
+                observed=observed | {"artifact": str(artifact)},
+            )
     if refused is None and weights is not None:
         # The file that ships holds GPTQ's integers, or it is not shipped. The comparison has
         # the GPTQ step's limit (none by default), apart from what the export used: a limit
