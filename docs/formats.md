@@ -185,9 +185,9 @@ and `none` say, export it once, under the name given first, and the report
 says so (`request.merged_recipes`). A base with LoRA slots (`--lora-slots`)
 takes recipe names only, from its own list; the precision names are not among them.
 
-The vision and audio encoders of a bundle hold the precision its recipe names: float32 under
-`none`, 16-bit float under `weight_only_wf16_afp32`, and the exporter's own int8
-(`dynamic_wi8_afp32`) under every other recipe. To give one another recipe, pass the exporter's option through
+The vision and audio encoders of a bundle are float32 under `none`, 16-bit float under
+`weight_only_wf16_afp32`, and the exporter's own int8 (`dynamic_wi8_afp32`) under every other
+recipe, the int4 ones included. To give one another recipe, pass the exporter's option through
 `--flag`, as in `--flag=--vision_encoder_quantization_recipe=dynamic_wi8_afp32` (or
 `--audio_encoder_quantization_recipe`). `convert` reads the stored types back from the bundle:
 `exports[].weight_types` counts each section's weights by operator and type, and a `none` or
