@@ -299,26 +299,16 @@ class Runtime:
         }
 
 
-# How much of the end of what docker said `_tail` masks: a build's output runs to megabytes.
-_TAIL_WINDOW: Final = 64 * 1024
+# How much of the end of what docker said `_tail` masks (`envs.masked_tail`).
+_TAIL_WINDOW: Final = envs.TAIL_WINDOW
 
 
 def _tail(proc: subprocess.CompletedProcess[str], limit: int = 600) -> str:
-    """The end of what docker said, credentials masked (`envs._masked`) before it is cut to
-    `limit`: a cut could split a value from its name. First only its last `_TAIL_WINDOW`
-    characters, from a line's start: masking goes by lines, so a name and its value are never
-    parted there."""
-    said = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-    if len(said) > _TAIL_WINDOW:
-        said = said[-_TAIL_WINDOW:]
-        if "\n" not in said:
-            # One line longer than the window: where its credential's name was is cut away.
-            return (
-                f"exit {proc.returncode}; docker said one line of {_TAIL_WINDOW} characters "
-                "or more, not shown"
-            )
-        said = said.split("\n", 1)[1]
-    return envs._masked(said)[-limit:] or f"exit {proc.returncode}"
+    """The end of what docker said, credentials masked before it is cut (`envs.masked_tail`)."""
+    said = envs.masked_tail((proc.stderr or "") + "\n" + (proc.stdout or ""), limit)
+    if said.startswith("one line of "):
+        return f"exit {proc.returncode}; docker said {said}"
+    return said or f"exit {proc.returncode}"
 
 
 def _local(endpoint: str) -> bool:

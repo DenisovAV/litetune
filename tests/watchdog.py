@@ -41,6 +41,41 @@ def _flush() -> None:
             pass
 
 
+def _write(stream: Any, text: str) -> None:
+    """Best effort: a closed or broken stream must not keep the exit from happening."""
+    try:
+        stream.write(text)
+        stream.flush()
+    except Exception:  # noqa: BLE001, S110 - the exit comes after, whatever this does
+        pass
+
+
+def _said(capture: Any) -> list[tuple[str, str]]:
+    """What the hung test wrote, from pytest's global capture and from the `capsys`-style
+    fixture it asked for, if any (`CaptureManager._capture_fixture`, pytest's own name)."""
+    found: list[tuple[str, str]] = []
+    if capture is None:
+        return found
+    try:
+        capture.suspend_global_capture(in_=False)
+        out, err = capture.read_global_capture()
+        found += [("stdout", out), ("stderr", err)]
+    except Exception as exc:  # noqa: BLE001 - the exit must still happen
+        found.append(("stderr", f"(pytest's capture could not be read: {exc})"))
+    try:
+        fixture = getattr(capture, "_capture_fixture", None)
+    except Exception as exc:  # noqa: BLE001 - the exit must still happen
+        fixture = None
+        found.append(("stderr (capsys)", f"(the fixture could not be found: {exc})"))
+    if fixture is not None:
+        try:
+            out, err = fixture.readouterr()
+            found += [("stdout (capsys)", out), ("stderr (capsys)", err)]
+        except Exception as exc:  # noqa: BLE001 - the exit must still happen
+            found.append(("stderr (capsys)", f"(the fixture's capture could not be read: {exc})"))
+    return found
+
+
 @contextmanager
 def deadline(
     name: str,
@@ -48,6 +83,7 @@ def deadline(
     alive: Callable[[], list[str]] = lambda: [],
     *,
     capture: Any = None,
+    failed: Callable[[], list[str]] = lambda: [],
     end: Callable[[int], None] = os._exit,
 ) -> Iterator[None]:
     """Run the block; if it is still running after `seconds`, end the process.
@@ -61,36 +97,45 @@ def deadline(
     1 and 2 pointed at files of its own, which `os._exit` leaves unread: it is
     suspended first, so the message reaches the real stderr, and what the hung
     test had written so far is printed with it.
+
+    `failed` gives the reports of the tests that had already failed: `os._exit` skips pytest's
+    summary, where they would have been printed.
+
+    Whatever the printing does, `end` is called: it is in a `finally`.
     """
 
     def fire() -> None:
-        said = ("", "")
-        if capture is not None:
-            try:
-                capture.suspend_global_capture(in_=False)
-                said = capture.read_global_capture()
-            except Exception as exc:  # noqa: BLE001 - the exit must still happen
-                said = ("", f"(pytest's capture could not be read: {exc})")
-        _flush()
-        err = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
         try:
-            held = alive()
-        except Exception as exc:  # noqa: BLE001 - reported, the exit must still happen
-            held = [f"(could not be listed: {type(exc).__name__}: {exc})"]
-        lines = [
-            "",
-            f"[watchdog] {name} did not finish within {seconds:g} s; ending pytest",
-            f"[watchdog] still alive: {', '.join(held) if held else 'nothing it was told of'}",
-        ]
-        for stream, text in zip(("stdout", "stderr"), said, strict=True):
-            if text:
-                lines += [f"[watchdog] the test's {stream} so far:", text.rstrip("\n")]
-        lines.append("[watchdog] every thread's stack:")
-        err.write("\n".join(lines) + "\n")
-        err.flush()
-        faulthandler.dump_traceback(file=err, all_threads=True)
-        err.flush()
-        end(EXIT_STATUS)
+            said = _said(capture)
+            _flush()
+            err = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+            try:
+                held = alive()
+            except Exception as exc:  # noqa: BLE001 - reported, the exit must still happen
+                held = [f"(could not be listed: {type(exc).__name__}: {exc})"]
+            lines = [
+                "",
+                f"[watchdog] {name} did not finish within {seconds:g} s; ending pytest",
+                f"[watchdog] still alive: {', '.join(held) if held else 'nothing it was told of'}",
+            ]
+            for stream, text in said:
+                if text:
+                    lines += [f"[watchdog] the test's {stream} so far:", text.rstrip("\n")]
+            try:
+                earlier = failed()
+            except Exception as exc:  # noqa: BLE001 - reported, the exit must still happen
+                earlier = [f"(could not be read: {type(exc).__name__}: {exc})"]
+            for report in earlier:
+                lines += ["[watchdog] failed before the hang:", report.rstrip("\n")]
+            lines.append("[watchdog] every thread's stack:")
+            _write(err, "\n".join(lines) + "\n")
+            try:
+                faulthandler.dump_traceback(file=err, all_threads=True)
+                err.flush()
+            except Exception:  # noqa: BLE001, S110 - the exit comes after, whatever this does
+                pass
+        finally:
+            end(EXIT_STATUS)
 
     timer = threading.Timer(seconds, fire)
     timer.daemon = True

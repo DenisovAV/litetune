@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import jsonfile, stt_dataset
+from litetune import jsonfile, owned, stt_dataset
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.images import ImageCopyError, copy_checked
@@ -337,13 +337,8 @@ def _write_report(result: SttPrepareResult, events: EventStream) -> None:
     if folder is None:
         return
     try:
-        (folder.stage() / REPORT_NAME).write_text(
-            jsonfile.dumps(result.as_dict(), indent=2), encoding="utf-8"
-        )
-        folder.install([REPORT_NAME])
-        folder.record_files(folder.actual())
+        owned.install_report(folder, REPORT_NAME, jsonfile.dumps(result.as_dict(), indent=2))
     except (OSError, ValueError, RecordRefused, NotOurs) as exc:
-        logger.exception("could not write %s", folder.root / REPORT_NAME)
         _report_unwritten(result, events, folder.root / REPORT_NAME, exc)
         return
     finally:
@@ -357,11 +352,10 @@ def _report_unwritten(
 ) -> None:
     """A report that could not be written, said in the result the command prints: a check that
     did not run, so the command does not exit 0 on a run whose record is lost."""
-    check = Check.unchecked(
-        REPORT_CHECK,
-        f"{path} could not be written ({type(exc).__name__}: {exc}); this output is the run's "
-        "only report",
-    )
+    said = owned.report_unwritten(path, exc)
+    logger.warning("%s", said)
+    logger.debug("the report's write failed", exc_info=exc)
+    check = Check.unchecked(REPORT_CHECK, said)
     result.checks.add(check)
     events.check(check)
 

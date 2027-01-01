@@ -50,6 +50,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from litetune import envs
 from litetune.device_runner import qualcomm_npu_evidence, read_output
 from litetune.embedding_convert import GOOGLE_REPO
 from litetune.embedding_npu import NPU_SIGNATURES, NPU_SOCS
@@ -194,8 +195,8 @@ adb_process: Run = subprocess.run
 
 
 def _tail(text: str | None, limit: int = 600) -> str:
-    text = (text or "").strip()
-    return text if len(text) <= limit else "…" + text[-limit:]
+    said = envs.masked_tail(text, limit + 1)
+    return said if len(said) <= limit else "…" + said[-limit:]
 
 
 def _said_so_far(exc: subprocess.TimeoutExpired) -> str:

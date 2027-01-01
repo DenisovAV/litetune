@@ -40,6 +40,7 @@ from litetune import (
     jsonfile,
     llm_video,
     models,
+    owned,
     structured,
     stt_dataset,
     verify_rows,
@@ -2814,11 +2815,12 @@ def _write_tune_report(
     try:
         events.artifact(str(write(result)), name="tune.json")
     except (OSError, ValueError) as exc:
-        logger.exception("could not write tune.json into %s", result.request.output_dir)
-        unwritten = (
-            f"tune.json could not be written into {result.request.output_dir} "
-            f"({type(exc).__name__}: {exc}); this output is the run's only report"
+        path = exc.path if isinstance(exc, owned.ReportNotRecorded) else None
+        unwritten = owned.report_unwritten(
+            path or Path(result.request.output_dir) / "tune.json", exc
         )
+        logger.warning("%s", unwritten)
+        logger.debug("the report's write failed", exc_info=exc)
         result.limitation(unwritten)
         return unwritten
     return None

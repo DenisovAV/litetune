@@ -41,6 +41,7 @@ happens between the check and the operation is not.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -350,6 +351,37 @@ def parents_real(root: Path, relative: str) -> bool:
         if not real_folder(current):
             return False
     return True
+
+
+class ReportNotRecorded(OSError):
+    """A report installed in its folder whose record of ownership could not be written."""
+
+    def __init__(self, path: Path, cause: BaseException) -> None:
+        super().__init__(f"{path} was written, and its ownership record was not")
+        self.path, self.cause = Path(path), cause
+
+
+def failure_reason(exc: BaseException) -> str:
+    """An exception as a report says it: its type and what went wrong, without the paths an
+    `OSError` carries (a staging folder's name is this run's, not the reader's)."""
+    if isinstance(exc, OSError) and exc.strerror:
+        said = exc.strerror
+    else:
+        said = (str(exc).strip().splitlines() or [""])[0][:300]
+    return f"{type(exc).__name__}: {said}" if said else type(exc).__name__
+
+
+def report_unwritten(path: Path, exc: BaseException) -> str:
+    """What a run says of a report it could not write, or wrote and could not record."""
+    if isinstance(exc, ReportNotRecorded):
+        return (
+            f"{path} was written, but the folder's ownership record could not be updated "
+            f"({failure_reason(exc.cause)}), so a later run may not take it as this stage's"
+        )
+    return (
+        f"{path.name} could not be written into {path.parent} ({failure_reason(exc)}); "
+        "this output is the run's only report"
+    )
 
 
 class OwnedRecord:
@@ -814,14 +846,43 @@ def read_record(out: Path, names: Sequence[str]) -> OwnedRecord:
 
 
 def write_marker(out: Path, run_id: str) -> None:
-    """Write `MARKER` naming `run_id` and recording nothing yet, unless it is there."""
-    if os.path.lexists(out / MARKER):
-        return
+    """Write `MARKER` naming `run_id` and recording nothing yet, unless it is there.
+
+    Created exclusively (`O_EXCL`), so of two runs that claimed one empty folder only the first
+    writes it; the other finds a marker naming another run and is refused, rather than writing
+    into that run's folder and replacing what it recorded there."""
     make_owned_dir(out, out)
     record = OwnedRecord(out, MARKER)
     record.run_id = run_id
     record.written_by = "litetune tune"
-    record.write()
+    data = json.dumps(record.as_dict(), indent=1).encode("utf-8")
+    try:
+        handle = os.open(out / MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        _refuse_another_run(out, run_id)
+        return
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(out / MARKER)
+        raise
+
+
+def _refuse_another_run(out: Path, run_id: str) -> None:
+    """Nothing when `out`'s marker is `run_id`'s; `OwnedPathError` when it is another run's."""
+    try:
+        found = OwnedRecord.read(out, MARKER).run_id
+    except RecordRefused as exc:
+        raise OwnedPathError(f"{out / MARKER} could not be read ({exc})") from None
+    if found != run_id:
+        raise OwnedPathError(
+            f"{out} was claimed by another run ({found}) after this one found it empty; two "
+            "runs do not write into one folder. Pass a new --output-dir"
+        )
 
 
 def unrecorded(
@@ -913,7 +974,10 @@ def write_report(
             raise OwnedPathError(f"{out} is not this run's, so its report is not written there")
         write_marker(out, run_id)
         write_owned(out, target, text)
-        record_outputs(out, names)
+        try:
+            record_outputs(out, names)
+        except (OSError, RecordRefused, NotOurs) as exc:
+            raise ReportNotRecorded(target, exc) from exc
     else:
         make_owned_dir(target.parent, target.parent)
         write_owned(target.parent, target, text)
@@ -975,3 +1039,14 @@ def claim(
     except (OSError, ValueError, RecordRefused) as exc:
         return None, f"{out} could not be read ({type(exc).__name__}: {exc})"
     return uuid.uuid4().hex, None
+
+
+def install_report(folder: OwnedFolder, name: str, text: str) -> None:
+    """`text` as `name` in `folder`: staged, installed, and recorded. A failure after the
+    install is `ReportNotRecorded`, so the caller does not say a written report was lost."""
+    (folder.stage() / name).write_text(text, encoding="utf-8")
+    folder.install([name])
+    try:
+        folder.record_files(folder.actual())
+    except (OSError, RecordRefused, NotOurs) as exc:
+        raise ReportNotRecorded(folder.root / name, exc) from exc

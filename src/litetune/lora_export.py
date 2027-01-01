@@ -2463,7 +2463,8 @@ def convert_adapter(
         )
         written = lora_adapter.write_adapter(spec, env=env, auto_provision=False, events=events)
         if not written.written:
-            checks.add(Check.failed(ADAPTER_CHECK, written.reason or "not written"))
+            fail = Check.unchecked if written.unchecked else Check.failed
+            checks.add(fail(ADAPTER_CHECK, written.reason or "not written"))
             return result
         problems = lora.check_adapter_file(lora.read_adapter(staging), base)
         if problems:
@@ -2777,7 +2778,8 @@ def bundle_adapter(
     try:
         written = lora_adapter.write_adapter(spec, env=env, auto_provision=False, events=events)
         if not written.written:
-            checks.add(Check.failed(check_name, written.reason or "not written"))
+            fail = Check.unchecked if written.unchecked else Check.failed
+            checks.add(fail(check_name, written.reason or "not written"))
             return result, status
         before = tensors_sha256(Path(lora_file), adapter)
         copy = lora.read_adapter(staging)

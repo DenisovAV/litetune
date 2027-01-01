@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import test_lora_bundle as lora_bundle
+import test_lora_orchestration as orchestration
 from test_embedding_tune import _argv, dispatched, split
 from test_stt import prepare as stt_split
 from test_stt import toolchain, trained
@@ -24,8 +26,8 @@ from test_vla_cli import _split as vla_split
 from litetune import (
     cli,
     envs,
-    lora,
     lora_adapter,
+    lora_export,
     owned,
     stt_dataset,
     stt_prepare,
@@ -128,7 +130,8 @@ def test_a_speech_prepare_report_that_cannot_be_written_is_could_not_check(tmp_p
     )
     assert result.outcome is Outcome.UNCHECKED
     check = next(c for c in result.checks.checks if c.name == stt_prepare.REPORT_CHECK)
-    assert "prepare.json could not be written (OSError: disk full)" in check.detail
+    assert "prepare.json could not be written into " in check.detail
+    assert "(OSError: disk full); this output is the run's only report" in check.detail
     assert result.report_path is None
     assert any(stt_prepare.REPORT_CHECK in line for line in stt_prepare.summarise(result))
 
@@ -153,11 +156,86 @@ def test_a_speech_tune_report_that_cannot_be_written_is_could_not_check(
     result = stt_run(tmp_path)
     assert result.outcome is Outcome.UNCHECKED
     check = next(c for c in result.checks.checks if c.name == stt_tune.REPORT_CHECK)
-    assert "tune.json could not be written (OSError: disk full)" in check.detail
+    assert "tune.json could not be written into " in check.detail
+    assert "(OSError: disk full); this output is the run's only report" in check.detail
     # The checkpoint it trained is still there, and said to be.
     trained_check = next(c for c in result.checks.checks if c.name == stt_tune.CHECKPOINT_CHECK)
     assert trained_check.outcome is Outcome.PASSED
     assert not (tmp_path / "tune" / "tune.json").exists()
+
+
+@pytest.mark.parametrize("raised", [RuntimeError, KeyboardInterrupt])
+def test_a_speech_tune_that_raises_part_way_leaves_a_report_that_says_so(
+    toolchain, tmp_path, monkeypatch, raised
+):
+    toolchain.answer = trained
+    assert stt_split(tmp_path).outcome is Outcome.PASSED
+
+    def boom(environ: Any) -> Any:
+        raise raised("the device probe broke\nwith hf_abcdefgh12345678 in its second line")
+
+    monkeypatch.setattr(stt_tune.devices, "device_setting", boom)
+    with pytest.raises(raised):
+        stt_run(tmp_path)
+    report = _strict((tmp_path / "tune" / "tune.json").read_text(encoding="utf-8"))
+    assert report["outcome"] == Outcome.UNCHECKED.value, report["outcome"]
+    (stopped,) = [c for c in report["checks"] if c["name"] == stt_tune.RUN_CHECK]
+    assert stopped["outcome"] == Outcome.UNCHECKED.value
+    assert f"({raised.__name__}: the device probe broke)" in stopped["detail"]
+    assert "hf_abcdefgh" not in json.dumps(report)
+
+
+def _refuse_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    def record_files(self: owned.OwnedFolder, files: Any) -> None:
+        raise OSError(28, "No space left on device", str(self.root / ".staging-abc" / "x"))
+
+    monkeypatch.setattr(owned.OwnedFolder, "record_files", record_files)
+
+
+def test_a_speech_prepare_report_written_but_not_recorded_says_it_was_written(
+    tmp_path, monkeypatch, caplog
+):
+    _refuse_record(monkeypatch)
+    with caplog.at_level("INFO"):
+        result = stt_split(tmp_path)
+    assert result.outcome is Outcome.UNCHECKED
+    check = next(c for c in result.checks.checks if c.name == stt_prepare.REPORT_CHECK)
+    assert "prepare.json was written, but the folder's ownership record" in check.detail
+    assert "(OSError: No space left on device)" in check.detail
+    assert "only report" not in check.detail and ".staging-" not in check.detail
+    # Said in a line at the default level; the traceback only at debug.
+    assert [r for r in caplog.records if r.exc_info] == []
+    assert (tmp_path / "prep" / "prepare.json").is_file()
+
+
+def test_a_speech_tune_report_written_but_not_recorded_says_it_was_written(
+    toolchain, tmp_path, monkeypatch, caplog
+):
+    toolchain.answer = trained
+    assert stt_split(tmp_path).outcome is Outcome.PASSED
+    _refuse_record(monkeypatch)
+    with caplog.at_level("INFO"):
+        result = stt_run(tmp_path)
+    check = next(c for c in result.checks.checks if c.name == stt_tune.REPORT_CHECK)
+    assert "tune.json was written, but the folder's ownership record" in check.detail
+    assert ".staging-" not in check.detail
+    assert [r for r in caplog.records if r.exc_info] == []
+
+
+def test_a_report_write_failure_logs_no_traceback_and_no_staging_path(
+    tmp_path, monkeypatch, caplog
+):
+    def install(self: owned.OwnedFolder, relatives: Any) -> Any:
+        raise OSError(28, "No space left on device", str(self.root / ".staging-abc" / "x"))
+
+    monkeypatch.setattr(owned.OwnedFolder, "install", install)
+    with caplog.at_level("INFO"):
+        result = stt_split(tmp_path)
+    check = next(c for c in result.checks.checks if c.name == stt_prepare.REPORT_CHECK)
+    assert ".staging-" not in check.detail and "(OSError: No space left on device)" in check.detail
+    assert [r for r in caplog.records if r.exc_info] == []
+    assert any(".staging-" not in r.getMessage() and "prepare.json" in r.getMessage()
+               for r in caplog.records if r.levelname == "WARNING")  # fmt: skip
 
 
 def test_a_vla_prepare_report_that_cannot_be_written_is_could_not_check(tmp_path, monkeypatch):
@@ -180,7 +258,8 @@ def test_a_vla_prepare_report_that_cannot_be_written_is_could_not_check(tmp_path
     )
     assert result.outcome is Outcome.UNCHECKED
     check = next(c for c in result.checks.checks if c.name == vla_prepare.REPORT_CHECK)
-    assert "prepare.json could not be written (OSError: disk full)" in check.detail
+    assert "prepare.json could not be written into " in check.detail
+    assert "(OSError: disk full); this output is the run's only report" in check.detail
     assert result.report_path is None
     assert (tmp_path / "out" / "split.json").is_file()
 
@@ -223,6 +302,37 @@ def test_a_vla_tune_whose_report_is_lost_still_prints_its_result(tmp_path, monke
     [said] = printed["limitations"]
     assert said.startswith("tune.json could not be written into") and "disk full" in said
     assert "this output is the run's only report" in err
+
+
+def test_a_vla_tune_report_written_but_not_recorded_says_it_was_written(
+    tmp_path, monkeypatch, capsys
+):
+    limitations: list[str] = []
+    out_dir = tmp_path / "t"
+    fake = SimpleNamespace(
+        outcome=Outcome.PASSED,
+        run_id="faked",
+        request=SimpleNamespace(output_dir=out_dir),
+        limitations=limitations,
+        limitation=limitations.append,
+        as_dict=lambda: {"outcome": "passed", "limitations": limitations},
+    )
+
+    def record_outputs(out: Path, names: Any) -> None:
+        raise OSError(28, "No space left on device", str(out / ".owned.tmp"))
+
+    monkeypatch.setattr(vla_tune, "run_vla_tune", lambda req, events: fake)
+    monkeypatch.setattr(owned, "record_outputs", record_outputs)
+    code = cli.main(
+        ["tune", "--model", "lerobot/smolvla_base", "--data", str(vla_split(tmp_path)),
+         "--output-dir", str(out_dir), "--json"]
+    )  # fmt: skip
+    out, err = capsys.readouterr()
+    assert code == COULD_NOT_CHECK
+    [said] = json.loads(out)["limitations"]
+    assert said.startswith(f"{out_dir / 'tune.json'} was written, but"), said
+    assert "only report" not in said and ".owned.tmp" not in said
+    assert (out_dir / "tune.json").is_file()
 
 
 def test_a_failed_vla_tune_whose_report_is_lost_stays_failed(tmp_path, monkeypatch, capsys):
@@ -275,7 +385,7 @@ def test_every_verify_flag_is_read_by_the_whisper_path_or_named_as_not_applying(
     unread = dests - read
     assert unread <= not_for, f"verify flags a Whisper run neither reads nor refuses: {unread}"
     # And a flag the list names is one it does not read, or the list hides a flag it uses.
-    assert not (not_for & (read - {"json"}) - not_for), not_for & read
+    assert not (not_for & (read - {"json"})), not_for & read
 
 
 def test_every_listed_flag_whose_default_is_not_none_has_that_default_named():
@@ -377,10 +487,15 @@ def _spec() -> dict[str, Any]:
 
 def test_a_towers_environment_that_cannot_be_provisioned_is_a_refusal(tmp_path, monkeypatch):
     def fail(self: envs.StageEnv, events: Any = None, force: bool = False) -> Path:
-        raise RuntimeError("pip could not reach the index")
+        raise RuntimeError(
+            "pip could not reach the index with token=hf_abcdefgh12345678\n"
+            "pip said, at length:\n  ERROR: 403 from the index"
+        )
 
     monkeypatch.setattr(envs.StageEnv, "provision", fail)
-    with pytest.raises(towers.TowersError, match="could not be provisioned: pip could not reach"):
+    with pytest.raises(
+        towers.TowersError, match="could not be provisioned: pip could not reach"
+    ) as got:
         towers._rebuild(
             _spec(),
             _model(tmp_path),
@@ -390,6 +505,8 @@ def test_a_towers_environment_that_cannot_be_provisioned_is_a_refusal(tmp_path, 
             auto_provision=True,
             timeout=10,
         )
+    said = str(got.value)
+    assert "\n" not in said and "hf_abcdefgh" not in said and "pip said" not in said, said
 
 
 def _answers(text: str) -> Any:
@@ -417,6 +534,123 @@ def test_a_towers_report_that_does_not_read_is_a_refusal(tmp_path, monkeypatch, 
     assert not (tmp_path / "out.litertlm").exists()
 
 
+def _reports(fields: dict[str, Any], rebuilt_inside: bool = True) -> Any:
+    """A rebuild that writes a bundle and a report of `fields` over a complete drop report."""
+
+    def run(self: envs.StageEnv, args: list[str], **kw: Any) -> subprocess.CompletedProcess:
+        work = Path(args[3]).parent
+        rebuilt = (work if rebuilt_inside else work.parent) / "rebuilt.litertlm"
+        rebuilt.write_bytes(b"rebuilt")
+        report = {
+            "builder": "0.21.0",
+            "sections": [{"section_type": "TFLiteModel"}],
+            "dropped": [{"section_type": "TFLiteModel"}],
+            "rebuilt": str(rebuilt),
+            "reason": None,
+            "min_runtime_version": None,
+            **fields,
+        }
+        Path(args[3]).write_text(json.dumps(report), encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    return run
+
+
+def _drop(tmp_path: Path) -> dict[str, Any]:
+    return towers._rebuild(
+        _spec(),
+        _model(tmp_path),
+        tmp_path / "out.litertlm",
+        env=envs.EXPORT,
+        events=None,
+        auto_provision=False,
+        timeout=10,
+    )
+
+
+def test_a_complete_towers_report_is_published(tmp_path, monkeypatch):
+    # The fake below is a report the checks accept, so each case after it fails on its field.
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
+    monkeypatch.setattr(envs.StageEnv, "run", _reports({}))
+    assert _drop(tmp_path)["builder"] == "0.21.0"
+    assert (tmp_path / "out.litertlm").read_bytes() == b"rebuilt"
+
+
+@pytest.mark.parametrize(
+    ("fields", "said"),
+    [
+        ({"sections": None}, "'sections' is not a list of objects"),
+        ({"sections": ["TFLiteModel"]}, "'sections' is not a list of objects"),
+        ({"dropped": {}}, "'dropped' is not a list of objects"),
+        ({"builder": 21}, "'builder' is not a string"),
+        ({"min_runtime_version": ["1.0"]}, "'min_runtime_version' is not an object"),
+        ({"rebuilt": 7}, "'rebuilt' is not a file in the run's own folder"),
+    ],
+)
+def test_a_towers_report_missing_a_field_it_needs_publishes_nothing(
+    tmp_path, monkeypatch, fields, said
+):
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
+    monkeypatch.setattr(envs.StageEnv, "run", _reports(fields))
+    with pytest.raises(towers.TowersError, match=f"cannot be used: .*{said}"):
+        _drop(tmp_path)
+    assert not (tmp_path / "out.litertlm").exists()
+
+
+def test_a_towers_report_naming_a_file_outside_its_folder_publishes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
+    monkeypatch.setattr(envs.StageEnv, "run", _reports({}, rebuilt_inside=False))
+    with pytest.raises(towers.TowersError, match="not a file in the run's own folder"):
+        _drop(tmp_path)
+    assert not (tmp_path / "out.litertlm").exists()
+
+
+@pytest.mark.parametrize(
+    ("fields", "said"),
+    [
+        ({}, "'added' is not a list of objects"),
+        ({"added": [], "metadata_changes": "x"}, "'metadata_changes' is not a list of strings"),
+        ({"added": [], "metadata_changes": [], "metadata_source": "x"}, "'metadata_source'"),
+        (
+            {"added": [], "metadata_changes": [], "metadata_source": "bundle",
+             "metadata_raw_differs": "no"},
+            "'metadata_raw_differs' is not a boolean",
+        ),
+        (
+            {"added": [], "metadata_changes": [], "metadata_source": "bundle",
+             "tokens_checked": True},
+            "'tokens_checked' is not a count",
+        ),
+        (
+            {"added": [], "metadata_changes": [], "metadata_source": "bundle",
+             "embedding_width": "8"},
+            "'embedding_width' is not a count",
+        ),
+    ],
+)  # fmt: skip
+def test_an_add_report_missing_a_field_it_needs_is_named(fields, said, tmp_path):
+    work = tmp_path
+    rebuilt = work / "r.litertlm"
+    report = {
+        "builder": "0.21.0",
+        "sections": [],
+        "rebuilt": str(rebuilt),
+        "min_runtime_version": None,
+        **fields,
+    }
+    assert said in (towers._report_problem(report, "add", work) or "")
+    complete = {
+        **report,
+        "added": [],
+        "metadata_changes": [],
+        "metadata_source": "donor",
+        "metadata_raw_differs": None,
+        "tokens_checked": 3,
+        "embedding_width": None,
+    }
+    assert towers._report_problem(complete, "add", work) is None
+
+
 def test_a_towers_refusal_exits_as_the_crash_it_replaces(tmp_path, monkeypatch, capsys):
     def fail(*args: Any, **kw: Any) -> Any:
         raise towers.TowersError("the rebuild script's report result.json could not be read")
@@ -429,13 +663,164 @@ def test_a_towers_refusal_exits_as_the_crash_it_replaces(tmp_path, monkeypatch, 
     assert "could not be read" in err and "Traceback" not in err
 
 
-def test_an_adapter_report_that_does_not_read_is_a_refusal(tmp_path, monkeypatch):
-    monkeypatch.setattr(envs.StageEnv, "run", _answers("{not json"))
-    with pytest.raises(lora.LoraError, match="report result.json could not be read"):
-        lora_adapter.write_adapter(
-            {"output": str(tmp_path / "a.tflite")}, env=envs.EXPORT, auto_provision=False
-        )
+def _adapter_report_replaced_by(base: type, text: str) -> Any:
+    """`base` (an env running the real scripts), with the adapter script's report replaced."""
+
+    class Env(base):
+        def run(self, argv, timeout=None, env=None):
+            done = super().run(argv, timeout, env)
+            if Path(argv[1]).read_text(encoding="utf-8") == lora_adapter.ADAPTER_SCRIPT:
+                Path(argv[3]).write_text(text, encoding="utf-8")
+            return done
+
+    return Env
 
 
-def test_the_adapter_refusal_is_one_the_command_line_prints_as_a_line():
-    assert issubclass(lora.LoraError, cli.REFUSALS)
+# What the script's report can be, once it is not the script's: each is "could not check".
+BAD_ADAPTER_REPORTS = [
+    pytest.param("{not json", "could not be read (JSONDecodeError)", id="not-json"),
+    pytest.param("[1, 2]", "a JSON list, not an object", id="a-list"),
+    pytest.param('{"bytes": 3, "tensors_sha256": "' + "a" * 64 + '"}', "no 'sha256'", id="no-sha"),
+    pytest.param(
+        json.dumps({"sha256": "a" * 64, "tensors_sha256": "a" * 64, "bytes": "3"}),
+        "'bytes' is a str, not a int",
+        id="bytes-a-string",
+    ),
+    pytest.param(
+        json.dumps({"sha256": "a" * 64, "tensors_sha256": "a" * 64, "bytes": True}),
+        "'bytes' is a bool",
+        id="bytes-a-bool",
+    ),
+    pytest.param(
+        json.dumps({"sha256": "../x", "tensors_sha256": "a" * 64, "bytes": 3}),
+        "'sha256' is not a SHA-256 hex digest",
+        id="sha-a-path",
+    ),
+    pytest.param(
+        json.dumps({"sha256": "a" * 64, "tensors_sha256": "a" * 64, "bytes": -1}),
+        "'bytes' is negative",
+        id="bytes-negative",
+    ),
+]
+
+
+@pytest.mark.parametrize(("text", "said"), BAD_ADAPTER_REPORTS)
+def test_an_adapter_convert_whose_report_is_not_the_script_s_exits_could_not_check(
+    tmp_path, text, said
+):
+    adapter_dir = orchestration.tuned(tmp_path)
+    base_artifact = tmp_path / "base.litertlm"
+    base_artifact.write_bytes(b"a slotted base")
+    Env = _adapter_report_replaced_by(orchestration.ConvertEnv, text)
+    out = tmp_path / "adapters"
+
+    result = lora_export.convert_adapter(
+        adapter_dir,
+        base_artifact,
+        out,
+        env=Env({base_artifact: [orchestration.make_base()]}),
+        auto_provision=False,
+    )
+
+    assert cli.OUTCOME_EXIT_CODES[result.checks.outcome] == COULD_NOT_CHECK == 4
+    (check,) = result.checks.checks
+    assert said in check.detail and "Traceback" not in check.detail
+    assert result.artifact is None
+    assert not out.exists() or list(out.iterdir()) == []
+
+
+@pytest.mark.parametrize(("text", "said"), BAD_ADAPTER_REPORTS)
+def test_an_adapter_bundle_whose_report_is_not_the_script_s_exits_could_not_check(
+    tmp_path, text, said
+):
+    lora_file, base_artifact, manifest = lora_bundle.measured(tmp_path)
+    Env = _adapter_report_replaced_by(lora_bundle.HostEnv, text)
+    out = tmp_path / "out"
+
+    result, _ = lora_bundle.bundle(base_artifact, lora_file, manifest, out, Env())
+
+    assert cli.OUTCOME_EXIT_CODES[result.checks.outcome] == COULD_NOT_CHECK == 4
+    (check,) = result.checks.checks
+    assert said in check.detail and "Traceback" not in check.detail
+    assert result.artifact is None
+    assert not out.exists() or list(out.iterdir()) == []
+
+
+def test_an_adapter_script_that_fails_is_still_a_failed_check(tmp_path):
+    # Only an unreadable report is "could not check": a script that exits non-zero failed.
+    class Fails(lora_bundle.HostEnv):
+        def run(self, argv, timeout=None, env=None):
+            return subprocess.CompletedProcess(argv, 1, "", "boom\n")
+
+    lora_file, base_artifact, manifest = lora_bundle.measured(tmp_path)
+    result, _ = lora_bundle.bundle(base_artifact, lora_file, manifest, tmp_path / "out", Fails())
+    assert result.checks.outcome is Outcome.FAILED
+
+
+# --------------------------------------------------------------------------------------------
+# Every `_tail` masks what it shows
+# --------------------------------------------------------------------------------------------
+
+_SECRET = "hf_abcdefgh12345678"
+
+
+def _modules_with_a_tail() -> list[Any]:
+    import importlib
+    import pkgutil
+
+    import litetune
+
+    found = []
+    for info in pkgutil.iter_modules(litetune.__path__):
+        path = Path(litetune.__path__[0]) / f"{info.name}.py"
+        if path.is_file() and "def _tail(" in path.read_text(encoding="utf-8"):
+            found.append(importlib.import_module(f"litetune.{info.name}"))
+    return found
+
+
+def test_the_modules_with_a_tail_are_found():
+    names = {m.__name__.rsplit(".", 1)[1] for m in _modules_with_a_tail()}
+    assert {"tune", "export", "container", "vla_verify", "npu_qualcomm"} <= names, names
+
+
+@pytest.mark.parametrize("module", _modules_with_a_tail(), ids=lambda m: m.__name__)
+def test_every_tail_of_a_child_s_output_masks_a_token(module):
+    said = f"Traceback\n  loading with token {_SECRET}\nOSError: 401 with {_SECRET}"
+    if module.__name__ == "litetune.container":
+        shown = module._tail(subprocess.CompletedProcess([], 1, "", said), 60)
+    else:
+        shown = module._tail(said, 60)
+    assert _SECRET not in shown and "abcdefgh" not in shown, shown
+    assert "401" in shown
+
+
+def test_a_tail_is_masked_before_it_is_cut():
+    # Cut first, and the name of the value is gone: only the value is left to show.
+    said = "x" * 50 + "\nAuthorization: Bearer " + "a1" * 20
+    assert "a1a1" not in envs.masked_tail(said, 30)
+
+
+# --------------------------------------------------------------------------------------------
+# Two runs that claimed one empty folder
+# --------------------------------------------------------------------------------------------
+
+
+def test_the_second_of_two_runs_that_claimed_one_empty_folder_is_refused(tmp_path):
+    out = tmp_path / "t"
+    first, second = owned.claim(out, ["tune.json"]), owned.claim(out, ["tune.json"])
+    assert first[1] is None and second[1] is None and first[0] != second[0]
+    owned.write_marker(out, first[0])
+    with pytest.raises(owned.OwnedPathError, match=f"claimed by another run \\({first[0]}\\)"):
+        owned.write_marker(out, second[0])
+    # The first run writes its marker again as before, and it still names the first run.
+    owned.write_marker(out, first[0])
+    assert owned.read_record(out, ["tune.json"]).run_id == first[0]
+
+
+def test_a_marker_that_is_a_link_is_refused_not_passed(tmp_path):
+    out = tmp_path / "t"
+    out.mkdir()
+    (tmp_path / "elsewhere").write_text("{}", encoding="utf-8")
+    (out / owned.MARKER).symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(owned.OwnedPathError, match="could not be read"):
+        owned.write_marker(out, "run")

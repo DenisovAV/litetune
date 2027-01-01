@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -259,12 +260,40 @@ if __name__ == "__main__":
 
 @dataclass(frozen=True)
 class AdapterWrite:
-    """What writing an adapter file did. `reason` is set exactly when nothing was written."""
+    """What writing an adapter file did. `reason` is set exactly when nothing was written.
+
+    `unchecked` says the script ran but its report could not be read, so nothing is known
+    about the file: a harness failure ("could not check"), not a failed check.
+    """
 
     path: Path
     written: bool
     reason: str | None
     report: dict[str, Any]
+    unchecked: bool = False
+
+
+# The fields `lora_export` reads from the script's report, with their types.
+REPORT_FIELDS: dict[str, type] = {"sha256": str, "tensors_sha256": str, "bytes": int}
+
+
+def report_problem(report: object) -> str | None:
+    """Why the script's report cannot be used, or None. Checked before anything is published."""
+    if not isinstance(report, dict):
+        return f"it is a JSON {type(report).__name__}, not an object"
+    for field, kind in REPORT_FIELDS.items():
+        value = report.get(field)
+        if value is None:
+            return f"it has no {field!r}"
+        # bool is an int to isinstance, and a byte count of True is not one.
+        if isinstance(value, bool) or not isinstance(value, kind):
+            return f"its {field!r} is a {type(value).__name__}, not a {kind.__name__}"
+    for field in ("sha256", "tensors_sha256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", report[field]):
+            return f"its {field!r} is not a SHA-256 hex digest"
+    if report["bytes"] < 0:
+        return "its 'bytes' is negative"
+    return None
 
 
 def adapter_spec(
@@ -323,9 +352,12 @@ def write_adapter(
         try:
             env.provision(events=events)
         except Exception as exc:  # noqa: BLE001 - reported as the reason
-            logger.exception("could not provision environment %r", env.name)
+            logger.debug("could not provision environment %r", env.name, exc_info=exc)
             return AdapterWrite(
-                output, False, f"the {env.name} environment could not be provisioned: {exc}", {}
+                output,
+                False,
+                f"the {env.name} environment could not be provisioned: {envs.one_line(exc)}",
+                {},
             )
     with tempfile.TemporaryDirectory(prefix=".lora-adapter-", dir=output.parent) as tmp:
         work = Path(tmp)
@@ -342,7 +374,7 @@ def write_adapter(
                 output, False, f"the adapter script could not be started: {exc}", {}
             )
         if proc.returncode != 0 or not result.is_file():
-            tail = (proc.stderr or "").strip()[-STDERR_TAIL_CHARS:]
+            tail = envs.masked_tail(proc.stderr, STDERR_TAIL_CHARS)
             last = tail.splitlines()[-1] if tail else "no stderr"
             return AdapterWrite(
                 output, False, f"the adapter script exited {proc.returncode}: {last}", {}
@@ -350,8 +382,22 @@ def write_adapter(
         try:
             report = json.loads(result.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError) as exc:
-            # A refusal, which exits as the traceback it replaces did, with the reason in a line.
-            raise lora.LoraError(
-                f"the adapter script's report {result.name} could not be read: {exc}"
-            ) from exc
+            logger.debug("adapter report unreadable", exc_info=True)
+            return AdapterWrite(
+                output,
+                False,
+                f"the adapter script's report {result.name} could not be read "
+                f"({type(exc).__name__})",
+                {},
+                unchecked=True,
+            )
+        problem = report_problem(report)
+        if problem is not None:
+            return AdapterWrite(
+                output,
+                False,
+                f"the adapter script's report {result.name} cannot be used: {problem}",
+                {},
+                unchecked=True,
+            )
     return AdapterWrite(output, True, None, report)

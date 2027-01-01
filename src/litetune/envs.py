@@ -159,6 +159,33 @@ def _masked(text: str) -> str:
     return _CREDENTIAL_IN_TEXT.sub(_mask_credential, text)
 
 
+# How much of the end of a child's output `masked_tail` masks: a build's output runs to megabytes.
+TAIL_WINDOW = 64 * 1024
+
+
+def masked_tail(text: str | bytes | None, limit: int) -> str:
+    """The end of what a child said, credentials masked (`_masked`) before it is cut to
+    `limit`: a cut could part a value from its name. Only its last `TAIL_WINDOW` characters
+    are masked, from a line's start, because masking goes by lines."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    said = (text or "").strip()
+    if len(said) > TAIL_WINDOW:
+        said = said[-TAIL_WINDOW:]
+        if "\n" not in said:
+            # One line longer than the window: where its credential's name was is cut away.
+            return f"one line of {TAIL_WINDOW} characters or more, not shown"
+        said = said.split("\n", 1)[1]
+    return _masked(said).strip()[-limit:]
+
+
+def one_line(exc: BaseException, width: int = 300) -> str:
+    """An exception as one line of a message: its first line, masked (`_masked`), at most
+    `width` characters, or its type when it says nothing."""
+    first = (str(exc).strip().splitlines() or [""])[0]
+    return _masked(first)[:width] or type(exc).__name__
+
+
 def _build_errors(said: str, limit: int = 10, width: int = 300) -> list[str]:
     """The `ERROR:` lines a build printed (`said`, masked already: `_masked`), each once, in
     order, at most `width` characters. pip `-v` indents a build's output, and only it:

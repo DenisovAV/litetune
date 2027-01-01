@@ -2452,7 +2452,7 @@ def _run(
             ),
         )
     elif proc.returncode != 0 and stage == "wrapper":
-        why = result.script.get("failed") or _tail(stderr) or "no stderr"
+        why = _tail(str(result.script.get("failed") or stderr)) or "no stderr"
         _add(
             result, events, Check.failed(WRAPPER_CHECK, why, observed=result.script.get("wrapper"))
         )

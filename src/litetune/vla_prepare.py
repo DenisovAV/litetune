@@ -29,7 +29,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
-from litetune import envs
+from litetune import envs, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -474,9 +474,7 @@ def _install(folder: OwnedFolder, name: str, text: str) -> None:
     the earlier run's file only when the folder's record says that file is this stage's
     (`OwnedFolder.install`, never through a link), and recorded."""
     try:
-        (folder.stage() / name).write_text(text, encoding="utf-8")
-        folder.install([name])
-        folder.record_files(folder.actual())
+        owned.install_report(folder, name, text)
     finally:
         _discard_staging(folder)
 
@@ -503,18 +501,12 @@ def _write_report(result: VlaPrepareResult, events: EventStream) -> None:
     try:
         _install(folder, REPORT_NAME, json.dumps(result.as_dict(), indent=2))
     except (OSError, RecordRefused, NotOurs) as exc:
-        logger.exception("could not write %s", path)
         # Said in the result the command prints, as a check that did not run, so the command
         # does not exit 0 on a run whose record is lost.
-        _add(
-            result,
-            events,
-            Check.unchecked(
-                REPORT_CHECK,
-                f"{path} could not be written ({type(exc).__name__}: {exc}); this output is "
-                "the run's only report",
-            ),
-        )
+        said = owned.report_unwritten(path, exc)
+        logger.warning("%s", said)
+        logger.debug("the report's write failed", exc_info=exc)
+        _add(result, events, Check.unchecked(REPORT_CHECK, said))
         return
     result.report_path = path
     events.artifact(str(path), name=REPORT_NAME)

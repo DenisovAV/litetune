@@ -17,13 +17,6 @@ Newest first. Full notes for each release are on
 - A block-32 int4 asked for by its own name on a robot policy passes saying it is rounded to nearest (#268).
 - `convert litertlm --help` says where each robot policy's int4 takes its split from (#268).
 - A robot `convert` report on Windows leaves out a whole local path also where a reason joins it with `/` or writes it JSON-escaped, where it kept the part below the home folder (#268).
-- `prepare` of speech rows refuses a `--heldout-size` below 1 and a `--heldout-fraction` outside 0 to 1, NaN included, in the words text and robot `prepare` use, where it held out one clip or stopped with a traceback (#TBD).
-- `prepare` and `tune` of a Whisper and `prepare` of a robot dataset say in their printed result when their report could not be written, and exit "could not check", where they exited 0 without one (#TBD).
-- `tune` of a robot policy or an embedding model still prints its result when `tune.json` could not be written, names the loss and exits "could not check", where it printed nothing (#TBD).
-- `verify` of a Whisper names `--engine-rows` among the flags that do not apply to it (#TBD).
-- A LoRA adapter's `convert` and `bundle` exit with an error when their result could not be printed, as every other command does (#TBD).
-- `litetune env` names the folder of the NPU robot host environment by its stage (#TBD).
-- `towers` says why in one line when its environment could not be provisioned or its script's report does not read, and so does a LoRA adapter's `convert` when the adapter script's report does not read, where both printed a traceback (#TBD).
 - Run `tune`, an int4 `convert` whose calibration rows carry pictures, and `verify` again on a split whose pictures carry an EXIF Orientation other than 1: all three now turn such a picture upright as LiteRT-LM does, where they read it as stored, and `verify` hands an ONNX folder an upright copy, as an onnxruntime-genai app should before `og.Images.open` (#265).
 - Convert a Whisper again for its `.litertlm`: `convert litertlm` now writes `<precision>/model.litertlm`, the two-signature LiteRT graph with its speech-to-text metadata and tokenizer, where it wrote a bare `model.tflite` (#264).
 - `convert tflite` writes a Whisper's graph as a bare `<precision>/model.tflite`, and `verify` measures that folder or file (#264).
@@ -48,6 +41,18 @@ Newest first. Full notes for each release are on
 - `tune` takes `--epochs`, `--learning-rate`, `--batch-size`, `--seed` and `--max-seq-length` for an embedding model, and `--lora-dropout` for a Whisper, where it refused them; without them a run trains exactly as before (#259).
 - `tune` takes `--micro-batch-size` for a VLA policy and a Whisper, `--dtype` for GR00T and π0.5 (and `--dtype float32` for a Whisper), where it refused them, and says why it refuses `--max-seq-length` and `--lora-dropout` on a VLA split and `--max-seq-length` on a speech split (#259).
 - `tune` on an embedding model, a VLA split or a speech split refuses a flag it does not read when it is given as 0, such as `--lora-rank 0`, where it took the run without it (#259).
+- `prepare` of speech rows refuses a `--heldout-size` below 1 and a `--heldout-fraction` outside 0 to 1, NaN included, in the words text and robot `prepare` use, where it held out one clip or stopped with a traceback (#TBD).
+- `prepare` and `tune` of a Whisper and `prepare` of a robot dataset say in their printed result when their report could not be written, and exit "could not check", where they exited 0 without one (#TBD).
+- `tune` of a robot policy or an embedding model still prints its result when `tune.json` could not be written, names the loss and exits "could not check", where it printed nothing (#TBD).
+- `verify` of a Whisper names `--engine-rows` among the flags that do not apply to it (#TBD).
+- A LoRA adapter's `convert` and `bundle` exit with an error when their result could not be printed, as every other command does (#TBD).
+- `litetune env` names the folder of the NPU robot host environment by its stage (#TBD).
+- `towers` says why in one line when its environment could not be provisioned or its script's report does not read or lacks a field it needs, and publishes nothing then, where it printed a traceback, sometimes after publishing (#TBD).
+- A LoRA adapter's `convert` and `bundle` exit "could not check" when the adapter script's report does not read or lacks a field they need, where they printed a traceback or installed the file first (#TBD).
+- A Whisper `tune` that stops part-way writes `tune.json` as "could not check", with the reason, where it kept the checks that had passed (#TBD).
+- A reason a Whisper stage, `towers` or a LoRA adapter write quotes from what a child process said has its tokens and credentials masked before it is cut, as the container steps did (#TBD).
+- A report written but not recorded as the stage's is named as written, and a report that could not be written is named with the error alone, without a temporary path or a traceback (#TBD).
+- A second `tune` started into an empty output directory another run has just claimed is refused, where the two wrote into one folder (#TBD).
 ## 0.13.3 — 2026-12-29
 - π0.5 policies such as `lerobot/pi05_libero_finetuned_v044`: `tune` with LoRA; `convert litertlm` and `convert onnx` in fp32, fp16, int8 and int4; `verify` offline on the CPU and the GPU, and in LIBERO (#255).
 - Convert a `webgpu-fp16` or `webgpu-int8` folder again: `convert onnx` now has WebGPU add up their MatMuls in float32 (`enableMatmulFp32Accumulation`) (#253).

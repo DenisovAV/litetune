@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import devices, envs, jsonfile, stt_dataset
+from litetune import devices, envs, jsonfile, owned, stt_dataset
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
@@ -89,6 +89,8 @@ MODEL_CHECK: Final = "base Whisper checkpoint"
 ROWS_CHECK: Final = "transcripts fit the decoder"
 CHECKPOINT_CHECK: Final = "merged checkpoint written"
 REPORT_CHECK: Final = "tune.json written"
+# The check a run that raised part-way records, so its tune.json does not read as passed.
+RUN_CHECK: Final = "stt tune finished"
 
 REFUSED_EXIT: Final = 3
 
@@ -624,6 +626,11 @@ def run_stt_tune(request: SttTuneRequest, events: EventStream | None = None) -> 
     events.stage_started("train", model=request.model, direction=stt_dataset.DIRECTION)
     try:
         _run(request, events, result, split, folder)
+    except BaseException as exc:
+        # The report the `finally` writes says so: without this it would carry the checks that
+        # had passed so far, and a run that stopped half-way would read as passed.
+        _add(result, events, Check.unchecked(RUN_CHECK, _stopped(exc)))
+        raise
     finally:
         _write_report(result, events, folder)
         try:
@@ -634,23 +641,24 @@ def run_stt_tune(request: SttTuneRequest, events: EventStream | None = None) -> 
     return result
 
 
+def _stopped(exc: BaseException) -> str:
+    """Why the run stopped, in a line: the exception's type and the end of its first line."""
+    first = (str(exc).strip().splitlines() or [""])[0]
+    said = _tail(first, 300)
+    return f"the run stopped before it finished ({type(exc).__name__}{': ' + said if said else ''})"
+
+
 def _write_report(result: SttTuneResult, events: EventStream, folder: OwnedFolder) -> None:
     try:
-        staging = folder.stage()
-        (staging / REPORT_NAME).write_text(
-            json.dumps(jsonfile.finite(result.as_dict()), indent=2), encoding="utf-8"
-        )
-        folder.install([REPORT_NAME])
-        folder.record_files(folder.actual())
+        text = json.dumps(jsonfile.finite(result.as_dict()), indent=2)
+        owned.install_report(folder, REPORT_NAME, text)
     except (OSError, ValueError, RecordRefused, NotOurs, InstallError) as exc:
-        logger.exception("could not write %s", folder.root / REPORT_NAME)
         # Said in the result the command prints, as a check that did not run, so the command
         # does not exit 0 on a run whose record is lost.
-        check = Check.unchecked(
-            REPORT_CHECK,
-            f"{folder.root / REPORT_NAME} could not be written ({type(exc).__name__}: {exc}); "
-            "this output is the run's only report",
-        )
+        said = owned.report_unwritten(folder.root / REPORT_NAME, exc)
+        logger.warning("%s", said)
+        logger.debug("the report's write failed", exc_info=exc)
+        check = Check.unchecked(REPORT_CHECK, said)
         result.checks.add(check)
         events.check(check)
         return
@@ -859,7 +867,7 @@ def _run(
             ),
         )
     elif proc.returncode != 0:
-        why = result.script.get("failed") or _tail(stderr) or "no stderr"
+        why = _tail(str(result.script.get("failed") or stderr)) or "no stderr"
         _add(
             result,
             events,

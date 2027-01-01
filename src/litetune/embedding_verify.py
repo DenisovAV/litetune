@@ -1732,7 +1732,7 @@ class ScriptRun:
 
 
 def _tail(text: str | None, limit: int = 2000) -> str:
-    return (text or "").strip()[-limit:]
+    return envs.masked_tail(text, limit)
 
 
 # What a helper script litetune writes and runs by path must not be named: the
