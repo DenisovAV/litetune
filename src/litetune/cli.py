@@ -2815,10 +2815,7 @@ def _write_tune_report(
     try:
         events.artifact(str(write(result)), name="tune.json")
     except (OSError, ValueError) as exc:
-        path = exc.path if isinstance(exc, owned.ReportNotRecorded) else None
-        unwritten = owned.report_unwritten(
-            path or Path(result.request.output_dir) / "tune.json", exc
-        )
+        unwritten = owned.report_unwritten(Path(result.request.output_dir) / "tune.json", exc)
         logger.warning("%s", unwritten)
         logger.debug("the report's write failed", exc_info=exc)
         result.limitation(unwritten)

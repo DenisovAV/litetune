@@ -164,6 +164,12 @@ def test_a_speech_tune_report_that_cannot_be_written_is_could_not_check(
     assert not (tmp_path / "tune" / "tune.json").exists()
 
 
+def test_the_reason_a_speech_tune_stopped_is_masked():
+    said = stt_tune._stopped(OSError("401 for token hf_abcdefgh12345678\nmore"))
+    assert said.startswith("the run stopped before it finished (OSError: 401 for token ")
+    assert "abcdefgh" not in said and "more" not in said
+
+
 @pytest.mark.parametrize("raised", [RuntimeError, KeyboardInterrupt])
 def test_a_speech_tune_that_raises_part_way_leaves_a_report_that_says_so(
     toolchain, tmp_path, monkeypatch, raised
