@@ -267,8 +267,10 @@ class Contract:
                     f"contract records {section.get('schema_sha256')}"
                 )
             # Compared as text: the order of `properties` is the order of the answer.
-            if "app_schema" in section and json.dumps(section["app_schema"]) != json.dumps(
-                structured.with_app_schema({"schema": schema}).get("app_schema")
+            form = structured.with_app_schema({"schema": schema})
+            if "app_schema" in section and (
+                "app_schema" not in form
+                or json.dumps(section["app_schema"]) != json.dumps(form["app_schema"])
             ):
                 raise ContractError(
                     "contract.structured_output: app_schema is not the form of the schema beside "

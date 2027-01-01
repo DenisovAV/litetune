@@ -75,8 +75,8 @@ well have a field called `name`. Every row gives the same schema: a split is one
 contract, and `prepare` refuses rows that give two. The prompt is yours, as
 for any text task: litetune does not put the schema into it.
 
-- **`prepare`** takes the keywords of a design flutter_edge_ai proposes for
-  structured output (not implemented): `type`, `properties`, `required`,
+- **`prepare`** takes the keywords of flutter_edge_ai's
+  `ResponseFormat.jsonSchema`: `type`, `properties`, `required`,
   `additionalProperties: false`, `items`, `enum`, `const`,
   `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
   annotations `title`, `description` and `examples`, and, litetune's own
@@ -89,7 +89,7 @@ for any text task: litetune does not put the schema into it.
   `properties` lists them, so every row is spelled one way. `tune` records the
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
   give another schema.
-  flutter_edge_ai's `ResponseFormat.jsonSchema` takes the same keywords in a narrower form:
+  `ResponseFormat.jsonSchema` takes them in a narrower form:
   one name as a `type`, given at the root, up to 32 nested subschemas, and integers below
   2^53. Where litetune can spell a row's schema that way, `bundle` writes it beside the schema
   (`app_schema`, below). For any other, such as one with the `type` list `["string", "null"]`
@@ -134,6 +134,8 @@ for any text task: litetune does not put the schema into it.
   text the model was trained and measured with. Where flutter_edge_ai's
   `ResponseFormat.jsonSchema` takes it in another form, without `$schema` and `$comment` for
   one, the contract and the LoRA file have that form too, as `app_schema`: pass it there.
+  A LoRA file's metadata holds 1 MiB. Where a second copy of a long schema does not fit, the
+  file carries `schema` alone, and the report of `bundle --lora-file` says so.
 
 ## Tool calling through the runtime
 

@@ -13,17 +13,15 @@ names.
 hold the model to, so rows that give different schemas are refused rather than
 merged.
 
-**The subset is the one proposed for the application side.** The design for
-structured output in flutter_edge_ai 2.6 (`doc/design/structured-output-2-6.md`,
-section 4.2 "Schema check in core"; a proposal, not implemented, on the branch
-`design/structured-output-2-6`) checks `type`, `properties`, `required`,
-`additionalProperties: false`, `items`, `enum`, `const`,
-`minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
-annotations `title`, `description` and `examples`, and refuses `$ref`,
-`anyOf`, `oneOf`, `allOf`, `pattern` and `format` when a session is opened.
-litetune takes the same keywords, and `$schema` and `$comment` beside them,
-which describe a schema without changing what it accepts; anything else is
-refused with the keyword named. The validator below implements that set and
+**The subset is the application's.** flutter_edge_ai's `ResponseFormat.jsonSchema`
+(2.9.6, lib/src/structured/response_format.dart, `dialect`) takes `type`,
+`properties`, `required`, `additionalProperties: false`, `items`, `enum`,
+`const`, `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and
+the annotations `title`, `description` and `examples`, and a model refuses a
+session for any other keyword, naming it. litetune takes the same keywords, and
+`$schema` and `$comment` beside them, which describe a schema without changing
+what it accepts; anything else is refused with the keyword named. `app_schema`
+writes the form the package takes them in. The validator below implements that set and
 nothing more, which is why litetune does not depend on a general JSON Schema
 library.
 
@@ -75,8 +73,7 @@ SUPPORTED = (
     "title, description, examples, $schema and $comment"
 )
 SUBSET_SOURCE = (
-    "the keyword set proposed for flutter_edge_ai's structured output (design 2.6, section "
-    "4.2), which litetune takes"
+    "the keyword set of flutter_edge_ai's ResponseFormat.jsonSchema, which litetune takes"
 )
 # How deep a value may nest. The validator and the canonical form recurse, and
 # Python's reader takes nesting far deeper than its own recursion limit, so a
@@ -218,8 +215,8 @@ def schema_note(schema: Mapping[str, Any]) -> str | None:
     Said, never refused: the model is trained on the schema as the rows give it.
     """
     if found := _past_double(schema, "$"):
-        # LiteRT-LM 0.21.0, sent a maximum of 401 digits on 2027-01-01: "Failed to create
-        # LLGuidance constraint: number out of range".
+        # LiteRT-LM 0.21.0, sent 10**400 as a maximum, in `examples` or as a title on
+        # 2027-01-01: "Failed to create LLGuidance constraint: number out of range".
         return (
             "LiteRT-LM 0.21.0 holds a reply to a schema whose numbers a double can hold, and "
             f"{found} carries a larger one"
@@ -250,7 +247,10 @@ def with_app_schema(section: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _past_double(schema: Mapping[str, Any], where: str) -> str | None:
-    """Where `schema` first carries a number past a double's range: the key and its path."""
+    """Where `schema` first carries a number past a double's range: the key and its path.
+
+    An annotation counts: the runtime reads the whole schema as JSON.
+    """
     for key, value in schema.items():
         if key == "properties":
             for name, sub in value.items():
@@ -290,10 +290,10 @@ def _app_schema(schema: Mapping[str, Any], where: str, level: int) -> dict[str, 
     if "const" in schema:
         listed = [schema["const"]]
     if "enum" in schema:
-        distinct: list[Any] = []
+        by_text: dict[str, Any] = {}
         for value in schema["enum"]:
-            if not any(same_json(value, other) for other in distinct):
-                distinct.append(value)
+            by_text.setdefault(canonical(value), value)
+        distinct = list(by_text.values())
         if isinstance(schema.get("type"), list):
             # Where none is of the types, no value conforms, and all of them beside one of the
             # types say that too.

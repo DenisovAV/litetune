@@ -8,6 +8,7 @@ drives it, with only the model faked.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import random
@@ -20,9 +21,16 @@ from typing import Any
 
 import pytest
 from conftest import FakeBackend
-from test_lora_bundle import bundle, generative, measured
+from test_lora_bundle import (
+    ProvisionedHostEnv,
+    bundle,
+    bundle_argv,
+    generative,
+    measured,
+    write_manifest,
+)
 
-from litetune import lora, structured, tune
+from litetune import lora, lora_export, structured, tune
 from litetune import verify as verify_module
 from litetune.cli import main
 from litetune.evaluate import DataError, Generation, LiteRtLmBackend, _litertlm_script, load_split
@@ -1026,6 +1034,20 @@ def test_the_contract_adds_the_app_s_form_and_keeps_the_trained_schema(tmp_path,
         Contract.read(contract)
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [SCHEMA, {"type": ["string", "null"]}, {"$comment": "c", **SCHEMA}],
+    ids=["taken as it is", "no form", "another form"],
+)
+def test_a_contract_whose_app_schema_is_null_is_refused(tmp_path, capsys, schema):
+    from litetune.bundle import Contract, ContractError
+
+    contract, _ = _bundled(tmp_path, schema)
+    contract["structured_output"]["app_schema"] = None
+    with pytest.raises(ContractError, match="app_schema is not the form"):
+        Contract.read(contract)
+
+
 def test_a_schema_the_app_takes_as_it_is_leaves_the_section_as_it_was(tmp_path, capsys):
     contract, _ = _bundled(tmp_path, SCHEMA)
     assert contract["structured_output"] == structured.bundle_section(_manifest_for(SCHEMA))
@@ -1105,6 +1127,24 @@ def test_a_lora_copy_says_what_the_app_takes_where_it_has_no_form(tmp_path):
     section, notes = _lora_copy(tmp_path, NULLABLE)
     assert "app_schema" not in section
     assert notes == [NULLABLE_NOTE]
+
+
+def test_bundle_lora_file_prints_what_the_app_takes(tmp_path, monkeypatch, capsys):
+    lora_file, base_artifact, manifest = measured(tmp_path, "passed")
+    manifest = generative(manifest)
+    manifest["scorer"] = {"name": "json-schema"}
+    manifest["structured_output"] = _manifest_for(NULLABLE)["structured_output"]
+    monkeypatch.setattr(
+        "litetune.cli.bundle_adapter",
+        functools.partial(lora_export.bundle_adapter, env=ProvisionedHostEnv()),
+    )
+    argv = bundle_argv(tmp_path, manifest=write_manifest(tmp_path, manifest))
+    argv.remove("--json")
+    argv[argv.index("--lora-file") + 1] = str(lora_file)
+    argv[argv.index("--model") + 1] = str(base_artifact)
+
+    assert main(argv) == 0
+    assert capsys.readouterr().out.splitlines().count(f"  note: {NULLABLE_NOTE}") == 1
 
 
 def test_a_lora_copy_with_no_room_for_the_second_text_is_written_without_it(tmp_path, monkeypatch):
@@ -1223,6 +1263,24 @@ def test_a_schema_is_rewritten_into_the_form_the_application_takes(given, taken)
     before = json.dumps(given)
     assert json.dumps(structured.app_schema(given)) == json.dumps(taken)
     assert json.dumps(given) == before, "the row's own schema is left as it was"
+
+
+def test_a_long_enum_is_read_once_a_value_and_keeps_the_first_of_each(monkeypatch):
+    values = [*range(10_000), 3.0, 1.0, "x"]
+    calls = 0
+    text_of = structured.canonical
+
+    def counted(value):
+        nonlocal calls
+        calls += 1
+        return text_of(value)
+
+    monkeypatch.setattr(structured, "canonical", counted)
+    taken = structured.app_schema(record_of({"enum": values}))
+
+    assert taken["properties"]["a"]["enum"] == [*range(10_000), "x"]
+    assert all(type(v) is int for v in taken["properties"]["a"]["enum"][:-1])
+    assert calls == len(values)
 
 
 def test_only_the_keywords_go_not_names_or_values_spelled_like_them():
@@ -1400,6 +1458,14 @@ def test_a_number_past_a_double_is_trained_on_and_said(tmp_path, capsys):
     contract, report = _bundled(tmp_path / "b", schema)
     assert contract["structured_output"]["schema"] == schema
     assert report["limitations"].count(said) == 1
+
+
+def test_a_number_past_a_double_is_said_in_an_annotation_too():
+    """The runtime reads the whole schema as JSON; the form for the app leaves the key out."""
+    schema = record_of({"type": "integer", "examples": [10**400]})
+    note = structured.schema_note(schema)
+    assert note is not None and "'examples' at $.properties.a carries a larger one" in note
+    assert structured.app_schema(schema) == record_of({"type": "integer"})
 
 
 def test_a_null_target_is_an_answer_not_a_missing_label():
