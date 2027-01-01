@@ -48,20 +48,20 @@ Newest first. Full notes for each release are on
 - A structured-output contract, and a LoRA file's `generation`, gives `app_schema`, the form of its schema flutter_edge_ai's `ResponseFormat.jsonSchema` takes, where that differs (#271).
 - `bundle` prints a decision's Dart call as flutter_edge_ai 2.9.6 takes it, and for one scored on an Engine per option a call that has the model write the option's id; `contract.json` holds it as `decision.dart`, with `create_decider` only where the call is `createDecider` (#270).
 - A decision whose question, option id, description or `none_option` starts or ends with U+FEFF is refused, as Dart trims it off (#270).
-- `prepare` of speech rows refuses a `--heldout-size` below 1 and a `--heldout-fraction` outside 0 to 1, NaN included, in the words text and robot `prepare` use, where it held out one clip or stopped with a traceback (#TBD).
-- `prepare` and `tune` of a Whisper and `prepare` of a robot dataset say in their printed result when their report could not be written, and exit "could not check", where they exited 0 without one (#TBD).
-- `tune` of a robot policy or an embedding model still prints its result when `tune.json` could not be written and names the loss; it exits "could not check", or 1 when training measured a failure, where it printed nothing (#TBD).
-- `verify` of a Whisper names `--engine-rows` among the flags that do not apply to it (#TBD).
-- A LoRA adapter's `convert` and `bundle` with `--json` exit with an error when their result could not be printed, as every other command does (#TBD).
-- `litetune env` names the folder of the NPU robot host environment by its stage (#TBD).
-- `towers` says why in one line when its environment could not be provisioned, or when its script's report does not read, lacks a field it reads, holds one of the wrong type or names a file outside the run's folder, and publishes nothing then, where it printed a traceback, sometimes after publishing (#TBD).
-- A LoRA adapter's `convert` and `bundle` exit "could not check" when the adapter script's report does not read, lacks a field they need, or names a size or sha256 the written file does not have, where they printed a traceback or installed the file first (#TBD).
-- A Whisper `tune` that stops part-way writes `tune.json` as "could not check", with the reason, where it kept the checks that had passed (#TBD).
-- A reason a stage quotes from a child process's output or report has its credentials masked (the value after a credential's name or flag, quoted or not, an authorization header, `Bearer`, `hf_` tokens, passwords in URLs) before it is cut; other text is quoted as it is (#TBD).
-- A report written but not recorded as the stage's is named as written, and a report or file that could not be written is named with the error alone, without a temporary path or a traceback (#TBD).
-- A run into an output directory another running litetune process holds is refused until that process ends, and on a disk that cannot lock one an earlier run already marked is refused; a run that was stopped can be resumed into its folder (#TBD).
-- A Whisper int4 `convert` reads its trained weights from `LITETUNE_CACHE_DIR` also when a block of zeros is stored with a scale of 0, as GPTQ stores it, where it trained them again (#TBD).
-- A stage's Python started with `-c` or `-m` does not import a module from the folder litetune was started in, such as a `torch.py` there, in the library's place (#TBD).
+- `prepare` of speech rows refuses a `--heldout-size` below 1 and a `--heldout-fraction` outside 0 to 1, NaN included, in the words text and robot `prepare` use, where it held out one clip or stopped with a traceback (#273).
+- `prepare` and `tune` of a Whisper and `prepare` of a robot dataset say in their printed result when their report could not be written, and exit "could not check", where they exited 0 without one (#273).
+- `tune` of a robot policy or an embedding model still prints its result when `tune.json` could not be written and names the loss; it exits "could not check", or 1 when training measured a failure, where it printed nothing (#273).
+- `verify` of a Whisper names `--engine-rows` among the flags that do not apply to it (#273).
+- A LoRA adapter's `convert` and `bundle` with `--json` exit with an error when their result could not be printed, as every other command does (#273).
+- `litetune env` names the folder of the NPU robot host environment by its stage (#273).
+- `towers` says why in one line when its environment could not be provisioned, or when its script's report does not read, lacks a field it reads, holds one of the wrong type or names a file outside the run's folder, and publishes nothing then, where it printed a traceback, sometimes after publishing (#273).
+- A LoRA adapter's `convert` and `bundle` exit "could not check" when the adapter script's report does not read, lacks a field they need, or names a size or sha256 the written file does not have, where they printed a traceback or installed the file first (#273).
+- A Whisper `tune` that stops part-way writes `tune.json` as "could not check", with the reason, where it kept the checks that had passed (#273).
+- A reason a stage quotes from a child process's output or report has its credentials masked (the value after a credential's name or flag, quoted or not, an authorization header, `Bearer`, `hf_` tokens, passwords in URLs) before it is cut; other text is quoted as it is (#273).
+- A report written but not recorded as the stage's is named as written, and a report or file that could not be written is named with the error alone, without a temporary path or a traceback (#273).
+- A run into an output directory another running litetune process holds is refused until that process ends, and on a disk that cannot lock one an earlier run already marked is refused; a run that was stopped can be resumed into its folder (#273).
+- A Whisper int4 `convert` reads its trained weights from `LITETUNE_CACHE_DIR` also when a block of zeros is stored with a scale of 0, as GPTQ stores it, where it trained them again (#273).
+- A stage's Python started with `-c` or `-m` does not import a module from the folder litetune was started in, such as a `torch.py` there, in the library's place (#273).
 ## 0.13.3 — 2026-12-29
 - π0.5 policies such as `lerobot/pi05_libero_finetuned_v044`: `tune` with LoRA; `convert litertlm` and `convert onnx` in fp32, fp16, int8 and int4; `verify` offline on the CPU and the GPU, and in LIBERO (#255).
 - Convert a `webgpu-fp16` or `webgpu-int8` folder again: `convert onnx` now has WebGPU add up their MatMuls in float32 (`enableMatmulFp32Accumulation`) (#253).
