@@ -22,7 +22,8 @@ import 'measured_cards.dart';
 /// shortest place there is to quote a verdict, so it quotes none.
 ///
 /// A card carries the model, the scorer and the sample size, and stops there,
-/// besides its family label and its kind ([ModelType]).
+/// besides its family label and what it takes and gives
+/// ([ModelType.takesAndGives]).
 /// It used to carry a third line apiece -- a phone run, a refused base, an
 /// export that needed no flag -- and four cards' worth of those read as
 /// footnotes rather than as one fact each, with nothing shared to compare

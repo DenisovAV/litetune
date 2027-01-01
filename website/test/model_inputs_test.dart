@@ -1,6 +1,6 @@
 // What every card and model page says a model takes and gives -- the model,
 // not what litetune trains it on today -- so that neither the page's
-// "Takes → gives" line nor the kind badge derived from it ([ModelType.of])
+// "takes → gives" line nor the same words on its card ([ModelType.takesAndGives])
 // can say what the checkpoint does not take or leave out what it does.
 //
 // - A language model or an embedding model: Text always; Images where the
@@ -469,7 +469,7 @@ void main() {
     }
   });
 
-  test('a Whisper\'s badge is read from the signatures its file has', () {
+  test('what a Whisper takes is read from the signatures its file has', () {
     final signatures = _whisperSignatures();
     expect(signatures.melBins, 80);
     expect(signatures.encode, startsWith('`encode(args_0 f32[1, 80, 3000])'));
@@ -479,7 +479,7 @@ void main() {
     ]);
   });
 
-  test('GR00T\'s badges are read from the tensors its policy takes', () {
+  test('what GR00T takes is read from the tensors its policy takes', () {
     final tensors = _policyInputs(RobotModels.groot);
     // Images from the vision graph's pixel_values, not from the features the
     // graphs pass between them.
@@ -592,7 +592,7 @@ void main() {
     const v = ModelInput.video;
     expect(ModelType.of([t], ModelOutput.text), ModelType.llm);
     expect(ModelType.of([t, i], ModelOutput.text), ModelType.vlm);
-    // A video is taken through the vision tower: pictures, for the badge.
+    // A video is taken through the vision tower: pictures, for the kind.
     expect(ModelType.of([t, i, v], ModelOutput.text), ModelType.vlm);
     expect(ModelType.of([t, v], ModelOutput.text), ModelType.vlm);
     expect(ModelType.of([t, i, a, v], ModelOutput.text), ModelType.multimodal);
@@ -614,7 +614,7 @@ void main() {
     );
     expect(ModelType.of([t, i, s], ModelOutput.actions), ModelType.vla);
     expect(ModelType.of([t], ModelOutput.speech), ModelType.tts);
-    // Pairings no kind names are refused, not given the nearest badge.
+    // Pairings no kind names are refused, not given the nearest kind.
     for (final (inputs, output) in [
       ([t], ModelOutput.actions),
       ([i, s], ModelOutput.actions),
@@ -633,37 +633,64 @@ void main() {
     }
   });
 
-  test('the kinds are the eight the owner named', () {
+  test('each card\'s words are the ones its page and its card show', () {
+    final words = {
+      for (final run in tabs.values.expand((runs) => runs))
+        run.name: ModelType.takesAndGives(run),
+    };
+    final other = {...words}..removeWhere((_, said) => said == 'Text → text');
+    const video = 'Text, images, video → text';
+    const all = 'Text, images, audio, video → text';
+    const robot = 'Text, images, robot state → actions';
+    expect(other, {
+      'Gemma 4 E2B': all,
+      'Gemma 4 E4B': all,
+      'Nemotron 3.5 Bolt E2B': all,
+      'Nemotron 3.5 Bolt E4B': all,
+      'Gemma 4 31B': video,
+      'Qwen3.5 0.8B': video,
+      'Qwen3.5 2B': video,
+      'Qwen3.5 4B': video,
+      'LFM2.5 VL 450M': 'Text, images → text',
+      'SmolVLM2 500M': video,
+      'InternVL3 1B': video,
+      'EmbeddingGemma 2': 'Text, images, audio, video → vector',
+      'bge-small-en-v1.5': 'Text → vector',
+      'SmolVLA': robot,
+      'GR00T N1.7': robot,
+      'π0.5': robot,
+      'Whisper tiny': 'Audio → text',
+      'Whisper base': 'Audio → text',
+      'Whisper small': 'Audio → text',
+    });
+  });
+
+  test('a card whose inputs and output no kind has says nothing', () {
+    final run = tabs.values.first.first;
     expect(
-      [for (final k in ModelType.values) k.label],
-      [
-        'LLM',
-        'Multimodal',
-        'VLM',
-        'VLA',
-        'Embedding',
-        'Multimodal Embedding',
-        'STT',
-        'TTS',
-      ],
-    );
-    // Each written out for a screen reader.
-    expect(
-      [for (final k in ModelType.values) k.spoken],
-      [
-        'Large language model',
-        'Multimodal model',
-        'Vision-language model',
-        'Vision-language-action model',
-        'Embedding model',
-        'Multimodal embedding model',
-        'Speech-to-text model',
-        'Text-to-speech model',
-      ],
+      () => ModelType.takesAndGives((
+        name: run.name,
+        slug: run.slug,
+        formats: run.formats,
+        inputs: const [ModelInput.text, ModelInput.robotState],
+        output: run.output,
+        what: run.what,
+        how: run.how,
+        hubId: run.hubId,
+        revision: run.revision,
+        anchor: run.anchor,
+        runtimes: run.runtimes,
+      )),
+      throwsStateError,
     );
   });
 
-  test('a card lists each badge once, in the order the enum gives', () {
+  test('the words a reader may look for are in the listing of LLMs', () {
+    expect(ModelsPage.multimodal, contains('multimodal models'));
+    expect(ModelsPage.multimodal, contains('vision-language model (VLM)'));
+  });
+
+  test('a card lists each input once, in the order the enum gives', () {
     for (final run in tabs.values.expand((runs) => runs)) {
       expect(run.inputs, isNotEmpty, reason: run.name);
       final order = [for (final input in run.inputs) input.index];
@@ -682,101 +709,61 @@ void main() {
   group('rendered', () {
     setUpAll(Jaspr.initializeApp);
 
-    test(
-      'on a card, a button beside the link, opening its own popover',
-      () async {
-        for (final MapEntry(key: tab, value: runs) in tabs.entries) {
-          final html = await _render(ModelsPage(version: '0.0.0', tab: tab));
-          final flat = html.replaceAll(RegExp(r'\s*\n\s*'), '');
-          final cards = RegExp(
-            r'<article class="measured-card"[^>]*>(.*?)</article>',
-          ).allMatches(flat).toList();
-          expect(cards, hasLength(runs.length));
-          // Every popover id on the page once, so each button opens its own.
-          final ids = [
-            for (final m in RegExp(r'popovertarget="([^"]+)"').allMatches(flat))
-              m.group(1)!,
-          ];
-          expect(ids.toSet(), hasLength(ids.length), reason: tab.label);
-          for (final id in ids) {
-            expect(
-              RegExp('id="${RegExp.escape(id)}"').allMatches(flat),
-              hasLength(1),
-              reason: id,
-            );
-          }
-          // No button inside a link, anywhere on the page.
-          for (final link in RegExp(r'<a [^>]*>(.*?)</a>').allMatches(flat)) {
-            expect(
-              link.group(1),
-              isNot(contains('<button')),
-              reason: tab.label,
-            );
-          }
-          for (final (i, card) in cards.indexed) {
-            final run = runs[i];
-            final kind = ModelType.ofRun(run);
-            final id = MeasuredCards.cardPopoverId(run);
-            final body = card.group(1)!;
-            expect(
-              body,
-              contains(
-                '<button class="kind" popovertarget="$id" '
-                'style="anchor-name: ${ModelType.anchorOf(id)}" type="button">'
-                '<span aria-hidden="true">${kind.label}</span>'
-                '<span class="visually-hidden">${kind.spoken}</span></button>'
-                '<span class="kind-name" id="$id" popover '
-                'style="position-anchor: ${ModelType.anchorOf(id)}">'
-                '${kind.spoken}</span>',
-              ),
-              reason: run.name,
-            );
-            // The card's one link, to its page, named as the whole card was:
-            // the model, its kind written out, what was measured.
-            final links = RegExp(
-              r'<a class="measured-card-link" href="([^"]+)">(.*?)</a>',
-            ).allMatches(body).toList();
-            expect(links, hasLength(1), reason: run.name);
-            expect(
-              links.single.group(1),
-              MeasuredCards.pagePath(tab.path, run),
-              reason: run.name,
-            );
-            final name = links.single
-                .group(2)!
-                .replaceAll(RegExp('<[^>]+>'), ' ')
-                .replaceAll(RegExp(r'\s+'), ' ')
-                .trim();
-            expect(
-              name,
-              '${run.name} , ${kind.spoken} ${run.how} '
-              'what it is, and what was measured',
-              reason: run.name,
-            );
-            // The written-out name shows nowhere until the badge is pressed:
-            // only in hidden text and in the closed popover.
-            final shown = body
-                .replaceAll(
-                  '<span class="visually-hidden">${kind.spoken}</span>',
-                  '',
-                )
-                .replaceAll(
-                  '<span class="visually-hidden">, ${kind.spoken}</span>',
-                  '',
-                )
-                .replaceAll(
-                  '<span class="kind-name" id="$id" popover '
-                      'style="position-anchor: ${ModelType.anchorOf(id)}">'
-                      '${kind.spoken}</span>',
-                  '',
-                );
-            expect(shown, isNot(contains(kind.spoken)), reason: run.name);
-          }
+    test('on a card, what it takes and gives, in its link\'s name', () async {
+      for (final MapEntry(key: tab, value: runs) in tabs.entries) {
+        final html = await _render(ModelsPage(version: '0.0.0', tab: tab));
+        final flat = html.replaceAll(RegExp(r'\s*\n\s*'), '');
+        final cards = RegExp(
+          r'<article class="measured-card"[^>]*>(.*?)</article>',
+        ).allMatches(flat).toList();
+        expect(cards, hasLength(runs.length));
+        expect(flat, isNot(contains('popovertarget')), reason: tab.label);
+        expect(flat, isNot(contains('<button')), reason: tab.label);
+        expect(
+          flat.contains(ModelsPage.multimodal),
+          tab == ModelsTab.llm,
+          reason: tab.label,
+        );
+        for (final (i, card) in cards.indexed) {
+          final run = runs[i];
+          final body = card.group(1)!;
+          final [inputs, output] = ModelType.takesAndGives(run).split(' → ');
+          expect(
+            'class="measured-card-takes">$inputs'
+                    '<span aria-hidden="true"> → </span>'
+                    '<span class="visually-hidden"> to </span>$output</span>'
+                .allMatches(body),
+            hasLength(1),
+            reason: run.name,
+          );
+          // The card's one link, to its page, named: the model, what it takes
+          // and gives, what was measured.
+          final links = RegExp(
+            r'<a class="measured-card-link" href="([^"]+)">(.*?)</a>',
+          ).allMatches(body).toList();
+          expect(links, hasLength(1), reason: run.name);
+          expect(
+            links.single.group(1),
+            MeasuredCards.pagePath(tab.path, run),
+            reason: run.name,
+          );
+          final name = links.single
+              .group(2)!
+              .replaceAll('<span aria-hidden="true"> → </span>', '')
+              .replaceAll(RegExp('<[^>]+>'), ' ')
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .trim();
+          expect(
+            name,
+            '${run.name} , $inputs to $output ${run.how} '
+            'what it is, and what was measured',
+            reason: run.name,
+          );
         }
-      },
-    );
+      }
+    });
 
-    test('on a page, the kind and what it takes and gives', () async {
+    test('on a page, what it takes and gives, once', () async {
       final measurements = File(
         '${_root().path}/MEASUREMENTS.md',
       ).readAsStringSync();
@@ -791,46 +778,7 @@ void main() {
           ),
         );
         final flat = html.replaceAll(RegExp(r'\s*\n\s*'), '');
-        final kind = ModelType.ofRun(entry.run);
-        // A button showing the abbreviation alone: a screen reader is told
-        // the written-out name as the button's, and pressing it opens that
-        // name in a popover, with no script.
-        expect(
-          flat,
-          contains(
-            '<button class="kind" popovertarget="${ModelType.popoverId}" '
-            'style="anchor-name: ${ModelType.anchorOf(ModelType.popoverId)}" '
-            'type="button"><span aria-hidden="true">${kind.label}</span>'
-            '<span class="visually-hidden">${kind.spoken}</span></button>'
-            '<span class="kind-name" id="${ModelType.popoverId}" popover '
-            'style="position-anchor: '
-            '${ModelType.anchorOf(ModelType.popoverId)}">'
-            '${kind.spoken}</span>',
-          ),
-          reason: entry.run.name,
-        );
-        // The written-out name is nowhere else on the page, so nothing shows it
-        // until the badge is pressed: the hidden span is not drawn, and a
-        // closed popover is not displayed.
-        final shown = flat
-            .replaceAll(
-              '<span class="visually-hidden">${kind.spoken}</span>',
-              '',
-            )
-            .replaceAll(
-              '<span class="kind-name" id="${ModelType.popoverId}" popover '
-                  'style="position-anchor: '
-                  '${ModelType.anchorOf(ModelType.popoverId)}">'
-                  '${kind.spoken}</span>',
-              '',
-            );
-        expect(shown, isNot(contains(kind.spoken)), reason: entry.run.name);
-        // One popover a page, so the id its button names is unique.
-        expect(
-          RegExp('id="${ModelType.popoverId}"').allMatches(flat),
-          hasLength(1),
-          reason: entry.run.name,
-        );
+        expect(flat, isNot(contains('popovertarget')), reason: entry.run.name);
         final line =
             RegExp(r'<dt>((?:(?!</dt>).)*)</dt><dd[^>]*>((?:(?!</dd>).)*)</dd>')
                 .allMatches(flat)
@@ -843,11 +791,12 @@ void main() {
           'The model takes$arrow<span class="visually-hidden"> and </span>gives',
           reason: entry.run.name,
         );
-        final inputs = [for (final i in entry.run.inputs) i.label].join(', ');
+        final [inputs, output] = ModelType.takesAndGives(
+          entry.run,
+        ).split(' → ');
         expect(
           line.single.group(2),
-          '$inputs$arrow<span class="visually-hidden"> to </span>'
-          '${entry.run.output.label}',
+          '$inputs$arrow<span class="visually-hidden"> to </span>$output',
           reason: entry.run.name,
         );
         // What a screen reader is told, the hidden arrows dropped.

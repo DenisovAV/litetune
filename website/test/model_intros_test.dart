@@ -282,7 +282,7 @@ void main() {
           expect(read, run.revision ?? 'main');
         });
 
-        test('says video only where its badge does', () {
+        test('says video only where its card does', () {
           // The name `SmolVLM2-500M-Video` is a name.
           if (run.inputs.contains(ModelInput.video)) return;
           expect(
@@ -304,7 +304,7 @@ void main() {
           expect(intro.about, isNot(contains(_notAbout)));
         });
 
-        test('says what the model takes, as the badge does', () {
+        test('says what the model takes, as its card does', () {
           for (final MapEntry(key: input, value: words)
               in _inputWords.entries) {
             final says = RegExp(words, caseSensitive: false);

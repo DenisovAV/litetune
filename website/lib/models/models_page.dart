@@ -78,6 +78,13 @@ class ModelsPage extends StatelessComponent {
       'checkpoint the run used and where it has run, and links to the section '
       'that measured it.';
 
+  /// The words a reader may look for, on the page whose cards they name: a
+  /// card itself says what its model takes and gives.
+  static const multimodal =
+      'Some of these are multimodal models: beside text they take images, and '
+      'some take video or audio too. A vision-language model (VLM) is a '
+      'multimodal model that takes text and images.';
+
   @override
   Component build(BuildContext context) {
     return div(classes: 'page', [
@@ -86,6 +93,8 @@ class ModelsPage extends StatelessComponent {
         section(classes: 'models', [
           h1(classes: 'models-title', [Component.text(tab.heading)]),
           p(classes: 'models-intro', [Component.text(intro)]),
+          if (tab == ModelsTab.llm)
+            p(classes: 'models-intro', [Component.text(multimodal)]),
           nav(
             classes: 'models-switch',
             attributes: const {'aria-label': 'Model type'},

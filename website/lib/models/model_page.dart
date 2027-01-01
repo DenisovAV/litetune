@@ -282,7 +282,7 @@ class ModelPage extends StatelessComponent {
               Component.text('Models: ${entry.tab.label}'),
             ]),
           ]),
-          modelTags(run),
+          ModelFamily.of(run).tag(),
           h1(classes: 'model-page-title', [Component.text(heading)]),
           // On a wide screen the logo and the facts are a column beside the
           // description, as Hugging Face's sidebar is; on a phone they come
@@ -303,18 +303,18 @@ class ModelPage extends StatelessComponent {
                   ),
               ]),
               dl(classes: 'model-page-facts', [
-                dt([Component.text('Checkpoint')]),
-                dd(classes: 'model-page-id', [Component.text(run.hubId)]),
-                if (run.revision case final revision?) ...[
-                  dt([Component.text('Revision')]),
-                  dd(classes: 'model-page-id', [Component.text(revision)]),
-                ],
                 dt([
                   Component.text('The model takes'),
                   ...ModelType.arrow('and'),
                   Component.text('gives'),
                 ]),
                 dd(ModelType.takesAndGivesComponents(run)),
+                dt([Component.text('Checkpoint')]),
+                dd(classes: 'model-page-id', [Component.text(run.hubId)]),
+                if (run.revision case final revision?) ...[
+                  dt([Component.text('Revision')]),
+                  dd(classes: 'model-page-id', [Component.text(revision)]),
+                ],
                 dt([Component.text('litetune converts it to')]),
                 dd([
                   Component.text(

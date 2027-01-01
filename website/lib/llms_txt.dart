@@ -18,6 +18,7 @@ import 'landing/sections/quick_start.dart';
 import 'landing/sections/tasks.dart';
 import 'landing/sections/what_it_does.dart';
 import 'landing/sections/where_to_run.dart';
+import 'models/measured_cards.dart';
 import 'models/model_page.dart';
 import 'models/models_page.dart';
 import 'seo.dart';
@@ -38,7 +39,7 @@ String llmsTxt({
 }) {
   String run(ModelPageEntry entry) =>
       '- [${entry.run.name}]($kSiteOrigin${entry.path}) '
-      '(`${entry.run.hubId}`)';
+      '(`${entry.run.hubId}`): ${ModelType.takesAndGives(entry.run)}';
 
   return [
     '# litetune',
