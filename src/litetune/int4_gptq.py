@@ -3161,13 +3161,16 @@ def per_channel_check_rows(codes, scales, weight, step=None):
     step = step or max(1, CHECK_VALUES // max(cols, 1))
     read = weight.read if hasattr(weight, "read") else (
         lambda start, stop: np.asarray(weight[start:stop], dtype=np.float32))
-    scale_rel, off = 0.0, 0
+    scale_rel, off, equal = 0.0, 0, True
     for start in range(0, rows, step):
         stop = min(rows, start + step)
         got = per_channel_check(codes[start:stop], scales[start:stop], read(start, stop))
-        scale_rel, off = max(scale_rel, got["scale_max_rel"]), off + got["values_off"]
-    return {"scale_max_rel": scale_rel, "values_off": off,
-            "equal": bool(scale_rel <= 1e-5 and off == 0)}
+        # Each block's own verdict: a NaN scale fails its block, where max() would drop it.
+        equal = equal and got["equal"]
+        rel = got["scale_max_rel"]
+        scale_rel = rel if (rel != rel or scale_rel != scale_rel) else max(scale_rel, rel)
+        off += got["values_off"]
+    return {"scale_max_rel": scale_rel, "values_off": off, "equal": bool(equal)}
 
 
 VALUES_READ = {}

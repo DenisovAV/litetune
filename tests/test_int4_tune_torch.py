@@ -150,13 +150,13 @@ def test_a_norm_with_a_bias_is_left_as_it_is(script):
 # -- a whole tuning -------------------------------------------------------------------------------
 
 
-def _model(family: str) -> Any:
+def _model(family: str, layers: int = 2) -> Any:
     torch.manual_seed(0)
     common = dict(
         vocab_size=96,
         hidden_size=64,
         intermediate_size=128,
-        num_hidden_layers=2,
+        num_hidden_layers=layers,
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=32,
@@ -957,6 +957,39 @@ def test_the_read_back_digests_each_saved_float_weight_as_the_whole_file_read_di
 def test_gptq_replays_each_layer_though_it_keeps_no_later_layers_input(tmp_path, monkeypatch):
     """The capture keeps layer 0's inputs and layer 1's first, for the replay check, and no other
     layer input: each later one is given the quantised previous layer's output instead. The step
-    still takes the replay path; a capture that fails falls back to the slower general path."""
-    _, _, _, _, report = _gptq_on_a_small_qwen2(tmp_path, monkeypatch, int4_gptq.LITERT_GRID)
+    still takes the replay path; a capture that fails falls back to the slower general path. Three
+    layers, so a layer past the second, whose captured input is not kept, is replayed too."""
+    _, _, _, _, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.LITERT_GRID, model=_model("qwen2", layers=3)
+    )
+    assert len([k for k in report["on_grid"] if ".layers.2." in k]) == 7, report["on_grid"]
+    assert not report["layers_rounded"], report["layers_rounded"]
     assert report["hessians"].startswith("each layer replayed"), report["hessians"]
+
+
+def test_gptq_replayed_layer_by_layer_quantises_as_the_whole_model_run_does(tmp_path, monkeypatch):
+    """Each layer replayed on the quantised previous layer's output sees what the whole model,
+    run with its earlier layers quantised, gives that layer (the general path): the same weights
+    and the same error, on three layers, so the third's input, not kept from the capture, is the
+    second's quantised output and not a stale one."""
+    load_file = pytest.importorskip("safetensors.torch").load_file
+    model = _model("qwen2", layers=3)
+    _, _, replay_work, _, replayed = _gptq_on_a_small_qwen2(
+        tmp_path / "replay", monkeypatch, int4_gptq.LITERT_GRID, model=model
+    )
+    assert replayed["hessians"].startswith("each layer replayed")
+    with monkeypatch.context() as m:
+        # The replay check fails, so the step takes the general path.
+        m.setattr(torch, "allclose", lambda *a, **k: False)
+        _, _, general_work, _, general = _gptq_on_a_small_qwen2(
+            tmp_path / "general", monkeypatch, int4_gptq.LITERT_GRID, model=model
+        )
+    assert not general["hessians"].startswith("each layer replayed")
+    assert replayed["on_grid"] == general["on_grid"]
+    a = load_file(str(next((replay_work / "checkpoint").glob("*.safetensors"))))
+    b = load_file(str(next((general_work / "checkpoint").glob("*.safetensors"))))
+    for key in replayed["on_grid"]:
+        assert torch.allclose(a[key], b[key], rtol=0, atol=1e-6), key
+    assert replayed["weighted_error"]["gptq"] == pytest.approx(
+        general["weighted_error"]["gptq"], rel=1e-5
+    )

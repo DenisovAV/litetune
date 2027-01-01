@@ -3398,6 +3398,12 @@ def test_the_int8_check_reads_a_weight_in_blocks_of_rows_to_the_same_verdict(tmp
         codes[row, 5] += 1 if codes[row, 5] < 127 else -1
     got = space["per_channel_check_rows"](codes, scales, rows, step=3)
     assert not got["equal"] and got["values_off"] == 2
+    # A NaN scale in one block fails the weight, though it counts no integer off.
+    codes, scales = _rounded(weight)
+    scales = scales.copy()
+    scales[4] = np.nan
+    got = space["per_channel_check_rows"](codes, scales, rows, step=3)
+    assert not got["equal"], got
 
 
 @pytest.mark.parametrize(
