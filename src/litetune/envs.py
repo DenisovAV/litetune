@@ -3025,40 +3025,10 @@ def cached_environments() -> list[CachedEnv]:
     root = _cache_root()
     if not root.is_dir():
         return []
-    claimed = {
-        env.path.name: env.name
-        for env in (
-            RUNTIME,
-            TRAIN,
-            TRAIN_VISION,
-            TRAIN_AUDIO,
-            TRAIN_QLORA,
-            TRAIN_VISION_QLORA,
-            VIDEO_FRAMES,
-            EXPORT,
-            EXPORT_VISION,
-            EMBED_TRAIN,
-            NPU_QUALCOMM,
-            NPU_LLM,
-            NPU_VLA,
-            EMBED_EXPORT,
-            NPU_INTEL,
-            ONNX_RUNTIME,
-            ONNX_RUNTIME_CUDA,
-            ONNX_RUNTIME_WEBGPU,
-            ONNX_EXPORT,
-            ONNX_MOBIUS,
-            VLA,
-            VLA_SIM,
-            VLA_LITERT_EXPORT,
-            VLA_GROOT,
-            VLA_GROOT_SIM,
-            VLA_PI05,
-            VLA_PI05_SIM,
-            VLA_PI05_CUDA,
-            VLA_PI05_SIM_CUDA,
-        )
-    }
+    # Every stage environment this module defines, read from the module itself as
+    # scripts/outdated_pins.py reads it: a list kept by hand left NPU_VLA_HOST out, and
+    # `litetune env` called its folder one for another Python.
+    claimed = {env.path.name: env.name for env in globals().values() if isinstance(env, StageEnv)}
     out = [
         CachedEnv(
             path=child,

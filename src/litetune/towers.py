@@ -1360,7 +1360,13 @@ def _rebuild(
             f"{output} already exists; name a new file -- the input is never overwritten"
         )
     if auto_provision:
-        env.provision(events=events)
+        try:
+            env.provision(events=events)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            # A refusal, which exits as the traceback it replaces did, with the reason in a line.
+            raise TowersError(
+                f"the {env.name} environment could not be provisioned: {exc}"
+            ) from exc
     if not env.ready:
         raise TowersError(f"environment {env.name!r} {env.unready_detail}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1390,7 +1396,17 @@ def _rebuild(
             raise TowersError(f"the rebuild script {reading.describe('the bundle')}: {last}")
         if not result.is_file():
             raise TowersError("the rebuild script exited 0 without writing its report")
-        report: dict[str, Any] = json.loads(result.read_text(encoding="utf-8"))
+        try:
+            report: dict[str, Any] = json.loads(result.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise TowersError(
+                f"the rebuild script's report {result.name} could not be read: {exc}; "
+                "nothing was written"
+            ) from None
+        if not isinstance(report, dict):
+            raise TowersError(
+                f"the rebuild script's report {result.name} is not an object; nothing was written"
+            )
         rebuilt = report.get("rebuilt")
         if report.get("reason") or not rebuilt or not Path(rebuilt).is_file():
             raise TowersError(

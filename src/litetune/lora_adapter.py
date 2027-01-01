@@ -347,5 +347,11 @@ def write_adapter(
             return AdapterWrite(
                 output, False, f"the adapter script exited {proc.returncode}: {last}", {}
             )
-        report = json.loads(result.read_text(encoding="utf-8"))
+        try:
+            report = json.loads(result.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            # A refusal, which exits as the traceback it replaces did, with the reason in a line.
+            raise lora.LoraError(
+                f"the adapter script's report {result.name} could not be read: {exc}"
+            ) from exc
     return AdapterWrite(output, True, None, report)

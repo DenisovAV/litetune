@@ -88,6 +88,7 @@ DATA_CHECK: Final = "speech split"
 MODEL_CHECK: Final = "base Whisper checkpoint"
 ROWS_CHECK: Final = "transcripts fit the decoder"
 CHECKPOINT_CHECK: Final = "merged checkpoint written"
+REPORT_CHECK: Final = "tune.json written"
 
 REFUSED_EXIT: Final = 3
 
@@ -641,8 +642,17 @@ def _write_report(result: SttTuneResult, events: EventStream, folder: OwnedFolde
         )
         folder.install([REPORT_NAME])
         folder.record_files(folder.actual())
-    except (OSError, RecordRefused, NotOurs, InstallError):
+    except (OSError, ValueError, RecordRefused, NotOurs, InstallError) as exc:
         logger.exception("could not write %s", folder.root / REPORT_NAME)
+        # Said in the result the command prints, as a check that did not run, so the command
+        # does not exit 0 on a run whose record is lost.
+        check = Check.unchecked(
+            REPORT_CHECK,
+            f"{folder.root / REPORT_NAME} could not be written ({type(exc).__name__}: {exc}); "
+            "this output is the run's only report",
+        )
+        result.checks.add(check)
+        events.check(check)
         return
     events.artifact(str(folder.root / REPORT_NAME), name=REPORT_NAME)
 

@@ -1912,7 +1912,11 @@ _NOT_FOR_STT_VERIFY = (
     ("train_data", "--train-data"),
     ("base_litertlm", "--base-litertlm"),
     ("max_tokens", "--max-tokens"),
+    ("engine_rows", "--engine-rows"),
 )
+# A flag above whose parser default is not None: given when it differs from that default, as
+# verify.py reads it.
+_STT_VERIFY_DEFAULTS: dict[str, object] = {"engine_rows": DEFAULT_ENGINE_ROWS}
 
 
 def _verify_stt(args: argparse.Namespace) -> int:
@@ -1940,7 +1944,9 @@ def _verify_stt(args: argparse.Namespace) -> int:
         threads=args.threads,
         dump_rows=args.dump_rows,
         not_applicable=tuple(
-            flag for name, flag in _NOT_FOR_STT_VERIFY if getattr(args, name, None) is not None
+            flag
+            for name, flag in _NOT_FOR_STT_VERIFY
+            if getattr(args, name, None) not in (None, _STT_VERIFY_DEFAULTS.get(name))
         ),
     )
     run = stt_verify.run_stt_verify(request, _stream())
@@ -2780,15 +2786,43 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         max_seq_length=args.max_seq_length,
     )
     result = run_embedding_tune(request, events=events)
-    if result.run_id is not None:
-        # Only into the directory the run claimed (`owned`).
-        report = write_embedding_report(result)
-        events.artifact(str(report), name="tune.json")
+    # Only into the directory the run claimed (`owned`).
+    unwritten = _write_tune_report(write_embedding_report, result, events)
     if not _report(
         jsonfile.finite(result.as_dict()), lambda: summarise_embedding_tune(result), args.json
     ):
         return EXIT_CODES[Status.ERROR]
-    return OUTCOME_EXIT_CODES[result.outcome]
+    return _tune_exit(result.outcome, unwritten)
+
+
+def _write_tune_report(
+    write: Callable[[Any], Path], result: Any, events: EventStream
+) -> str | None:
+    """`tune.json` for a run that claimed its directory, as the language tune writes it: a
+    report that could not be written is a limitation of the printed result, and its text is
+    returned for `_tune_exit`, so the trained result is still printed."""
+    if result.run_id is None:
+        return None
+    try:
+        events.artifact(str(write(result)), name="tune.json")
+    except (OSError, ValueError) as exc:
+        logger.exception("could not write tune.json into %s", result.request.output_dir)
+        unwritten = (
+            f"tune.json could not be written into {result.request.output_dir} "
+            f"({type(exc).__name__}: {exc}); this output is the run's only report"
+        )
+        result.limitation(unwritten)
+        return unwritten
+    return None
+
+
+def _tune_exit(outcome: Outcome, unwritten: str | None) -> int:
+    """The exit code of a tune whose result was printed: could not check when its report was
+    not written, unless training itself measured a failure."""
+    if unwritten is None:
+        return OUTCOME_EXIT_CODES[outcome]
+    print(f"litetune: {unwritten}", file=sys.stderr)
+    return OUTCOME_EXIT_CODES[worst((outcome, Outcome.UNCHECKED))]
 
 
 def _tune_vla(args: argparse.Namespace) -> int:
@@ -2828,15 +2862,13 @@ def _tune_vla(args: argparse.Namespace) -> int:
     )
     events = _stream()
     result = vla_tune.run_vla_tune(request, events)
-    if result.run_id is not None:
-        # Only into the directory the run claimed (`owned`).
-        report = vla_tune.write_report(result)
-        events.artifact(str(report), name="tune.json")
+    # Only into the directory the run claimed (`owned`).
+    unwritten = _write_tune_report(vla_tune.write_report, result, events)
     if not _report(
         jsonfile.finite(result.as_dict()), lambda: vla_tune.summarise(result), args.json
     ):
         return EXIT_CODES[Status.ERROR]
-    return OUTCOME_EXIT_CODES[result.outcome]
+    return _tune_exit(result.outcome, unwritten)
 
 
 def _tune_stt(args: argparse.Namespace) -> int:
@@ -3084,7 +3116,8 @@ def _convert_lora(args: argparse.Namespace) -> int:
         )
         payload = {"checks": written.checks.as_dict(), "adapter": written.record}
         lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in written.checks.checks]
-        _report(payload, lambda: lines, args.json)
+        if not _report(payload, lambda: lines, args.json):
+            return EXIT_CODES[Status.ERROR]
         return OUTCOME_EXIT_CODES[written.checks.outcome]
     if not args.recipe:
         raise NoRecipesRequested("--lora-slots needs --recipe; there is no default recipe")
@@ -3147,7 +3180,8 @@ def _convert_lora(args: argparse.Namespace) -> int:
             if c["outcome"] == "passed" and c.get("caveat")
         ]
         lines += [f"    limitation: {text}" for text in r.get("limitations", ())]
-    _report({"bases": records}, lambda: lines, args.json)
+    if not _report({"bases": records}, lambda: lines, args.json):
+        return EXIT_CODES[Status.ERROR]
     # Not the highest exit code: that put "could not check" (4) above a recipe
     # that was measured and failed (1).
     return OUTCOME_EXIT_CODES[worst(outcomes)]
@@ -4079,7 +4113,10 @@ def _bundle_lora(args: argparse.Namespace) -> int:
         events=_stream(),
     )
     lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in result.checks.checks]
-    _report({"checks": result.checks.as_dict(), "adapter": result.record}, lambda: lines, args.json)
+    if not _report(
+        {"checks": result.checks.as_dict(), "adapter": result.record}, lambda: lines, args.json
+    ):
+        return EXIT_CODES[Status.ERROR]
     if result.artifact is None:
         # Nothing was bundled: the exit code is the check's.
         return OUTCOME_EXIT_CODES[result.checks.outcome]

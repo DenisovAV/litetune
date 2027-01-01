@@ -4,6 +4,13 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- `prepare` of speech rows refuses a `--heldout-size` below 1 and a `--heldout-fraction` outside 0 to 1, NaN included, in the words text and robot `prepare` use, where it held out one clip or stopped with a traceback (#TBD).
+- `prepare` and `tune` of a Whisper and `prepare` of a robot dataset say in their printed result when their report could not be written, and exit "could not check", where they exited 0 without one (#TBD).
+- `tune` of a robot policy or an embedding model still prints its result when `tune.json` could not be written, names the loss and exits "could not check", where it printed nothing (#TBD).
+- `verify` of a Whisper names `--engine-rows` among the flags that do not apply to it (#TBD).
+- A LoRA adapter's `convert` and `bundle` exit with an error when their result could not be printed, as every other command does (#TBD).
+- `litetune env` names the folder of the NPU robot host environment by its stage (#TBD).
+- `towers` says why in one line when its environment could not be provisioned or its script's report does not read, and so does a LoRA adapter's `convert` when the adapter script's report does not read, where both printed a traceback (#TBD).
 - Run `tune`, an int4 `convert` whose calibration rows carry pictures, and `verify` again on a split whose pictures carry an EXIF Orientation other than 1: all three now turn such a picture upright as LiteRT-LM does, where they read it as stored, and `verify` hands an ONNX folder an upright copy, as an onnxruntime-genai app should before `og.Images.open` (#265).
 - Convert a Whisper again for its `.litertlm`: `convert litertlm` now writes `<precision>/model.litertlm`, the two-signature LiteRT graph with its speech-to-text metadata and tokenizer, where it wrote a bare `model.tflite` (#264).
 - `convert tflite` writes a Whisper's graph as a bare `<precision>/model.tflite`, and `verify` measures that folder or file (#264).

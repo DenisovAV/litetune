@@ -74,6 +74,7 @@ METADATA_CHECK: Final = "vla dataset metadata"
 FEATURES_CHECK: Final = "vla dataset has what tune trains on"
 SPLIT_CHECK: Final = "vla episode split"
 OUTPUT_CHECK: Final = "vla split written"
+REPORT_CHECK: Final = "vla prepare report written"
 
 
 class VlaPrepareError(VlaError):
@@ -499,8 +500,19 @@ def _write_report(result: VlaPrepareResult, events: EventStream) -> None:
     path = folder.root / REPORT_NAME
     try:
         _install(folder, REPORT_NAME, json.dumps(result.as_dict(), indent=2))
-    except (OSError, RecordRefused, NotOurs):
+    except (OSError, RecordRefused, NotOurs) as exc:
         logger.exception("could not write %s", path)
+        # Said in the result the command prints, as a check that did not run, so the command
+        # does not exit 0 on a run whose record is lost.
+        _add(
+            result,
+            events,
+            Check.unchecked(
+                REPORT_CHECK,
+                f"{path} could not be written ({type(exc).__name__}: {exc}); this output is "
+                "the run's only report",
+            ),
+        )
         return
     result.report_path = path
     events.artifact(str(path), name=REPORT_NAME)
