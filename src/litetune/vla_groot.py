@@ -46,6 +46,7 @@ flatbuffer is audited.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -54,11 +55,11 @@ import shutil
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, NoReturn, TypeGuard
 
-from litetune import devices, envs, int4_gptq, recipes
+from litetune import devices, envs, int4_gptq, recipes, vla_int4_tune
 from litetune import vla_litert as vl
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
@@ -276,6 +277,16 @@ PATCHES: Final = (
         "embodiment id at run time",
         "how": "each table cut to the policy's own embodiment (the one its preprocessor names)",
         "effect": "the same weights for that embodiment; the graph serves no other",
+    },
+    {
+        "name": "one_row_tables_as_linear",
+        "where": "the action head's CategorySpecificLinear tables called on one row (the state "
+        "encoder's two), in the graph GPTQ writes for int4 only",
+        "why": "torch.bmm of a (1, 1, in) input became a BATCH_MATMUL with a constant weight, "
+        "which no int4 rule quantizes; on more rows it became a FULLY_CONNECTED",
+        "how": "x @ W of the one embodiment as a 2-D linear on the input's one row",
+        "effect": "the same product in another summation order: on a random 132 by 1024 table "
+        "and input, 8.6e-6 at most apart",
     },
     {
         "name": "vl_self_attention_key_mask",
@@ -597,7 +608,7 @@ def vanishing_problems(recipe: str, audit: Any) -> tuple[list[str], Any] | None:
     """The weights the script marked as having a block whose int4 scale would be 0 in float16
     (`weight_audit`'s ninth field, `vanishing_weights`), checked here, and the audit with the rest
     of the weights as `vla_litert.weight_problems` reads them (eight fields). For the VLA int4 a
-    marked fully connected weight must be int8 channelwise (`GROOT_INT4_SELECT`); for every other
+    marked fully connected weight must be int4 channelwise (`GROOT_INT4_SELECT`); for every other
     recipe a marked weight is what the recipe's own rules make it, and stays in the rest. None
     when the audit's weights are not rows of nine fields."""
     if not isinstance(audit, dict):
@@ -611,11 +622,11 @@ def vanishing_problems(recipe: str, audit: Any) -> tuple[list[str], Any] | None:
     problems, rest = [], []
     for op, dtype, quantized, blockwise, *flags, marked, count in weights:
         if marked and int4 and op == "FULLY_CONNECTED":
-            if (dtype, bool(quantized), bool(blockwise)) != ("INT8", True, False):
+            if (dtype, bool(quantized), bool(blockwise)) != ("INT4", True, False):
                 problems.append(
                     f"{count} {op} weight(s) with a block whose int4 scale is 0 in float16 are "
                     f"{dtype}{' quantized' if quantized else ''}"
-                    f"{' blockwise' if blockwise else ''}, not INT8 quantized"
+                    f"{' blockwise' if blockwise else ''}, not INT4 quantized channelwise"
                 )
             continue
         rest.append([op, dtype, quantized, blockwise, *flags, count])
@@ -727,6 +738,8 @@ class GrootLitertExport:
     graphs: Mapping[str, Any] | None = None
     e2e: Mapping[str, Any] | None = None
     limitations: list[str] = field(default_factory=list)
+    # How the int4 recipe's weights were made (`vl.int4_record`); None for any other recipe.
+    int4: dict[str, Any] | None = None
 
     @property
     def recipe_name(self) -> str:
@@ -747,6 +760,7 @@ class GrootLitertExport:
             "files": self.files.as_dict() if self.files is not None else None,
             "graphs": dict(self.graphs) if self.graphs is not None else None,
             "e2e": dict(self.e2e) if self.e2e is not None else None,
+            "int4_weights": self.int4,
             "checks": self.checks.as_dict(),
             "limitations": list(self.limitations),
             "verified": False,
@@ -769,6 +783,8 @@ class GrootLitertExportResult:
     seconds: dict[str, Any] = field(default_factory=dict)
     float_bytes: dict[str, Any] | None = None
     policy: str = POLICY_TYPE
+    # The split GPTQ calibrates the int4 recipe on, or why there is none (`vl.calibration_for`).
+    calibration: vl.Calibration | None = None
 
     @property
     def outcome(self) -> Outcome:
@@ -794,6 +810,7 @@ class GrootLitertExportResult:
             "probes": self.probes,
             "parity_threads": self.threads.as_dict() if self.threads is not None else None,
             "float_bytes": self.float_bytes,
+            "calibration": self.calibration.as_dict() if self.calibration is not None else None,
             "exports": [e.as_dict() for e in self.exports],
             "not_attempted": list(self.not_attempted),
             "request": {
@@ -842,6 +859,10 @@ class _Staging:
         return self.root / FLOAT_DIR
 
     @property
+    def gptq_float_dir(self) -> Path:
+        return self.root / vl.GPTQ_FLOAT_DIR
+
+    @property
     def script(self) -> Path:
         return self.root / SCRIPT_NAME
 
@@ -857,8 +878,11 @@ class _Staging:
 # GR00T's int4 adds to the VLA int4's unaligned selection the weights with a block whose int4
 # scale would be 0 in float16 (the script's `vanishing_weights`): one weight of the LIBERO
 # checkpoint's vision tower had 32 such blocks, and XNNPACK refused the file ("unsupported scale
-# value (0.000000) ... for INT4 tensor", ai-edge-litert 2.3.0, 2026-12-11). They are written int8
-# channelwise, as the unaligned ones are, and left out of the single-block int4 rule.
+# value (0.000000) ... for INT4 tensor", ai-edge-litert 2.3.0, 2026-12-11). They are written int4
+# channelwise, as the unaligned ones are, and left out of the single-block int4 rule: one scale a
+# row is stored as float32, so no row's scale is 0 (a one-op model with near-zero rows and a
+# near-zero block compiled and ran on XNNPACK and the Metal GPU, ai-edge-litert 2.4.1,
+# 2026-12-30).
 GROOT_INT4_SELECT: Final = "unaligned_or_vanishing"
 
 
@@ -882,12 +906,27 @@ def generated(recipe: str) -> list[dict[str, Any]] | None:
 
 
 def script_spec(
-    request: vl.VlaLitertExportRequest, source: PolicySource, staging: _Staging, threads: int
+    request: vl.VlaLitertExportRequest,
+    source: PolicySource,
+    staging: _Staging,
+    threads: int,
+    calibration: vl.Calibration | None = None,
 ) -> dict[str, Any]:
-    """What the script is told: the policy, each recipe's rules and folder, the parity draw."""
+    """What the script is told: the policy, each recipe's rules and folder, the parity draw.
+    With a split to calibrate on, the int4 recipe also names the readback rules its GPTQ graphs
+    are quantized with, and the script writes those graphs into `gptq_float_dir`; without one
+    int4 is the rules alone, rounded to nearest."""
+    cal = (
+        vl.calibration_spec(calibration, source.policy_dir, request.timeout_s)
+        if calibration is not None
+        else None
+    )
+    readback = recipes.readback_recipe(vl.LLM_INT4)
     return {
         "policy": str(source.policy_dir.absolute()),
         "float_dir": str(staging.float_dir),
+        "gptq_float_dir": str(staging.gptq_float_dir),
+        "calibration": cal,
         "recipes": [
             {
                 "name": recipe,
@@ -897,12 +936,22 @@ def script_spec(
                 "out_dir": str(staging.out(recipe)),
                 # The block the audit reads each weight's alignment against (`weight_audit`).
                 "weight_block": vl.INT4_BLOCK,
+                "gptq": (
+                    {"readback": str(readback), "off_grid_rule": vl.off_grid_rule()}
+                    if vl.gptq_applies(recipe) and cal is not None and readback is not None
+                    else None
+                ),
             }
             for recipe in request.recipes
         ],
         "probe_inputs": PARITY_INPUTS,
         "seed": PARITY_SEED,
         "threads": threads,
+        # GPTQ and its calibration on request.threads, which convert leaves unset: every core
+        # (`with_gptq_threads`);
+        # `threads` is the LiteRT parity runs', one on an SME2 host
+        # (`devices.runtime_cpu_threads`).
+        "gptq_threads": request.threads or os.cpu_count() or 1,
         "width": WIDTH,
         "answer": str(staging.answer),
     }
@@ -932,6 +981,29 @@ def run_groot_litert_export(
     source, refused = resolve_policy(model, COMMAND, RESERVED)
     if refused or source is None:
         return _stopped(result, events, Check.unchecked(REQUEST_CHECK, refused or "not GR00T"))
+    if any(vl.gptq_applies(r) for r in request.recipes):
+        try:
+            vla_int4_tune.tuning_spec(request.timeout_s)
+        except devices.DeviceSettingError as exc:
+            return _stopped(result, events, Check.unchecked(REQUEST_CHECK, str(exc)))
+        try:
+            result.calibration = vl.calibration_for(request)
+        except VlaError as exc:
+            return _stopped(
+                result,
+                events,
+                Check.unchecked(REQUEST_CHECK, f"{vl.FROM_FLAG} is not a VLA split: {exc}"),
+            )
+    elif request.calibration_data is not None:
+        return _stopped(
+            result,
+            events,
+            Check.unchecked(
+                REQUEST_CHECK,
+                f"{vl.FROM_FLAG} is read by the int4 recipe, whose weights GPTQ computes; none "
+                f"of {', '.join(request.recipes)} is int4",
+            ),
+        )
     for recipe in request.recipes:
         target = request.dir_for(recipe)
         if target.exists() or target.is_symlink():
@@ -984,6 +1056,24 @@ def run_groot_litert_export(
             Check.unchecked(ENV_CHECK, f"environment {env.name!r} {env.unready_detail}"),
         )
     _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
+    int4_stop: Check | None = None
+    dropped: tuple[str, ...] = ()
+    if result.calibration is not None:
+        result.calibration = vl.training_calibration(
+            result.calibration,
+            source.policy_dir,
+            request.output_dir,
+            events,
+            request.auto_provision,
+        )
+        int4_stop = vl.int4_refusal(result.calibration, flag=True)
+        if int4_stop is not None:
+            # int4 alone is dropped: the run's other recipes are converted as usual.
+            kept = vl.without_int4(request.recipes, int4_stop)
+            if not kept:
+                return _stopped(result, events, int4_stop)
+            dropped = tuple(r for r in request.recipes if r not in kept)
+            request = dataclasses.replace(request, recipes=kept)
     result.threads = devices.runtime_cpu_threads(request.threads or os.cpu_count() or 1)
     said = result.threads.limitation("the parity runs")
     if said:
@@ -1019,6 +1109,13 @@ def run_groot_litert_export(
                 result.limitations.append(
                     f"the staging folder {staging.root} was not removed: {exc}"
                 )
+    for recipe in dropped:
+        export = GrootLitertExport(
+            recipe=recipe, checks=CheckSet(name=f"convert:litertlm:vla:groot:{recipe}")
+        )
+        assert int4_stop is not None
+        _add(export.checks, events, int4_stop)
+        result.exports.append(export)
     events.stage_finished(result.outcome.value, attempted=len(result.exports))
     return result
 
@@ -1033,41 +1130,59 @@ def _run_script(
     assert result.threads is not None
     env = stage_env(request)
     staging.script.write_text(GROOT_EXPORT_SCRIPT, encoding="utf-8")
-    spec = script_spec(request, source, staging, result.threads.used or 1)
+    # The GPTQ arithmetic, imported by the script from beside it (`int4_gptq.CORE_FILE`).
+    shutil.copyfile(int4_gptq.CORE_FILE, staging.root / int4_gptq.CORE_FILE.name)
+    spec = script_spec(request, source, staging, result.threads.used or 1, result.calibration)
     staging.spec.write_text(json.dumps(spec), encoding="utf-8")
     events.note(
         f"exporting {', '.join(request.recipes)} to LiteRT (four graphs) in {env.name}",
         recipes=list(request.recipes),
     )
     started = time.monotonic()
+    said = "no stderr"
 
     def unchecked(detail: str) -> None:
         _add(result.checks, events, Check.unchecked(EXPORT_CHECK, detail))
+
+    def ended(detail: str) -> dict[str, Any] | None:
+        # A script that ended during GPTQ leaves the answer it wrote before it: the other
+        # recipes are kept, int4 is GPTQ unfinished. One that ended after its final answer was
+        # in place leaves that answer (`vl.answer_before_gptq`). Either is checked as usual.
+        kept = vl.answer_before_gptq(
+            staging.answer, vl.gptq_did_not_end(detail), [e["name"] for e in spec["recipes"]]
+        )
+        if kept is None:
+            unchecked(detail)
+        else:
+            events.note(f"the export script did not end normally ({detail}); its answer is checked")
+        return kept
 
     try:
         proc = env.run(
             ["python", str(staging.script), str(staging.spec)], timeout=request.timeout_s
         )
     except subprocess.TimeoutExpired:
-        unchecked(f"no result within {request.timeout_s}s")
-        return None
+        result.seconds["script"] = round(time.monotonic() - started, 3)
+        answer = ended(f"no result within {request.timeout_s}s")
     except OSError as exc:
         logger.exception("the export script could not be started")
         unchecked(f"the export script could not be started: {type(exc).__name__}: {exc}")
         return None
-    result.seconds["script"] = round(time.monotonic() - started, 3)
-    said = (proc.stderr or "").strip()[-600:] or "no stderr"
-    reading = read_returncode(proc.returncode)
-    if not reading.conclusive:
-        unchecked(f"{reading.describe('the export script')}: {said}")
-        return None
-    if proc.returncode != 0:
-        unchecked(f"the export script exited {proc.returncode}: {said}")
-        return None
-    try:
-        answer = json.loads(staging.answer.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        unchecked(f"the export script exited 0 with no readable answer ({exc}): {said}")
+    else:
+        result.seconds["script"] = round(time.monotonic() - started, 3)
+        said = (proc.stderr or "").strip()[-600:] or "no stderr"
+        reading = read_returncode(proc.returncode)
+        if not reading.conclusive:
+            answer = ended(f"{reading.describe('the export script')}: {said}")
+        elif proc.returncode != 0:
+            answer = ended(f"the export script exited {proc.returncode}: {said}")
+        else:
+            try:
+                answer = json.loads(staging.answer.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                unchecked(f"the export script exited 0 with no readable answer ({exc}): {said}")
+                return None
+    if answer is None:
         return None
     if not isinstance(answer, dict):
         unchecked(f"the export script's answer is not an object: {said}")
@@ -1125,6 +1240,17 @@ def _finish_one(
 ) -> None:
     recipe = export.recipe
     try:
+        unbuilt = (
+            vl.unbuilt_int4(recipe, answer, result.calibration) if vl.gptq_applies(recipe) else None
+        )
+        if unbuilt is not None:
+            # No file for an int4 GPTQ did not finish: its reason is the recipe's check.
+            export.int4 = unbuilt
+            _stop(
+                export.checks,
+                events,
+                vl.int4_verdict(recipe, unbuilt, ", ".join(GRAPH_FILES.values())),
+            )
         out, got = _built(export, answer, staging, events)
         graphs = got.get("graphs")
         if not isinstance(graphs, dict):
@@ -1135,6 +1261,17 @@ def _finish_one(
             )
         export.graphs = graphs
         export.e2e = got.get("e2e") if isinstance(got.get("e2e"), dict) else None
+        if vl.gptq_applies(recipe):
+            export.int4 = vl.int4_record(got, result.calibration)
+            held = vl.int4_verdict(recipe, export.int4, ", ".join(GRAPH_FILES.values()))
+            if held.outcome is not Outcome.PASSED:
+                _stop(export.checks, events, held)
+            _add(export.checks, events, held)
+            if export.int4.get("method") != int4_gptq.GPTQ:
+                export.limitations.append(
+                    "int4 weights were rounded to nearest, not computed by GPTQ: "
+                    f"{export.int4.get('reason')}"
+                )
         assert result.interface is not None
         listed = answer.get("embed_ops")
         embed_ops: list[str] = [str(op) for op in listed] if isinstance(listed, list) else []
@@ -1151,7 +1288,13 @@ def _finish_one(
             _add(export.checks, events, check)
         for name in source.processor_files:
             copy_exclusive(source.policy_dir / name, out / name)
-        needles = local_paths(request.model, source.policy_dir, staging.root, request.output_dir)
+        needles = local_paths(
+            request.model,
+            source.policy_dir,
+            staging.root,
+            request.output_dir,
+            *(result.calibration.local() if result.calibration is not None else ()),
+        )
         files, leaks = folder_digests(out, needles)
         if leaks:
             _stop(
@@ -1225,15 +1368,10 @@ def _built(
     ]
     if chosen:
         how += f"; weights chosen by the generated rules: {', '.join(chosen)}"
-    # GR00T's int4 (its own, or a block-32 int4 named) is the quantizer's rounding: GPTQ is not
-    # wired for its four graphs. A pass
-    # with that said, never a plain one (`Check.caveat`).
-    caveat = (
-        int4_gptq.rounded_caveat("GPTQ is not implemented for GR00T's graphs")
-        if resolved == vl.VLA_INT4 or recipes.readback_recipe(resolved) is not None
-        else None
-    )
-    _add(export.checks, events, replace(Check.passed(name, how), caveat=caveat))
+    # How the VLA int4's weights were made is `vl.int4_verdict`'s check; another block-32 int4
+    # asked for by name is rounded to nearest, and its pass says so.
+    caveat = vl.named_int4_caveat(resolved)
+    _add(export.checks, events, dataclasses.replace(Check.passed(name, how), caveat=caveat))
     return out, got
 
 
@@ -1251,7 +1389,14 @@ def folder_report(
         return any(n in text.encode("utf-8") for n in needles)
 
     shareable = [t for t in result.limitations if not local(t)]
-    limitations = [NOT_VERIFIED, CPU_ONLY, RANDOM_INPUTS, PROCESSOR_MODEL, *shareable]
+    limitations = [
+        NOT_VERIFIED,
+        CPU_ONLY,
+        RANDOM_INPUTS,
+        PROCESSOR_MODEL,
+        *vl._no_local(export.limitations, needles),
+        *shareable,
+    ]
     if len(shareable) < len(result.limitations):
         limitations.append(vl.PATH_LEFT_OUT)
     checks = [*result.checks.checks, *export.checks.checks]
@@ -1262,6 +1407,9 @@ def folder_report(
     if _number(got.get("seconds")):
         seconds["recipe"] = float(got["seconds"])
     env = stage_env(request)
+    by_gptq = export.int4 is not None and export.int4.get("method") == int4_gptq.GPTQ
+    said = (export.int4 or {}).get("off_grid")
+    off_grid: dict[str, Any] = said if by_gptq and isinstance(said, dict) else {}
     return {
         "schema": SCHEMA,
         "direction": DIRECTION,
@@ -1272,13 +1420,21 @@ def folder_report(
         "recipe_name": export.recipe_name,
         "recipe_source": vl.source_of(export.recipe),
         "recipe_rules": {
-            g: vl.recipe_rules(export.recipe, (graphs.get(g) or {}).get("generated"))
+            g: vl.recipe_rules(
+                export.recipe,
+                (graphs.get(g) or {}).get("generated"),
+                readback=by_gptq and g in off_grid,
+                off_grid=off_grid.get(g),
+            )
             for g in GRAPHS
         },
         "verified": False,
         "outcome": so_far.outcome.value,
         "checks": [
-            c.as_dict() if not local(c.detail) else {**c.as_dict(), "detail": vl.PATH_LEFT_OUT}
+            {
+                k: vl.PATH_LEFT_OUT if k in ("detail", "caveat") and local(v) else v
+                for k, v in c.as_dict().items()
+            }
             for c in checks
         ],
         "checks_note": vl.PUBLISH_WHERE,
@@ -1305,6 +1461,7 @@ def folder_report(
         },
         "dtype_audit": {g: (graphs.get(g) or {}).get("dtype_audit") for g in GRAPHS},
         "generated_rule": {g: (graphs.get(g) or {}).get("generated") for g in GRAPHS},
+        "int4_weights": vl._no_local(export.int4, needles) if export.int4 is not None else None,
         "files": files.as_dict(),
         "shipped_bytes": files.total_bytes,
         "versions": result.versions,
@@ -1730,6 +1887,22 @@ def layer_norm_keepdim(torch):
     return forward
 
 
+def matmul_layer(torch, kn, b):
+    """x @ kn + b with `kn` (in, out): the matmul a graph writes, held as a module of its own so
+    that GPTQ measures what it reads (`kn_linear`). The same ops as the bare matmul and add."""
+
+    class MatMulLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.kn = torch.nn.Parameter(kn)
+            self.b = torch.nn.Parameter(b)
+
+        def forward(self, x):
+            return torch.matmul(x, self.kn) + self.b
+
+    return MatMulLayer()
+
+
 def vision_graph(torch, q, visual, grid):
     """The vision tower on one observation's patches (1, patches, channels): static per-image
     attention chunks, host-computed position embeddings and rotary tables, the patch Conv3d as a
@@ -1751,9 +1924,9 @@ def vision_graph(torch, q, visual, grid):
             super().__init__()
             self.v = visual
             proj = visual.patch_embed.proj
-            self.pe_w = nn.Parameter(proj.weight.detach().reshape(proj.weight.shape[0], -1).t()
-                                     .contiguous())
-            self.pe_b = nn.Parameter(proj.bias.detach().clone())
+            self.pe = matmul_layer(
+                torch, proj.weight.detach().reshape(proj.weight.shape[0], -1).t().contiguous(),
+                proj.bias.detach().clone())
             self.register_buffer("pos", pos.clone()[None])
             self.register_buffer("cos", cos.clone()[None, None])
             self.register_buffer("sin", sin.clone()[None, None])
@@ -1783,17 +1956,35 @@ def vision_graph(torch, q, visual, grid):
 
         def forward(self, pixel_values):
             v = self.v
-            h = torch.matmul(pixel_values, self.pe_w) + self.pe_b + self.pos
+            h = self.pe(pixel_values) + self.pos
             deep = []
-            for i, block in enumerate(v.blocks):
-                h = h + self.attn(block.attn, block.norm1(h))
-                h = h + block.mlp(block.norm2(h))
-                if i in v.deepstack_visual_indexes:
-                    merger = v.deepstack_merger_list[v.deepstack_visual_indexes.index(i)]
-                    deep.append(self.merge(merger, h))
+            for block in vision.layers:
+                h, merged = block(h)
+                if merged is not None:
+                    deep.append(merged)
             return (self.merge(v.merger, h), *deep)
 
-    return Vision().eval()
+    class Block(nn.Module):
+        """Vision block `i`, and the deepstack merger after it if there is one: h to (the next h,
+        the merged features or None). A module of its own, so that GPTQ replays the blocks one
+        by one (`sequential_gptq`); held apart from Vision, which reaches each weight once."""
+
+        def __init__(self, block, i):
+            super().__init__()
+            self.block = block
+            v = visual
+            self.merger = (v.deepstack_merger_list[v.deepstack_visual_indexes.index(i)]
+                           if i in v.deepstack_visual_indexes else None)
+
+        def forward(self, h):
+            block = self.block
+            h = h + vision.attn(block.attn, block.norm1(h))
+            h = h + block.mlp(block.norm2(h))
+            return h, (vision.merge(self.merger, h) if self.merger is not None else None)
+
+    vision = Vision().eval()
+    vision.layers = [Block(block, i).eval() for i, block in enumerate(visual.blocks)]
+    return vision
 
 
 def llm_graph(torch, q, lm, width, runs):
@@ -1860,14 +2051,31 @@ def llm_graph(torch, q, lm, width, runs):
             sin = ((f.sin() * self.scale) * self.msk).sum(0)
             cos, sin = torch.cat([cos, cos], -1), torch.cat([sin, sin], -1)
             h = self.scatter(inputs_embeds, image)
-            for i, layer in enumerate(self.t.layers):
-                h = h + self.attn(layer.self_attn, layer.input_layernorm(h), cos, sin)
-                h = h + layer.mlp(layer.post_attention_layernorm(h))
-                if i < 3:
-                    h = h + self.scatter(None, (deep0, deep1, deep2)[i])
+            for block in llm.layers:
+                h = block(h, cos, sin, (deep0, deep1, deep2))
             return h
 
-    return LLM().eval()
+    class Block(nn.Module):
+        """Layer `i` on (h, cos, sin, the three deepstack features): every layer is called alike,
+        so that GPTQ replays them one by one (`sequential_gptq`); held apart from LLM, which
+        reaches each weight once."""
+
+        def __init__(self, layer, i):
+            super().__init__()
+            self.layer = layer
+            self.i = i
+
+        def forward(self, h, cos, sin, deep):
+            layer = self.layer
+            h = h + llm.attn(layer.self_attn, layer.input_layernorm(h), cos, sin)
+            h = h + layer.mlp(layer.post_attention_layernorm(h))
+            if self.i < 3:
+                h = h + llm.scatter(None, deep[self.i])
+            return h
+
+    llm = LLM().eval()
+    llm.layers = [Block(layer, i).eval() for i, layer in enumerate(lm.layers)]
+    return llm
 
 
 SCOPED_CALLERS = ("lerobot.", "transformers.", "diffusers.")
@@ -1958,13 +2166,24 @@ class Attention3D:
         return attn.to_out[1](attn.to_out[0](o))
 
 
-def head_graph(torch, head, eid, width, image_positions):
-    """The action head on the backbone's features right-padded to `width`: the embodiment's own
-    weights, a key mask in the VL self-attention, the image mask a constant, expand as matmul,
-    3-D attention; the noise an input, the four Euler steps unrolled."""
-    from diffusers.models.attention_processor import Attention
-    from transformers.feature_extraction_utils import BatchFeature
+def one_row_as_linear(torch, m, bmm):
+    """A sliced embodiment table's forward: on an input of one row (the state encoder's), x @ W
+    as a 2-D linear, which litert_torch writes as FULLY_CONNECTED; LeRobot's torch.bmm there
+    becomes a BATCH_MATMUL, which no int4 rule takes. On more rows LeRobot's own `bmm`, which
+    litert_torch already writes as FULLY_CONNECTED."""
 
+    def forward(x, cat_ids):
+        if x.dim() != 3 or x.shape[1] != 1:
+            return bmm(x, cat_ids)
+        y = torch.nn.functional.linear(x.reshape(-1, x.shape[-1]), m.W[0].t(), m.b[0])
+        return y.reshape(x.shape[0], 1, -1)
+
+    return forward
+
+
+def one_embodiment(torch, head, eid):
+    """Every per-embodiment table of `head` (W (embodiments, in, out), b) cut to embodiment
+    `eid`'s; returns how many."""
     nn = torch.nn
     sliced = 0
     for m in head.modules():
@@ -1973,6 +2192,34 @@ def head_graph(torch, head, eid, width, image_positions):
             m.W = nn.Parameter(m.W.data[eid:eid + 1].clone())
             m.b = nn.Parameter(m.b.data[eid:eid + 1].clone())
             sliced += 1
+    return sliced
+
+
+def tables_as_linear(torch, head):
+    """Every one-embodiment table of `head` (`one_embodiment`) reading a one-row input as a
+    linear layer (`one_row_as_linear`), for the graph GPTQ writes alone: the float graphs the
+    other recipes quantize keep LeRobot's BATCH_MATMUL, whose constant fp16 leaves float32.
+    Returns how many."""
+    nn = torch.nn
+    done = 0
+    for m in head.modules():
+        weight = getattr(m, "W", None)
+        if (isinstance(weight, nn.Parameter) and weight.dim() == 3 and weight.shape[0] == 1
+                and hasattr(m, "b") and "forward" not in m.__dict__):
+            m.forward = one_row_as_linear(torch, m, m.forward)
+            done += 1
+    return done
+
+
+def head_graph(torch, head, eid, width, image_positions):
+    """The action head on the backbone's features right-padded to `width`: the embodiment's own
+    weights, a key mask in the VL self-attention, the image mask a constant, expand as matmul,
+    3-D attention; the noise an input, the four Euler steps unrolled."""
+    from diffusers.models.attention_processor import Attention
+    from transformers.feature_extraction_utils import BatchFeature
+
+    nn = torch.nn
+    sliced = one_embodiment(torch, head, eid)
     image = torch.zeros(1, width, dtype=torch.bool)
     image[0, image_positions] = True
 
@@ -2316,8 +2563,8 @@ def vanishing_weights(path, block):
 
 def generated_rule(path, select, block, vanishing):
     """One generated rule's selection on the float file (`generated_fully_connected`), with the
-    weights `vanishing_weights` found (`vanishing`: their ops' scopes and how many) written int8:
-    for "unaligned_or_vanishing" (GR00T's int4) added to the unaligned ones, and for
+    weights `vanishing_weights` found (`vanishing`: their ops' scopes and how many) written int4
+    channelwise: for "unaligned_or_vanishing" (GR00T's int4) added to the unaligned ones, and for
     "single_block" left out, so that no weight is given two configurations."""
     scopes, count = vanishing
     if select == "single_block":
@@ -2329,39 +2576,43 @@ def generated_rule(path, select, block, vanishing):
     return generated
 
 
-def recipe_answer(spec, entry, np, torch, inputs, records, lay, post, vanishing):
+def recipe_answer(spec, entry, np, torch, inputs, records, lay, post, vanishing, gptq=None):
     """One recipe: each graph quantized from its float file, audited and compared, then the four
-    chained. `vanishing` caches `vanishing_weights` per graph and block across recipes."""
+    chained. `vanishing` caches `vanishing_weights` per graph file and block across recipes.
+    int4 with GPTQ's weights (`gptq`) is quantized from the GPTQ graphs instead
+    (`int4_from_gptq`); an int4 GPTQ did not finish never gets here (`recipes_then_int4`)."""
     from pathlib import Path
 
     def vanishing_of(g, src, block):
-        if (g, block) not in vanishing:
-            vanishing[(g, block)] = vanishing_weights(str(src), block)
-        return vanishing[(g, block)]
+        if (str(src), block) not in vanishing:
+            vanishing[(str(src), block)] = vanishing_weights(str(src), block)
+        return vanishing[(str(src), block)]
 
     started = time.time()
     out_dir = Path(entry["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    graphs_answer = {}
+    graphs_answer = {g: {"generated": None, "quantize_seconds": None} for g in GRAPHS}
+    int4 = None
+    if entry.get("gptq") and gptq is not None:
+        int4 = {k: v for k, v in gptq.items() if k != "grid"}
+        if gptq["method"] == "gptq":
+            int4 = int4_from_gptq(spec, entry, np, gptq, graphs_answer, out_dir, vanishing_of)
+        if int4["method"] != "gptq":
+            # The quantizer refused GPTQ's weights: no int4 rounded to nearest in their place.
+            return gptq_not_finished(int4)
     for g in GRAPHS:
         src = Path(spec["float_dir"]) / f"{g}.tflite"
         dst = out_dir / f"{g}.tflite"
-        block = {"generated": None, "quantize_seconds": None}
-        if entry["quantizer"] is None:
+        block = graphs_answer[g]
+        if int4 is not None and int4["method"] == "gptq":
+            # Built by `int4_from_gptq`, from the file the audit reads its selection off.
+            if g in gptq["graphs"]:
+                src = Path(spec["gptq_float_dir"]) / f"{g}.tflite"
+        elif entry["quantizer"] is None:
             phase("quantize", lambda: link_or_copy(src, dst))
         else:
-            recipe = phase("recipe", lambda: quantizer_recipe(entry["quantizer"]))
-            if entry.get("generated"):
-                block["generated"] = []
-                for extra in entry["generated"]:
-                    gone = phase("recipe", lambda: vanishing_of(g, src, extra["block"]))
-                    one = phase("recipe", lambda: generated_rule(
-                        str(src), extra["select"], extra["block"], gone))
-                    recipe = phase("recipe", lambda: with_generated(recipe, one, extra["rule"]))
-                    block["generated"].append(one)
-            began = time.time()
-            phase("quantize", lambda: quantize(src, dst, recipe))
-            block["quantize_seconds"] = time.time() - began
+            block["generated"] = build_graph(entry, src, dst, entry["quantizer"], g, vanishing_of,
+                                             block)
         marked = phase("audit", lambda: vanishing_of(g, src, entry["weight_block"]))[0]
         block["dtype_audit"] = phase("audit", lambda: {
             **audit(str(dst)),
@@ -2379,8 +2630,124 @@ def recipe_answer(spec, entry, np, torch, inputs, records, lay, post, vanishing)
                                         lay["pad_token_id"], post))
     del graphs
     gc.collect()
-    return {"ok": True, "graphs": graphs_answer, "e2e": block, "threads": spec["threads"],
-            "seconds": time.time() - started}
+    answer = {"ok": True, "graphs": graphs_answer, "e2e": block, "threads": spec["threads"],
+              "seconds": time.time() - started}
+    if int4 is not None:
+        answer["int4_weights"] = int4
+    return answer
+
+
+def noise_shape(policy):
+    cfg = policy._groot_model.config
+    return (1, int(cfg.action_horizon), int(cfg.max_action_dim))
+
+
+# What a calibration record keeps of `record`'s: the graphs' inputs, not LeRobot's intermediates.
+CALIBRATION_KEEPS = ("input_ids", "attention_mask", "pixel_values", "image_grid_thw",
+                     "position_ids", "state", "embodiment_id", "noise")
+
+
+def calibration_record(torch, policy):
+    """One calibration frame (already preprocessed) through `record`, kept light: the inputs
+    the graphs are fed."""
+    def one(batch, noise):
+        r = record(torch, policy, lambda b: b, [batch], [noise])[0]
+        return {k: r[k] for k in CALIBRATION_KEEPS}
+    return one
+
+
+def fits_layout(policy, lay):
+    """Whether a calibration record is one the graphs were cut for (`layout`): one prompt no
+    wider than the graphs, unpadded, the same image grid and image token positions, the same
+    embodiment."""
+    def fits(r):
+        try:
+            got = layout(policy, [r], lay["width"])
+        except ValueError:
+            return False
+        return all(got[k] == lay[k] for k in ("grid", "image_positions", "embodiment_id"))
+    return fits
+
+
+def groot_stages(torch, np, modules, records, lay, table, embed=None, heads=None):
+    """GPTQ's stages for GR00T (`graphs_gptq`): the vision graph on each frame's patches, the
+    language model on the padded prompt's embedding and the quantized vision graph's outputs,
+    the action head on the quantized language model's features with the frame's state and noise,
+    each fed as `chain` feeds the graphs. The vision and language blocks are replayed one by one
+    (`vision_graph`, `llm_graph` keep them in `layers`). `embed(ids)` gives the padded prompt's
+    embedding (by default `table`'s rows); `heads(items, features)` gives the head's stages in the
+    head graph's place, from `items()`, which computes every frame's features once the language
+    model is quantized, and `features(i)`, frame i's (padded features, key mask)."""
+    width, pad = lay["width"], lay["pad_token_id"]
+    held = {}
+
+    def pixels(r):
+        return torch.from_numpy(r["pixel_values"].reshape(1, *r["pixel_values"].shape[-2:])
+                                .numpy())
+
+    def llm_feed(i):
+        r = records[i]
+        ids = padded_ids(np, r["input_ids"], width, pad).astype(np.int64)
+        emb = table[torch.from_numpy(ids)] if embed is None else embed(ids)
+        pos = torch.from_numpy(padded_positions(np, r["position_ids"], width))
+        return emb, pos
+
+    def llm_items():
+        for i, r in enumerate(records):
+            with torch.no_grad():
+                held[i] = [v.detach().clone() for v in modules["vision"](pixels(r))]
+        return list(range(len(records)))
+
+    def llm_run(i):
+        emb, pos = llm_feed(i)
+        return modules["llm"](emb, pos, *held[i])
+
+    def head_items():
+        for i, r in enumerate(records):
+            with torch.no_grad():
+                feats = llm_run(i)
+            n = int(r["input_ids"].shape[1])
+            padded = torch.zeros(1, width, feats.shape[2])
+            padded[:, :n] = feats[:, :n]
+            mask = torch.zeros(1, width, dtype=torch.bool)
+            mask[0, :n] = True
+            held[i] = (padded, mask)
+        return list(range(len(records)))
+
+    def head_run(i):
+        padded, mask = held[i]
+        r = records[i]
+        return modules["head"](padded, mask, r["state"], r["noise"])
+
+    head = ([{"name": "head", "modules": [modules["head"]], "items": head_items,
+              "run": head_run}] if heads is None else heads(head_items, lambda i: held[i]))
+    return [{"name": "vision", "modules": [modules["vision"], modules["vision"].layers],
+             "items": lambda: list(range(len(records))),
+             "run": lambda i: modules["vision"](pixels(records[i]))},
+            {"name": "llm", "modules": [modules["llm"], modules["llm"].layers],
+             "items": llm_items, "run": llm_run},
+            *head]
+
+
+def int4_by_gptq(spec, torch, np, litert_torch, policy, modules, inputs, lay, table, recorded):
+    """`graphs_int4_by_gptq` over GR00T's vision, language model and head graphs
+    (`groot_stages`), on the calibration frames `recorded` gives (`frames_now`, run while the
+    policy was LeRobot's own: `head_graph` cuts its embodiment tables to one row)."""
+    return graphs_int4_by_gptq(
+        spec, torch, np, litert_torch, policy, modules, inputs, calibration_record(torch, policy),
+        fits_layout(policy, lay),
+        lambda records, store: groot_stages(torch, np, modules, records, lay, table),
+        ("vision", "llm", "head"), recorded=recorded)
+
+
+def peak_rss():
+    try:
+        import resource
+    except ImportError:  # Windows
+        return None
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # ru_maxrss is bytes on macOS and kilobytes on Linux.
+    return int(peak if sys.platform == "darwin" else peak * 1024)
 
 
 def interface(policy, pre, lay):
@@ -2451,6 +2818,12 @@ def main(spec, answer):
     inputs = phase("inputs", lambda: graph_inputs(torch, np, records, lay, width,
                                                   lay["pad_token_id"], table))
     counts = {}
+    wants_gptq = gptq_will_run(spec)
+    # The calibration frames through the policy as LeRobot runs it, before `head_graph` cuts its
+    # embodiment tables to one row (an embodiment id past 0 would index past it) and the build
+    # patches LayerNorm.
+    recorded = (frames_now(torch, spec, policy, calibration_record(torch, policy),
+                           fits_layout(policy, lay)) if wants_gptq else None)
 
     def build():
         torch.nn.LayerNorm.forward = layer_norm_keepdim(torch)
@@ -2486,18 +2859,24 @@ def main(spec, answer):
         str(float_dir / f"{g}.tflite"))) for g in GRAPHS}
     answer["embed_ops"] = sorted(phase("export", lambda: audit(str(float_dir / "embed.tflite")))
                                  ["ops"])
-    del modules, policy, backbone, lm
-    gc.collect()
     vanishing = {}
-    for entry in spec["recipes"]:
-        try:
-            answer["recipes"][entry["name"]] = recipe_answer(spec, entry, np, torch, inputs,
-                                                             records, lay, post, vanishing)
-        except Stopped as exc:
-            answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
-                                                "reason": str(exc)}
+
+    def one(entry, gptq):
+        return recipe_answer(spec, entry, np, torch, inputs, records, lay, post, vanishing, gptq)
+
+    def make_gptq():
+        # After the float graphs and the other recipes: they never see GPTQ's weights, nor the
+        # state encoder's tables as linear layers.
+        answer["patches"]["counts"]["tables_as_linear"] = tables_as_linear(
+            torch, policy._groot_model.action_head)
+        return int4_by_gptq(spec, torch, np, litert_torch, policy, modules, inputs, lay, table,
+                            recorded)
+
+    if not wants_gptq:
+        # Nothing reads the policy again: freed before the recipes, as 0.13.3 did.
+        del modules, policy, backbone, lm
         gc.collect()
-    return answer
+    return recipes_then_int4(spec, answer, one, make_gptq)
 
 
 if __name__ == "__main__":
@@ -2507,8 +2886,8 @@ if __name__ == "__main__":
         answer = main(spec, answer)
     except Stopped as exc:
         answer.update({"ok": False, "phase": exc.phase, "reason": str(exc)})
-    with open(spec["answer"], "w", encoding="utf-8") as f:
-        json.dump(answer, f)
+    answer["peak_rss_bytes"] = peak_rss()
+    write_answer(spec, answer)
 '''
 
 # How every GR00T script loads the policy: built from LeRobot's N1.7 defaults, every weight from
@@ -2552,7 +2931,11 @@ def groot_load(path):
 '''
 
 GROOT_EXPORT_SCRIPT: Final = (
-    _GROOT_SCRIPT_HEAD + vl.SCRIPT_TOOLS + GROOT_LOADER_SOURCE + _GROOT_SCRIPT_BODY
+    _GROOT_SCRIPT_HEAD
+    + vl.SCRIPT_TOOLS
+    + GROOT_LOADER_SOURCE
+    + vl.graphs_int4_sources()
+    + _GROOT_SCRIPT_BODY
 )
 
 # The GR00T folder as verify serves it, offline and in LIBERO (`vla_verify`): the policy loaded

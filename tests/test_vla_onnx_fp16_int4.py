@@ -82,9 +82,9 @@ INT4_AUDIT = {
     "quantizable_weights": 297,
     "float_weights": [],
     "matmul_nbits": 1379,
-    "matmul_nbits_by_bits": {"4": 1336, "8": 43},
+    "matmul_nbits_by_bits": {"4": 1379},
     "matmul_nbits_by_block": {"32": 1379},
-    "weights_by_bits": {"4": 291, "8": 6},
+    "weights_by_bits": {"4": 297},
 }
 
 
@@ -146,13 +146,17 @@ def test_without_int4_there_is_no_calibration(run, tmp_path):
     assert run.spec["calibration"] is None and result.calibration is None
 
 
-def test_a_policy_that_is_not_a_tune_output_tells_the_script_why_there_is_no_split(run, tmp_path):
-    _answering(run, _int4_record(method="round_to_nearest", reason="no split"))
-    run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
-    assert run.spec["calibration"] is None
-    assert "records no split" in run.spec["calibration_reason"]
+def test_a_tune_output_that_records_no_split_converts_no_int4_and_says_what_to_do(run, tmp_path):
+    from litetune import vla_litert
+
+    _answering(run, _int4_record())
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
+    assert run.calls == [] and _published(tmp_path) == []
+    detail = _detail(result, vla_litert.CALIBRATION_CHECK)
+    assert _checks(result)[vla_litert.CALIBRATION_CHECK] == "could_not_check"
+    assert "records no split" in detail and "run litetune prepare" in detail
     # convert onnx has no --calibration-data to name.
-    assert "--calibration-data" not in run.spec["calibration_reason"]
+    assert "--calibration-data" not in detail
 
 
 # ---------------------------------------------------------------------------
@@ -185,19 +189,24 @@ def test_fp16_and_int4_are_published_with_what_they_hold(run, tmp_path):
     assert any("int4: " in line for line in summarise(result))
 
 
-def test_rounded_int4_passes_with_the_reason_as_a_caveat(run, tmp_path):
-    _answering(run, _int4_record(method="round_to_nearest", reason="no split to calibrate on"))
-    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
-    check = next(c for c in result.exports[0].checks.checks if c.name.startswith("vla onnx int4"))
-    assert check.outcome is Outcome.PASSED
-    assert check.caveat == int4_gptq.rounded_caveat("no split to calibrate on")
-    assert any("rounded to nearest" in t and "0.3725" in t for t in result.exports[0].limitations)
-    assert _published(tmp_path) == ["int4"]
+def _calibrated(tmp_path: Path) -> Path:
+    model = _tune_output(tmp_path)
+    _record_split(model, _split(tmp_path))
+    return model
 
 
-def test_int4_without_the_scripts_account_is_taken_as_rounded(run, tmp_path):
+def test_int4_the_script_rounded_to_nearest_is_could_not_check_and_not_published(run, tmp_path):
+    _answering(run, _int4_record(method="round_to_nearest", reason="too few frames"))
+    result = run_vla_onnx_export(_request(_calibrated(tmp_path), tmp_path, recipes=("int4",)))
+    name = INT4_CHECK.format(recipe="int4")
+    assert _checks(result)[name] == "could_not_check"
+    assert "too few frames" in _detail(result, name)
+    assert _published(tmp_path) == []
+
+
+def test_int4_without_the_scripts_account_is_could_not_check(run, tmp_path):
     _answering(run, None)
-    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
+    result = run_vla_onnx_export(_request(_calibrated(tmp_path), tmp_path, recipes=("int4",)))
     assert _checks(result)["vla onnx int4 weights int4"] == "could_not_check"
     assert _published(tmp_path) == []
 
@@ -216,7 +225,7 @@ def test_an_int4_file_that_does_not_hold_the_written_weights_is_not_published(
     run, tmp_path, file_check, outcome, said
 ):
     _answering(run, _int4_record(file_check=file_check))
-    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
+    result = run_vla_onnx_export(_request(_calibrated(tmp_path), tmp_path, recipes=("int4",)))
     name = INT4_CHECK.format(recipe="int4")
     assert _checks(result)[name] == outcome
     assert said in _detail(result, name)
@@ -244,7 +253,7 @@ def test_an_int4_file_that_does_not_hold_the_written_weights_is_not_published(
 )
 def test_a_file_whose_weights_contradict_the_recipe_fails(run, tmp_path, recipe, over, said):
     _answering(run, _int4_record(), {recipe: over})
-    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=(recipe,)))
+    result = run_vla_onnx_export(_request(_calibrated(tmp_path), tmp_path, recipes=(recipe,)))
     name = f"vla onnx dtype audit {recipe}"
     assert _checks(result)[name] == "failed"
     assert said in _detail(result, name)
@@ -258,26 +267,29 @@ def test_an_audit_that_does_not_say_which_weights_it_held_is_could_not_check(rec
     assert audit_verdict(recipe, audit).outcome is Outcome.UNCHECKED
 
 
-def test_partly_rounded_int4_passes_with_the_count_as_a_caveat():
+def test_a_weight_no_frame_reached_makes_int4_could_not_check():
     check = int4_verdict(
         "int4", _int4_record(weights_rounded=["x"], weights_without_layer=["v", "w"])
     )
-    assert check.outcome is Outcome.PASSED
-    assert "1 rounded to nearest, never reached" in check.detail
-    assert "2 weight(s) no single torch layer equals" in check.detail
-    assert check.caveat == int4_gptq.rounded_caveat(
-        "3 of the 3 weights, which GPTQ had no input statistics for"
-    )
-    assert int4_verdict("int4", _int4_record()).caveat is None
+    assert check.outcome is Outcome.UNCHECKED
+    assert "no calibration frame reached the layer(s) of 1 weight(s) (x)" in check.detail
 
 
-def test_a_partly_rounded_int4_says_so_in_its_report_and_summary(run, tmp_path):
+def test_weights_no_single_layer_equals_make_int4_could_not_check():
+    # Rounded to nearest, they passed with a caveat.
+    check = int4_verdict("int4", _int4_record(weights_without_layer=["v", "w"]))
+    assert check.outcome is Outcome.UNCHECKED
+    assert "2 weight(s) of the graphs no single torch layer equals (v, w)" in check.detail
+    good = int4_verdict("int4", _int4_record())
+    assert good.outcome is Outcome.PASSED and good.caveat is None
+
+
+def test_a_partly_rounded_int4_is_not_published_and_its_summary_says_why(run, tmp_path):
     _answering(run, _int4_record(weights_rounded=["x"]))
-    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
-    assert _published(tmp_path) == ["int4"]
-    limitations = _report(tmp_path, "int4")["limitations"]
-    assert any("1 of the 3 weights" in t and "0.3725" in t for t in limitations)
-    assert any(line.startswith("  ! vla onnx int4 weights int4") for line in summarise(result))
+    result = run_vla_onnx_export(_request(_calibrated(tmp_path), tmp_path, recipes=("int4",)))
+    assert _published(tmp_path) == []
+    assert _checks(result)[INT4_CHECK.format(recipe="int4")] == "could_not_check"
+    assert any("vla onnx int4 weights int4" in line for line in summarise(result))
 
 
 @pytest.mark.parametrize(
@@ -638,12 +650,13 @@ def test_the_int4_audit_finds_a_matmul_still_fed_a_constant_its_sites_do_not_kno
     assert s["float_weights"](src, dst, "int4")["float_weights"] == ["hidden"]
 
 
-# A GPTQ step that cannot run, or starts and raises, leaves int4 rounded and says why, as
-# convert litertlm's int4_by_gptq does (docs/formats.md, "int4 by GPTQ for a VLA policy").
+# A GPTQ step that cannot run, or starts and raises, is GPTQ unfinished and says why, as
+# convert litertlm's int4_by_gptq is (docs/formats.md, "int4 by GPTQ for a VLA policy"); the host
+# publishes nothing for it.
 
 
 class _Layer:
-    """A torch linear layer as far as `protected_layers` looks."""
+    """A torch linear layer as far as the script looks."""
 
 
 FAKE_TORCH = type("torch", (), {"nn": type("nn", (), {"Linear": _Layer})})
@@ -667,7 +680,7 @@ DATASET_PROBLEM = (
 )
 
 
-def test_a_calibration_step_that_raises_leaves_int4_rounded_with_its_reason(core):
+def test_a_calibration_step_that_raises_is_gptq_unfinished_with_its_reason(core):
     import numpy as np
 
     s, gptq_core = core
@@ -677,9 +690,9 @@ def test_a_calibration_step_that_raises_leaves_int4_rounded_with_its_reason(core
         raise ValueError(DATASET_PROBLEM)
 
     s["calibration_batches"] = broken
-    spec = {"calibration": {"min_frames": 1, "seed": 0, "batch": 1}, "protected_layers": []}
+    spec = {"calibration": {"min_frames": 1, "seed": 0, "batch": 1}}
     grid, record = s["int4_weights"](spec, FAKE_TORCH, np, policy, None)
-    assert record["method"] == "round_to_nearest"
+    assert record["method"] == "gptq_unfinished"
     assert record["reason"].startswith(f"the GPTQ step failed: ValueError: {DATASET_PROBLEM}")
     # The frame that raised it, which the script's stderr would not keep on exit 0.
     assert "in broken" in record["reason"]
@@ -688,7 +701,7 @@ def test_a_calibration_step_that_raises_leaves_int4_rounded_with_its_reason(core
     assert k == 64 and (q == rq).all() and (scales == rs).all()
 
 
-def test_gptq_that_raises_part_way_leaves_every_weight_rounded_with_its_reason(core):
+def test_gptq_that_raises_part_way_is_gptq_unfinished_with_its_reason(core):
     import numpy as np
 
     s, gptq_core = core
@@ -710,9 +723,9 @@ def test_gptq_that_raises_part_way_leaves_every_weight_rounded_with_its_reason(c
         return rounding(np_, core_, w_, h, hinv=hinv)
 
     s["on_grid"] = on_grid
-    spec = {"calibration": {"min_frames": 1, "seed": 0, "batch": 1}, "protected_layers": []}
+    spec = {"calibration": {"min_frames": 1, "seed": 0, "batch": 1}}
     grid, record = s["int4_weights"](spec, FAKE_TORCH, np, policy, None)
-    assert record["method"] == "round_to_nearest"
+    assert record["method"] == "gptq_unfinished"
     assert record["reason"].startswith(
         "the GPTQ step failed: LinAlgError: Matrix is not positive definite\n…"
     )
@@ -737,64 +750,40 @@ def test_a_long_reason_keeps_the_error_and_the_frame_that_raised_it():
     assert check.detail.endswith("raise X")
 
 
-def test_a_rounded_int4_whose_reason_names_a_local_path_is_published_without_it(run, tmp_path):
-    model = _tune_output(tmp_path)
+def test_a_rounded_int4_whose_reason_names_a_local_path_is_not_published(run, tmp_path):
+    model = _calibrated(tmp_path)
     reason = f"the GPTQ step failed: ValueError: LeRobot loads the dataset from {model}"
     _answering(run, _int4_record(method="round_to_nearest", reason=reason))
     result = run_vla_onnx_export(_request(model, tmp_path, recipes=("int4",)))
-    assert result.outcome is Outcome.PASSED, _checks(result)
-    assert _published(tmp_path) == ["int4"]
-    text = (tmp_path / "out" / "int4" / REPORT_NAME).read_text(encoding="utf-8")
-    assert str(model) not in text
+    assert _checks(result)[INT4_CHECK.format(recipe="int4")] == "could_not_check"
+    assert _published(tmp_path) == []
 
 
 # ---------------------------------------------------------------------------
-# The layers int4 keeps at 8 bits (ONNX)
+# Every linear weight 4 bits (ONNX)
 # ---------------------------------------------------------------------------
 
 
-def test_onnx_int4_spec_and_report_record_protected_layers(run, tmp_path):
-    from litetune.vla_litert import PROTECTED_INT8
-
+def test_onnx_int4_spec_and_report_keep_no_layer_at_8_bits(run, tmp_path):
     model = _tune_output(tmp_path)
     _record_split(model, _split(tmp_path))
-    _answering(
-        run,
-        _int4_record(
-            protected_layers=["action_in_proj"],
-            protected_weights=["m.action_in_proj.weight"],
-            protected_bits=8,
-            weights_gptq=2,
-        ),
-    )
+    _answering(run, _int4_record(weights_gptq=2))
     result = run_vla_onnx_export(_request(model, tmp_path, recipes=("int4",)))
     assert result.outcome is Outcome.PASSED, _checks(result)
-    assert run.spec["protected_layers"] == list(PROTECTED_INT8)
+    assert not any("protected" in k for k in run.spec)
     report = _report(tmp_path, "int4")
     nbits = report["exporter"]["matmul_nbits"]
-    assert nbits["bits"] == 4 and nbits["protected_bits"] == 8
-    assert nbits["protected_layers"] == list(PROTECTED_INT8)
+    assert nbits["bits"] == 4 and not any("protected" in k for k in nbits)
     held = next(c for c in report["checks"] if c["name"] == INT4_CHECK.format(recipe="int4"))
-    assert "caveat" not in held and "1 weight(s) kept at 8 bits" in held["detail"]
-
-
-def test_an_onnx_layer_kept_at_8_bits_but_not_found_in_the_graph_is_said_aloud(run, tmp_path):
-    model = _tune_output(tmp_path)
-    _record_split(model, _split(tmp_path))
-    _answering(run, _int4_record(protected_missing=["v.0"], weights_rounded=["r"]))
-    result = run_vla_onnx_export(_request(model, tmp_path, recipes=("int4",)))
-    assert result.outcome is Outcome.PASSED, _checks(result)
-    report = _report(tmp_path, "int4")
-    held = next(c for c in report["checks"] if c["name"] == INT4_CHECK.format(recipe="int4"))
-    said = "1 layer(s) int4 keeps at int8 were not found in the exported graph"
-    assert said in held["caveat"] and "1 of the" in held["caveat"]
-    assert any(said in x for x in report["limitations"])
+    assert "caveat" not in held and "8 bits" not in held["detail"]
+    assert not any("int8" in x for x in report["limitations"])
 
 
 @pytest.mark.parametrize(
     ("over", "outcome", "said"),
     [
         ({"matmul_nbits_by_bits": {"8": 1379}}, Outcome.FAILED, "4-bit"),
+        ({"matmul_nbits_by_bits": {"4": 1336, "8": 43}}, Outcome.FAILED, "4-bit nodes only"),
         ({"matmul_nbits_by_bits": {"4": 1370, "2": 9}}, Outcome.FAILED, "by bits"),
         ({"matmul_nbits_by_block": {"64": 1379}}, Outcome.FAILED, "block"),
         ({"matmul_nbits_by_bits": {"4": 100}}, Outcome.FAILED, "by bits"),
@@ -809,43 +798,21 @@ def test_int4_audit_verdict_checks_matmulnbits_bit_widths_and_block_sizes(over, 
     assert said in check.detail
 
 
-def test_int8_packing_round_trips_and_pads_unaligned_widths(core):
-    import numpy as np
-
-    s, _ = core
-    q = np.array([[-128, 127, 0, -1, 1] + [0] * 27, [42, -99] + [0] * 30], dtype=np.int8)
-    scales = np.array([[0.25], [0.125]], dtype=np.float32)
-    packed, flat = s["pack_int8"](np, q, scales, 32)
-    assert packed.shape == (2, 1, 32) and packed.dtype == np.uint8
-    assert packed[0, 0, 0] == 0 and packed[0, 0, 1] == 255 and packed[0, 0, 2] == 128
-    assert flat.tolist() == [0.25, 0.125]
-    assert (s["unpack_int8"](np, packed, 2, 32) == q).all()
-
-    rng = np.random.default_rng(0)
-    w = rng.standard_normal((6, 720)).astype(np.float32)
-    w[0, :] = 0.0
-    q8, s8 = s["on_grid_int8"](np, w, 32)
-    assert q8.shape == (6, 736) and s8.shape == (6, 23)
-    assert (q8[:, 720:] == 0).all() and (q8[0] == 0).all()
-    back = (q8.astype(np.float32) * np.repeat(s8, 32, axis=1))[:, :720]
-    assert np.abs(back - w).max() < np.abs(w).max() / 100
-
-
-def test_int4_weights_protects_named_layers_at_8bit_even_without_calibration(core):
+def test_int4_weights_puts_every_layer_at_4_bits_with_and_without_calibration(core):
     from types import SimpleNamespace
 
     import numpy as np
 
     s, gptq_core = core
     rng = np.random.default_rng(3)
-    w_prot = rng.standard_normal((16, 32)).astype(np.float32)
+    w_in = rng.standard_normal((16, 32)).astype(np.float32)
     w_main = rng.standard_normal((16, 64)).astype(np.float32)
     s["weight_sites"] = lambda model: [
         (None, "m.action_in_proj.weight", "nk", None),
         (None, "m.main.weight", "nk", None),
     ]
     s["layer_of"] = lambda np_, torch, policy, model, layouts: {
-        "m.action_in_proj.weight": ("action_in_proj", w_prot),
+        "m.action_in_proj.weight": ("action_in_proj", w_in),
         "m.main.weight": ("main", w_main),
     }
     policy = SimpleNamespace(
@@ -853,57 +820,39 @@ def test_int4_weights_protects_named_layers_at_8bit_even_without_calibration(cor
             named_modules=lambda: [("action_in_proj", _Layer()), ("main", _Layer())]
         )
     )
-    # Without calibration: main is int4 RTN, action_in_proj is 8-bit block-32.
-    spec = {"block": 32, "protected_layers": ["action_in_proj"], "calibration": None}
+    # Without calibration: both rounded to nearest on the 4-bit grid.
+    spec = {"block": 32, "calibration": None}
     grid, record = s["int4_weights"](spec, FAKE_TORCH, np, policy, None)
     assert record["method"] == "round_to_nearest"
-    assert record["protected_layers"] == ["action_in_proj"]
-    assert record["protected_weights"] == ["m.action_in_proj.weight"]
-    assert record["protected_bits"] == 8
-    q_p, s_p, k_p = grid["m.action_in_proj.weight"]
-    q_ref, s_ref = s["on_grid_int8"](np, w_prot, 32)
-    assert k_p == 32 and (q_p == q_ref).all() and (s_p == s_ref).all()
-    q_m, s_m, k_m = grid["m.main.weight"]
-    rq_m, rs_m, _ = s["on_grid"](np, gptq_core, w_main, None)
-    assert k_m == 64 and (q_m == rq_m).all() and (s_m == rs_m).all()
+    assert not any("protected" in k for k in record)
+    for name, w in (("m.action_in_proj.weight", w_in), ("m.main.weight", w_main)):
+        q, scales, k = grid[name]
+        rq, rs, _ = s["on_grid"](np, gptq_core, w, None)
+        assert k == w.shape[1] and (q == rq).all() and (scales == rs).all()
+        assert q.min() >= -8 and q.max() <= 7
 
-    assert record["protected_missing"] == []
-    # A layer kept at 8 bits whose weight no graph weight equals is named.
-    s["layer_of"] = lambda np_, torch, policy, model, layouts: {
-        "m.action_in_proj.weight": (None, w_prot),
-        "m.main.weight": ("main", w_main),
-    }
-    _, lost = s["int4_weights"](spec, FAKE_TORCH, np, policy, None)
-    assert lost["protected_missing"] == ["action_in_proj"] and lost["protected_weights"] == []
-    s["layer_of"] = lambda np_, torch, policy, model, layouts: {
-        "m.action_in_proj.weight": ("action_in_proj", w_prot),
-        "m.main.weight": ("main", w_main),
-    }
-
-    # With calibration: GPTQ receives ONLY non-protected targets, and protected stays 8-bit.
+    # With calibration: GPTQ receives every layer, action_in_proj included.
     seen_targets: list[list[str]] = []
     s["calibration_batches"] = lambda torch, policy_, cal: ([0], 1, list(range(10)), [])
 
     def fake_seq(torch, np_, core_, policy_, targets, batches, seed, quantise_group, **kw):
         seen_targets.append(sorted(targets))
+        quantise_group(["action_in_proj"], np.eye(32))
         quantise_group(["main"], np.eye(64))
-        return 10, {"main": 10}, "sequential"
+        return 10, {"action_in_proj": 10, "main": 10}, "sequential"
 
     s["sequential_gptq"] = fake_seq
-    spec_cal = {
-        "block": 32,
-        "protected_layers": ["action_in_proj"],
-        "calibration": {"min_frames": 1, "seed": 0, "batch": 1},
-    }
+    spec_cal = {"block": 32, "calibration": {"min_frames": 1, "seed": 0, "batch": 1}}
     grid2, record2 = s["int4_weights"](spec_cal, FAKE_TORCH, np, policy, None)
-    assert seen_targets == [["main"]]
-    assert record2["method"] == "gptq" and record2["weights_gptq"] == 1
+    assert seen_targets == [["action_in_proj", "main"]]
+    assert record2["method"] == "gptq" and record2["weights_gptq"] == 2
     assert record2["weights_rounded"] == []
-    assert record2["protected_weights"] == ["m.action_in_proj.weight"]
-    assert (grid2["m.action_in_proj.weight"][0] == q_ref).all()
+    q_g, s_g, _ = s["on_grid"](np, gptq_core, w_in, np.eye(32))
+    assert (grid2["m.action_in_proj.weight"][0] == q_g).all()
+    assert (grid2["m.action_in_proj.weight"][1] == s_g).all()
 
 
-def test_int4_graph_emits_mixed_8bit_and_4bit_matmulnbits_and_audits_both(onnx_core, tmp_path):
+def test_int4_graph_emits_4bit_matmulnbits_only_and_audits_them(onnx_core, tmp_path):
     import numpy as np
 
     onnx = pytest.importorskip("onnx")
@@ -912,40 +861,37 @@ def test_int4_graph_emits_mixed_8bit_and_4bit_matmulnbits_and_audits_both(onnx_c
     src, weights = _graph(np, tmp_path)
     model = onnx.load(str(src))
     layouts = {w: layout for _, w, layout, _ in s["weight_sites"](model)}
-    protected = {"val_9"}
     grid = {}
     for name, layout in layouts.items():
         w = np.ascontiguousarray(weights[name] if layout == "nk" else weights[name].T)
-        if name in protected:
-            q, scales = s["on_grid_int8"](np, w, 32)
-        else:
-            q, scales, _ = s["on_grid"](np, gptq_core, w, None)
+        q, scales, _ = s["on_grid"](np, gptq_core, w, None)
         grid[name] = (q, scales, w.shape[1])
-    written = s["int4_graph"](np, model, grid, 32, protected=protected)
+    written = s["int4_graph"](np, model, grid, 32)
+    assert {info["bits"] for info in written.values()} == {4}
     skip = {f"{w}_int{info['bits']}_scales" for w, info in written.items()}
     s["half_initializers"](np, model, 1024, skip)
-    dst = tmp_path / "int4_mixed" / "model.onnx"
+    dst = tmp_path / "int4_all" / "model.onnx"
     dst.parent.mkdir()
     s["save_external"](onnx, model, dst)
 
     out = onnx.load(str(dst), load_external_data=False)
     names = {t.name for t in out.graph.initializer}
-    assert "val_9_int8" in names and "val_9_int8_scales" in names
-    assert "val_9_int4" not in names
+    assert "val_9_int4" in names and "val_9_int4_scales" in names
+    assert not any(n.endswith("_int8") for n in names)
     assert "m.a.weight_int4" in names and "m.g.weight_int4" in names
     assert s["float_weights"](src, dst, "int4") == {"quantizable_weights": 3, "float_weights": []}
     assert s["int4_held"](np, dst, written) == {"weights": 3, "equal": 3, "differ": []}
     summary = s["nbits_summary"](dst)
     assert summary == {
         "matmul_nbits": 4,
-        "matmul_nbits_by_bits": {"4": 3, "8": 1},
+        "matmul_nbits_by_bits": {"4": 4},
         "matmul_nbits_by_block": {"32": 4},
-        "weights_by_bits": {"4": 2, "8": 1},
+        "weights_by_bits": {"4": 3},
     }
     full_audit = {**s["audit"](dst), **s["float_weights"](src, dst, "int4"), **summary}
     assert audit_verdict("int4", full_audit).outcome is Outcome.PASSED
 
-    # Exact parity against dequantized mixed 4-bit/8-bit reference in ONNX Runtime.
+    # Exact parity against the dequantized 4-bit reference in ONNX Runtime.
     m = onnx.load(str(src))
     for t in m.graph.initializer:
         if t.name in grid:
@@ -956,33 +902,66 @@ def test_int4_graph_emits_mixed_8bit_and_4bit_matmulnbits_and_audits_both(onnx_c
         elif t.name == "table":
             v = onnx.numpy_helper.to_array(t).astype(np.float16).astype(np.float32)
             t.CopyFrom(onnx.numpy_helper.from_array(v, t.name))
-    ref = tmp_path / "ref_mixed" / "model.onnx"
+    ref = tmp_path / "ref_all" / "model.onnx"
     ref.parent.mkdir()
     onnx.save_model(m, str(ref))
     ids = np.array([[0, 7, 31]], dtype=np.int64)
     assert np.allclose(_run(dst, ids), _run(ref, ids), rtol=1e-4, atol=1e-2)
 
-    # Tampering with val_9_int8_scales or changing its node bits attribute must be caught.
+    # Tampering with val_9_int4_scales or changing its node bits attribute must be caught.
     tampered = onnx.load(str(dst))
     for t in tampered.graph.initializer:
-        if t.name == "val_9_int8_scales":
+        if t.name == "val_9_int4_scales":
             v = onnx.numpy_helper.to_array(t) * 2
             t.CopyFrom(onnx.numpy_helper.from_array(v, t.name))
-    bad = tmp_path / "bad_int8" / "model.onnx"
+    bad = tmp_path / "bad_scales" / "model.onnx"
     bad.parent.mkdir()
     s["save_external"](onnx, tampered, bad)
     assert s["int4_held"](np, bad, written) == {"weights": 3, "equal": 2, "differ": ["val_9"]}
 
     wrong_bits = onnx.load(str(dst))
     for node in wrong_bits.graph.node:
-        if node.op_type == "MatMulNBits" and node.input[1] == "val_9_int8":
+        if node.op_type == "MatMulNBits" and node.input[1] == "val_9_int4":
             for attr in node.attribute:
                 if attr.name == "bits":
-                    attr.i = 4
+                    attr.i = 8
     bad_bits = tmp_path / "bad_bits" / "model.onnx"
     bad_bits.parent.mkdir()
     s["save_external"](onnx, wrong_bits, bad_bits)
     assert s["int4_held"](np, bad_bits, written) == {"weights": 3, "equal": 2, "differ": ["val_9"]}
+
+
+def test_the_untuned_int4_holds_the_token_table_int8_by_rows_and_every_weight_at_4_bits(
+    onnx_core, tmp_path
+):
+    import numpy as np
+
+    onnx = pytest.importorskip("onnx")
+
+    s, gptq_core = onnx_core
+    src, weights = _graph(np, tmp_path)
+    layouts = {w: layout for _, w, layout, _ in s["weight_sites"](onnx.load(str(src)))}
+    grid = {}
+    for name, layout in layouts.items():
+        w = np.ascontiguousarray(weights[name] if layout == "nk" else weights[name].T)
+        q, scales, _ = s["on_grid"](np, gptq_core, w, None)
+        grid[name] = (q, scales, w.shape[1])
+    s["int4_weights"] = lambda spec, torch, np_, policy, model: (
+        grid,
+        {"method": "round_to_nearest", "reason": "no split"},
+    )
+    s["TABLE_VALUES"] = 64 * 72
+    dst = tmp_path / "int4_untuned" / "model.onnx"
+    dst.parent.mkdir()
+    record = s["int4"]({"block": 32, "half_min_elements": 1024}, None, np, None, src, dst)
+    assert record["tables_int8"] == ["table_int8_rows", "table_row_scales"]
+    assert {info["bits"] for info in record["written"].values()} == {4}
+    out = onnx.load(str(dst))
+    dtypes = {t.name: t.data_type for t in out.graph.initializer}
+    assert dtypes["table_int8_rows"] == onnx.TensorProto.INT8
+    assert dtypes["table_row_scales"] == onnx.TensorProto.FLOAT
+    assert "table" not in dtypes
+    assert s["nbits_summary"](dst)["matmul_nbits_by_bits"] == {"4": 4}
 
 
 def test_onnx_int4_weights_runs_sequential_gptq_on_padded_widths_and_restores_model(core):
@@ -1038,30 +1017,23 @@ def test_onnx_int4_weights_runs_sequential_gptq_on_padded_widths_and_restores_mo
     float_h, _, _ = s["input_hessians"](
         torch, np, policy, {"l1": m.l1, "l2": m.l2}, iter(batches), 0
     )
-    spec = {
-        "block": 32,
-        "protected_layers": ["action_in_proj"],
-        "calibration": {"min_frames": 2, "seed": 0, "batch": 1},
-    }
+    spec = {"block": 32, "calibration": {"min_frames": 2, "seed": 0, "batch": 1}}
     grid, record = s["int4_weights"](spec, torch, np, policy, None)
     assert record["method"] == "gptq"
     assert "sequential" in record["hessians"]
-    assert record["protected_weights"] == ["m.action_in_proj.weight"]
-    assert record["weights_gptq"] == 2 and record["weights_rounded"] == []
+    assert record["weights_gptq"] == 3 and record["weights_rounded"] == []
     # Policy weights must be restored after ONNX int4_weights returns.
     assert torch.equal(m.l1.weight, orig_l1)
     assert torch.equal(m.l2.weight, orig_l2)
     assert torch.equal(m.action_in_proj.weight, orig_prot)
     # l2's grid must match sequential quantization against l1's quantized output, not float l1.
+    q0, s0, k0 = grid["m.action_in_proj.weight"]
+    w0_q = torch.from_numpy(gptq_core.dequantize(q0, s0)[:, :k0].copy())
     q1, s1, k1 = grid["m.l1.weight"]
     w1_q = torch.from_numpy(gptq_core.dequantize(q1, s1)[:, :k1].copy())
+    linear = torch.nn.functional.linear
     with torch.no_grad():
-        xq = torch.cat(
-            [
-                torch.relu(torch.nn.functional.linear(m.action_in_proj(b["x"]), w1_q))
-                for b in batches
-            ]
-        ).double()
+        xq = torch.cat([torch.relu(linear(linear(b["x"], w0_q), w1_q)) for b in batches]).double()
     h2_seq = (2.0 / len(xq)) * (xq.T @ xq).numpy()
     q2_seq, s2_seq, _ = s["on_grid"](np, gptq_core, w2, h2_seq)
     q2_float, _, _ = s["on_grid"](np, gptq_core, w2, float_h["l2"])
@@ -1069,7 +1041,8 @@ def test_onnx_int4_weights_runs_sequential_gptq_on_padded_widths_and_restores_mo
     assert (grid["m.l2.weight"][1] == s2_seq).all()
     assert not (grid["m.l2.weight"][0] == q2_float).all()
 
-    # Mid-way GPTQ error restores weights, rounds 4-bit weights cleanly, keeps protected at 8-bit.
+    # Mid-way GPTQ error restores weights and is GPTQ unfinished (the host publishes nothing);
+    # the grid the script still writes is every weight rounded to nearest at 4 bits.
     orig_on_grid = s["on_grid"]
     calls = 0
 
@@ -1087,11 +1060,96 @@ def test_onnx_int4_weights_runs_sequential_gptq_on_padded_widths_and_restores_mo
 
     s["on_grid"] = failing_on_grid
     grid_fb, rec_fb = s["int4_weights"](spec, torch, np, policy, None)
-    assert rec_fb["method"] == "round_to_nearest"
+    assert rec_fb["method"] == "gptq_unfinished"
     assert "LinAlgError" in rec_fb["reason"]
     assert torch.equal(m.l1.weight, orig_l1) and torch.equal(m.l2.weight, orig_l2)
-    q_prot_ref, s_prot_ref = s["on_grid_int8"](np, w_prot, 32)
-    assert (grid_fb["m.action_in_proj.weight"][0] == q_prot_ref).all()
-    assert (grid_fb["m.action_in_proj.weight"][1] == s_prot_ref).all()
+    rq0, rs0, _ = orig_on_grid(np, gptq_core, w_prot, None)
+    assert (grid_fb["m.action_in_proj.weight"][0] == rq0).all()
+    assert (grid_fb["m.action_in_proj.weight"][1] == rs0).all()
     rq1, rs1, _ = orig_on_grid(np, gptq_core, w1, None)
     assert (grid_fb["m.l1.weight"][0] == rq1).all() and (grid_fb["m.l1.weight"][1] == rs1).all()
+
+
+def test_an_untuned_smolvla_with_a_training_dataset_calibrates_its_onnx_int4_on_prepares_split(
+    run, tmp_path, monkeypatch
+):
+    from test_vla_convert import _policy_dir
+    from test_vla_graphs_gptq import _prepare, _train_config
+
+    from litetune import vla_litert
+
+    model = _policy_dir(tmp_path / "policy")
+    _train_config(model, {"repo_id": "lerobot/libero"})
+    monkeypatch.setenv("HF_LEROBOT_HOME", str(tmp_path / "nowhere"))
+    calls = _prepare(monkeypatch, tmp_path)
+    _answering(run, _int4_record())
+    result = run_vla_onnx_export(_request(model, tmp_path, recipes=("int4",)))
+    assert [c.data for c in calls] == ["lerobot/libero"]
+    assert result.calibration is not None
+    assert result.calibration.origin == vla_litert.FROM_TRAINING
+    assert run.spec["calibration"]["episodes"] == [0, 1, 3, 5]
+
+
+@pytest.mark.parametrize(("made", "outcome"), [("none", "could_not_check"), ("failed", "failed")])
+def test_an_untuned_smolvla_whose_training_dataset_prepare_cannot_split_converts_no_onnx_int4(
+    run, tmp_path, monkeypatch, made, outcome
+):
+    from test_vla_convert import _policy_dir
+    from test_vla_graphs_gptq import _prepare, _train_config
+
+    from litetune import vla_litert
+
+    model = _policy_dir(tmp_path / "policy")
+    _train_config(model, {"repo_id": "lerobot/libero"})
+    monkeypatch.setenv("HF_LEROBOT_HOME", str(tmp_path / "nowhere"))
+    _prepare(monkeypatch, tmp_path, made)
+    _answering(run, _int4_record())
+    result = run_vla_onnx_export(_request(model, tmp_path, recipes=("fp16", "int4")))
+    assert result.outcome.value == outcome
+    assert _checks(result)[vla_litert.CALIBRATION_CHECK] == outcome
+    detail = _detail(result, vla_litert.CALIBRATION_CHECK)
+    assert "prepare could not split lerobot/libero" in detail
+    assert "--calibration-data" not in detail
+    # Only int4 is dropped: fp16 of the same run is converted and published.
+    assert len(run.calls) == 1 and "int4" not in run.spec["recipes"]
+    assert _published(tmp_path) == ["fp16"]
+
+
+def test_a_gptq_step_that_did_not_finish_publishes_no_onnx_int4(run, tmp_path):
+    model = _tune_output(tmp_path)
+    _record_split(model, _split(tmp_path))
+    _answering(
+        run,
+        _int4_record(method="gptq_unfinished", reason="the GPTQ step failed: boom"),
+    )
+    result = run_vla_onnx_export(_request(model, tmp_path, recipes=("int4",)))
+    name = "vla onnx int4 weights int4"
+    assert result.outcome is Outcome.UNCHECKED
+    assert _checks(result)[name] == "could_not_check"
+    assert "GPTQ did not finish: the GPTQ step failed: boom" in _detail(result, name)
+    assert _published(tmp_path) == []
+
+
+def test_an_int4_the_script_did_not_build_is_its_gptq_reason_and_the_others_publish(run, tmp_path):
+    # A rejected tuned file is GPTQ unfinished, with no file for it.
+    why = "the tuned file was not kept: its actions are not finite"
+
+    def on_run(spec: dict[str, Any]) -> None:
+        answer = run._answer(spec)
+        answer["recipes"]["int4"] = {
+            "ok": False,
+            "phase": "gptq",
+            "reason": why,
+            "int4_weights": {"method": "gptq_unfinished", "reason": why, "tuning": None},
+        }
+        run.answer = answer
+
+    run.on_run = on_run
+    result = run_vla_onnx_export(
+        _request(_calibrated(tmp_path), tmp_path, recipes=("fp32", "int4"))
+    )
+    checks = _checks(result)
+    assert checks[INT4_CHECK.format(recipe="int4")] == "could_not_check"
+    assert f"GPTQ did not finish: {why}" in _detail(result, INT4_CHECK.format(recipe="int4"))
+    assert "vla onnx build int4" not in checks
+    assert _published(tmp_path) == ["fp32"]

@@ -4,6 +4,19 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Convert a SmolVLA, π0.5 or GR00T N1.7 int4 again for the layout vendors ship: every linear weight is int4 (one scale a row where 32 does not divide its input), the embedding table int8, convolutions and position tables float, and the dtype audit fails a file with an int8 or float linear weight (#268).
+- `convert litertlm --recipe int4` of a SmolVLA computes its channelwise int4 weights by GPTQ too, and `convert onnx` writes every MatMul of a SmolVLA int4 as 4-bit, by GPTQ (#268).
+- `convert litertlm` and `convert onnx --recipe int4` of a π0.5 or GR00T policy compute every linear weight by GPTQ, graph by graph in the order the chain runs them (#268).
+- A robot policy that is not a `tune` output calibrates its int4 on the default split of the dataset its `train_config.json` names, LeRobot's local copy or the Hub (#268).
+- `prepare --data org/name` reads the Hub dataset also beside a folder `org` in the working directory, such as a LeRobot home at `./lerobot`, says so before the download and in `prepare.json`, and names that folder when the Hub has no such dataset (#268).
+- A robot int4 with no split to calibrate on (a policy that names no dataset, a `tune` output whose split is gone or changed, a dataset `prepare` cannot split) is not written, the run's other recipes are, and the report says what to do (#268).
+- A robot int4 that GPTQ did not finish, whose tuned file fails its check, or that would hold a weight rounded to nearest, is not published, in `convert litertlm` and `convert onnx` (#268).
+- `convert litertlm` of a π0.5 or GR00T policy builds the other recipes before int4's GPTQ and writes them when the run ends during it, and every recipe when it ends after its answer is whole (#268).
+- GR00T's LiteRT int4 writes its state encoder as FULLY_CONNECTED; its fp32, fp16 and int8 keep it as before (#268).
+- The dtype audit of a robot LiteRT file reads a constant weight a BATCH_MATMUL holds on either side, also through a transpose or reshape, holds a weight two kinds of op read to both rules, and fails an embedding table without one scale a row (#268).
+- A block-32 int4 asked for by its own name on a robot policy passes saying it is rounded to nearest (#268).
+- `convert litertlm --help` says where each robot policy's int4 takes its split from (#268).
+- A robot `convert` report on Windows leaves out a whole local path also where a reason joins it with `/` or writes it JSON-escaped, where it kept the part below the home folder (#268).
 - `prepare` of speech rows refuses a `--heldout-size` below 1 and a `--heldout-fraction` outside 0 to 1, NaN included, in the words text and robot `prepare` use, where it held out one clip or stopped with a traceback (#TBD).
 - `prepare` and `tune` of a Whisper and `prepare` of a robot dataset say in their printed result when their report could not be written, and exit "could not check", where they exited 0 without one (#TBD).
 - `tune` of a robot policy or an embedding model still prints its result when `tune.json` could not be written, names the loss and exits "could not check", where it printed nothing (#TBD).

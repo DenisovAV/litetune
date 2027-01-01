@@ -43,6 +43,8 @@ from litetune.vla_dataset import (
     VlaError,
     hub_dataset_id,
     looks_like_lerobot_dataset,
+    owner_folder_note,
+    owner_folder_read,
     read_split,
 )
 
@@ -593,6 +595,10 @@ def _run(
             return _stop(result, events, Check.unchecked(REQUEST_CHECK, refused))
     named = f"local dataset {local}" if local is not None else f"Hub dataset {request.repo_id}"
     _add(result, events, Check.passed(REQUEST_CHECK, f"{named}, seed {request.seed}"))
+    beside = owner_folder_read(request.repo_id)
+    if beside is not None:
+        # Before the download: which dataset is read, where a folder here has its owner's name.
+        events.note(beside, repo_id=request.repo_id)
     try:
         if request.auto_provision:
             env.provision(events=events)
@@ -627,6 +633,9 @@ def _run(
     if problem:
         return _stop(result, events, Check.failed(FEATURES_CHECK, problem))
     result.dataset = dataset
+    read = owner_folder_read(dataset["repo_id"], dataset["revision"])
+    if read is not None:
+        result.limitations.append(read)
     where = (
         f"{dataset['repo_id']} at {dataset['revision']} ({dataset['revision_ref']})"
         if dataset["repo_id"]
@@ -735,8 +744,11 @@ def _write_split(result: VlaPrepareResult, events: EventStream, record: Mapping[
 def _read_metadata(
     request: VlaPrepareRequest, result: VlaPrepareResult, events: EventStream
 ) -> dict[str, Any] | None:
-    """Run the metadata script in the stage environment; its answer, or None after a check."""
+    """Run the metadata script in the stage environment; its answer, or None after a check. A
+    Hub read that gives no answer says so beside a folder named like the id's owner
+    (`owner_folder_note`)."""
     local = request.local
+    note = owner_folder_note(request.repo_id)
     with tempfile.TemporaryDirectory(prefix="litetune-vla-prepare-") as staging:
         root = Path(staging)
         script, spec_path, answer_path = (
@@ -785,7 +797,7 @@ def _read_metadata(
                 if not reading.conclusive
                 else f"the metadata read exited {proc.returncode}"
             )
-            _add(result, events, Check.unchecked(METADATA_CHECK, f"{text}: {said}"))
+            _add(result, events, Check.unchecked(METADATA_CHECK, f"{text}: {said}{note}"))
             return None
         try:
             answer = json.loads(answer_path.read_text(encoding="utf-8"))
@@ -812,7 +824,8 @@ def _read_metadata(
             events,
             Check.unchecked(
                 METADATA_CHECK,
-                f"the metadata read stopped at {answer.get('phase')!r}: {answer.get('reason')}",
+                f"the metadata read stopped at {answer.get('phase')!r}: {answer.get('reason')}"
+                + note,
             ),
         )
         return None

@@ -51,24 +51,26 @@ delegate cannot build such an op as dynamic int8 ("Unable to parse bc coord for 
 one-op model reproduces it, and quantizing every other fully connected op does not); with those
 weights in float16 the file ran on the GPU fully accelerated.
 
-`int4` differs: it is made total, and it keeps some layers at int8. litetune's
-dynamic_wi4b32_emb8_afp32, the LLM's int4 up to 0.11.2 (fully connected weights int4 in blocks of
-32, embeddings int8), stops on SmolVLA: "Quantized dimension
-720 in tensor shape (720, 720) is not divisible by block size 32" (lerobot/smolvla_base,
-2026-12-10). litert-quantizer 0.12.0 offers no block below 32, XNNPACK takes blocks that are
-multiples of 32, and 720 is a multiple of none of 32, 64, 128 or 256. So on the VLA path `int4` is
-`VLA_INT4`, dynamic_wi4b32_fb8_emb8_afp32: the LLM rules, then int8 channelwise for every fully
-connected op whose weight's input dimension is not a multiple of 32 -- a list the script reads
-off the float graph's shapes, not off names, and records. On lerobot/smolvla_base that is 66
-weights, all 720 wide on the input side (the action expert's projections and MLP, and
-action_out_proj and action_time_mlp_out), each used by the ten Euler steps: 660 ops. Then int8
-channelwise for the layers `PROTECTED_INT8` names, 131 weights on lerobot/smolvla_libero, found in
-the float graph by value (`protected_fully_connected`): LiteRT op scopes do not carry every
-layer's module path.
+`int4` differs: it is made total. litetune's dynamic_wi4b32_emb8_afp32, the LLM's int4 up to
+0.11.2 (fully connected weights int4 in blocks of 32, embeddings int8), stops on SmolVLA:
+"Quantized dimension 720 in tensor shape (720, 720) is not divisible by block size 32"
+(lerobot/smolvla_base, 2026-12-10). litert-quantizer 0.12.0 offers no block below 32, XNNPACK
+takes blocks that are multiples of 32, and 720 is a multiple of none of 32, 64, 128 or 256. So on
+the VLA path `int4` is `VLA_INT4`, dynamic_wi4b32_fc4_emb8_afp32: the LLM rules, then int4
+channelwise (one scale a row) for every fully connected op whose weight's input dimension is not
+a multiple of 32 or is a single block of 32 -- lists the script reads off the float graph's
+shapes, not off names, and records. On lerobot/smolvla_base the first is 66 weights, all 720 wide
+on the input side (the action expert's projections and MLP, and action_out_proj and
+action_time_mlp_out), each used by the ten Euler steps: 660 ops. Every linear weight of the file
+is int4, in blocks or channelwise; the embedding table is int8 channelwise; convolutions, position
+tables, norms and biases stay float32. The audit fails a file holding any other linear weight.
 
-Where the export environment sees a GPU, `int4` keeps none of the `PROTECTED_INT8` layers at int8:
-they are int4 like the rest and the scales, biases and norms are tuned to the float policy's
-actions (`vla_int4_tune`, `int4_tuned`). The int8 layers are what is made without one.
+Where a split to calibrate on is found, every linear weight is computed by GPTQ on the grid its
+rule writes: the block-32 ones on the blockwise grid (`gptq_core.gptq`), the channelwise ones on
+one bf16 scale a row with integers in [-7, 7], the grid the quantizer's min-max channelwise int4
+reads back to the same integers and scale (`gptq_core.gptq_rows`, `minmax_rows`). Where the export
+environment sees a GPU, their scales, biases and norms are then tuned to the float policy's
+actions (`vla_int4_tune`, `int4_tuned`).
 
 Each recipe's file is run in CompiledModel on the CPU against the patched torch model on
 `PARITY_INPUTS` seeded random inputs with the same noise, over the action columns, and recorded
@@ -86,13 +88,16 @@ rename that refuses an existing destination.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -131,6 +136,7 @@ from litetune.vla_dataset import (
     VlaError,
     VlaSplit,
     _json_object,
+    owner_folder_read,
     read_split,
     split_dataset_spec,
 )
@@ -148,7 +154,8 @@ FLOAT_DIR: Final = "_float"
 RESERVED: Final = frozenset(n.casefold() for n in (MODEL_FILE, CONVERT_RECORD_NAME))
 # A bound on the whole script, not a measurement of it, and one that costs every recipe of the run
 # when it passes. The probe's conversion alone took 224 s on an M5 Pro Mac (2026-12-09), and int4's
-# GPTQ step 4798 s on a Mac mini's CPU (MEASUREMENTS.md, "int4 with int8 layers").
+# GPTQ step 4798 s on a Mac mini's CPU (MEASUREMENTS.md, "int4 with int8 layers", the recipe of
+# 0.13 that kept some layers at int8).
 DEFAULT_TIMEOUT_S: Final = 8 * 3600
 
 REQUEST_CHECK: Final = "vla litert request"
@@ -168,17 +175,20 @@ MODEL_PHASES: Final = frozenset({"patch", "export", "quantize", "compile", "pari
 
 # The VLA path's precisions (module docstring). Each is the LLM path's recipe with one change, the
 # same file for every backend:
-# - int4: the LLM's int4 rules, plus int8 channelwise for the fully connected weights a block of
-#   32 does not divide (the quantizer refuses them), and int4 channelwise for those whose input
-#   dimension is one block (LiteRT 2.3.0's Metal delegate refuses a blockwise weight of a single
-#   block with constant_tensor_sharing: "Linear layout can not have more than one non-linear
-#   dimension", 2026-12-12; channelwise int4 is the same granularity there and compiles);
+# - int4: the LLM's int4 rules, plus int4 channelwise (one scale a row) for the fully connected
+#   weights a block of 32 does not divide (the quantizer refuses them in blocks) and for those
+#   whose input dimension is one block (LiteRT 2.3.0's Metal delegate refuses a blockwise weight of
+#   a single block with constant_tensor_sharing: "Linear layout can not have more than one
+#   non-linear dimension", 2026-12-12). Channelwise int4 fully connected weights 720 and 4,304
+#   wide compiled on XNNPACK and on the Metal GPU, with and without constant_tensor_sharing, fully
+#   accelerated, the GPU within 1.1e-5 of the file's own dequantized weights (ai-edge-litert
+#   2.4.1, one-op models, 2026-12-30);
 # - int8: the quantizer's dynamic_wi8_afp32, plus float16 for the weights of the fully
 #   connected ops that take a 3-D input and give a 2-D output (LiteRT's Metal GPU delegate cannot
 #   build those as dynamic int8: "Unable to parse bc coord for BATCH axis", 2026-12-10);
 # - fp16: litetune's weight_only_wf16_afp32 without its EMBEDDING_LOOKUP rule (the Metal GPU
 #   delegate refuses a float16 embedding table: "EMBEDDING_LOOKUP: Empty quantization params").
-VLA_INT4: Final = "dynamic_wi4b32_fb8_emb8_afp32"
+VLA_INT4: Final = "dynamic_wi4b32_fc4_emb8_afp32"
 LLM_INT4: Final = "dynamic_wi4b32_emb8_afp32"
 VLA_INT8: Final = "dynamic_wi8_flat16_afp32"
 LLM_INT8: Final = "dynamic_wi8_afp32"
@@ -192,9 +202,9 @@ ALIASES: Final[Mapping[str, str]] = {
     "int4": VLA_INT4,
 }
 VLA_RECIPES: Final = frozenset({VLA_INT4, VLA_INT8, VLA_FP16})
-_INT8_CHANNELWISE: Final[Mapping[str, Any]] = {
+_INT4_CHANNELWISE: Final[Mapping[str, Any]] = {
     "weight_tensor_config": {
-        "num_bits": 8,
+        "num_bits": 4,
         "symmetric": True,
         "granularity": "CHANNELWISE",
         "dtype": "INT",
@@ -208,27 +218,19 @@ _INT8_CHANNELWISE: Final[Mapping[str, Any]] = {
 # (one alternation of the ops' scopes, each anchored as `^<scope>;$`: litert-quantizer matches a
 # rule's regex with re.search against the op's scope). Every op of a chosen weight is in it: the
 # quantizer stops on one weight given two configurations.
-UNALIGNED_INT8_RULE: Final[Mapping[str, Any]] = {
+UNALIGNED_INT4_RULE: Final[Mapping[str, Any]] = {
     "regex": "<generated: the FULLY_CONNECTED ops whose weight's input dimension is not a "
     f"multiple of {INT4_BLOCK}>",
     "operation": "FULLY_CONNECTED",
     "algorithm_key": "min_max_uniform_quantize",
-    "op_config": dict(_INT8_CHANNELWISE),
+    "op_config": dict(_INT4_CHANNELWISE),
 }
 SINGLE_BLOCK_INT4_RULE: Final[Mapping[str, Any]] = {
     "regex": "<generated: the FULLY_CONNECTED ops whose weight's input dimension is one block, "
     f"{INT4_BLOCK}>",
     "operation": "FULLY_CONNECTED",
     "algorithm_key": "min_max_uniform_quantize",
-    "op_config": {
-        **_INT8_CHANNELWISE,
-        "weight_tensor_config": {
-            "num_bits": 4,
-            "symmetric": True,
-            "granularity": "CHANNELWISE",
-            "dtype": "INT",
-        },
-    },
+    "op_config": dict(_INT4_CHANNELWISE),
 }
 FLATTENING_FP16_RULE: Final[Mapping[str, Any]] = {
     "regex": "<generated: the FULLY_CONNECTED ops of every weight one of whose ops takes a 3-D "
@@ -243,28 +245,10 @@ FLATTENING_FP16_RULE: Final[Mapping[str, Any]] = {
         "min_weight_elements": 0,
     },
 }
-# SmolVLA's linear layers int4 keeps at int8, in LiteRT (`PROTECTED_INT8_RULE`, channelwise) and in
-# ONNX (8-bit MatMulNBits), as regular expressions over the policy's module names: the vision
-# encoder, the first eight text layers and three projections of the action path. With every other
-# layer at int4 by GPTQ, lerobot/smolvla_libero completed 0.8450 (LiteRT) and 0.8400 (ONNX) of 400
-# LIBERO episodes against 0.8350 for float32 (MEASUREMENTS.md, "int4 with int8 layers").
-PROTECTED_INT8: Final[tuple[str, ...]] = (
-    r"\.vision_model\.",
-    r"\.text_model\.layers\.[0-7]\.",
-    r"^state_proj$",
-    r"^action_in_proj$",
-    r"^action_time_mlp_in$",
-)
-PROTECTED_INT8_RULE: Final[Mapping[str, Any]] = {
-    "regex": "<generated: the FULLY_CONNECTED ops of the layers PROTECTED_INT8 names>",
-    "operation": "FULLY_CONNECTED",
-    "algorithm_key": "min_max_uniform_quantize",
-    "op_config": dict(_INT8_CHANNELWISE),
-}
 # A recipe whose last rules the script generates, in order: which weights each selects, and the
 # rule. The selections of one recipe are disjoint (an unaligned weight is never one block).
 GENERATED: Final[Mapping[str, tuple[tuple[str, Mapping[str, Any]], ...]]] = {
-    VLA_INT4: (("unaligned", UNALIGNED_INT8_RULE), ("single_block", SINGLE_BLOCK_INT4_RULE)),
+    VLA_INT4: (("unaligned", UNALIGNED_INT4_RULE), ("single_block", SINGLE_BLOCK_INT4_RULE)),
     VLA_INT8: (("flattening", FLATTENING_FP16_RULE),),
 }
 
@@ -299,6 +283,9 @@ def off_grid_rule() -> dict[str, Any]:
 FROM_FLAG: Final = int4_gptq.FROM_FLAG
 FROM_TUNE: Final = int4_gptq.FROM_TUNE
 GPTQ_FLOAT_DIR: Final = "_float_gptq"
+# The key a multi-graph script's answer carries while int4 by GPTQ is still running: the recipes
+# not answered yet (`recipes_then_int4`). The host reads such an answer after a timeout.
+PENDING_INT4: Final = "pending_int4"
 
 
 def resolve(recipe: str) -> str:
@@ -327,7 +314,7 @@ def definition_of(recipe: str, readback: bool = False) -> list[dict[str, Any]] |
         )
         return [
             *(base or []),
-            dict(UNALIGNED_INT8_RULE),
+            dict(UNALIGNED_INT4_RULE),
             dict(SINGLE_BLOCK_INT4_RULE),
         ]
     if resolved == VLA_INT8:
@@ -340,12 +327,11 @@ def recipe_rules(
     generated: Any,
     readback: bool = False,
     off_grid: Any = None,
-    protected: Any = None,
 ) -> list[dict[str, Any]] | None:
     """The rules a recipe was quantized with: `definition_of`, with each generated regex the
     script reported in place of its placeholder, a generated rule no weight needed left out (the
-    script did not append it), the placeholder kept where the script reported nothing, and any
-    protected-int8 and off-grid rules appended in the order the script applied them."""
+    script did not append it), the placeholder kept where the script reported nothing, and the
+    off-grid rule appended last, as the script applied it."""
     rules = definition_of(recipe, readback)
     if rules is None or resolve(recipe) not in GENERATED:
         return rules
@@ -360,9 +346,6 @@ def recipe_rules(
                 out.append(rule)
     else:
         out = list(rules)
-    prot_regex = protected.get("regex") if isinstance(protected, dict) else None
-    if prot_regex:
-        out.append({**PROTECTED_INT8_RULE, "regex": prot_regex})
     off_regex = off_grid.get("regex") if isinstance(off_grid, dict) else None
     if readback and off_regex:
         out.append({**off_grid_rule(), "regex": off_regex})
@@ -619,6 +602,18 @@ def gptq_applies(recipe: str) -> bool:
     return resolve(recipe) == VLA_INT4
 
 
+def named_int4_caveat(resolved: str) -> str | None:
+    """The caveat of a block-32 int4 recipe asked for by its own name (one with readback rules,
+    `recipes.readback_recipe`) that is not the VLA int4 (`gptq_applies`): the quantizer rounds
+    its weights to nearest. None for any other recipe."""
+    if resolved == VLA_INT4 or recipes.readback_recipe(resolved) is None:
+        return None
+    return int4_gptq.rounded_caveat(
+        f"{resolved} is asked for by its own name, and GPTQ computes the weights of int4 "
+        f"({VLA_INT4}) alone"
+    )
+
+
 @dataclass(frozen=True)
 class Calibration:
     """The split GPTQ calibrates on and how it was found, or why there is none. Recorded by name
@@ -630,10 +625,22 @@ class Calibration:
     sha256: str | None = None
     # Where the split file is: never recorded, only left out of the report (`local_paths`).
     path: Path | None = None
+    # No split because the policy is not a tune output: `with_training_split` may make one from
+    # the dataset the policy's train_config.json names.
+    untuned: bool = False
+    # What `with_training_split` tried and could not use: its work folder and the dataset it gave
+    # prepare, never recorded, only left out of the report (`local_paths`).
+    tried: tuple[Path | str, ...] = ()
+    # Set when the policy names its training dataset and no split could be made of it: the
+    # outcome of the check int4 gets in place of a file (`int4_refusal`), failed or could not
+    # check, never rounded to nearest in GPTQ's place.
+    refused: Outcome | None = None
 
     def local(self) -> list[Path | str]:
-        """The local paths the report must not name: the split file and its dataset root."""
+        """The local paths the report must not name: the split file and its dataset root, and
+        what `with_training_split` tried."""
         found: list[Path | str] = [self.path] if self.path is not None else []
+        found += [t for t in self.tried if Path(t).is_absolute()]
         if self.split is not None and self.split.local_path:
             found.append(self.split.local_path)
         return found
@@ -694,6 +701,7 @@ def calibration_of(
             None,
             f"{none_given}the policy is not a tune output (no {RECORD_NAME} recording "
             "the split it was trained on)",
+            untuned=True,
         )
     recorded = record.get("split")
     if not isinstance(recorded, dict):
@@ -729,6 +737,229 @@ def calibration_of(
     return Calibration(split, FROM_TUNE, f"the split {RECORD_NAME} records", digest, split_path)
 
 
+FROM_TRAINING: Final = "train_config.json dataset"
+TRAIN_CONFIG: Final = "train_config.json"
+
+
+def lerobot_home() -> Path:
+    """Where LeRobot keeps local copies of Hub datasets and reads them before the Hub
+    (lerobot.utils.constants.HF_LEROBOT_HOME): $HF_LEROBOT_HOME, else $HF_HOME/lerobot, else
+    ~/.cache/huggingface/lerobot."""
+    given = os.environ.get("HF_LEROBOT_HOME")
+    if given:
+        return Path(given).expanduser()
+    hf_home = os.environ.get("HF_HOME")
+    base = Path(hf_home).expanduser() if hf_home else Path.home() / ".cache" / "huggingface"
+    return base / "lerobot"
+
+
+# A Hub dataset id as train_config.json names one: an owner and a name, nothing that walks out of
+# the folder it is joined under.
+HUB_DATASET_ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def hub_dataset_id(repo_id: Any) -> bool:
+    """Whether `repo_id` is an owner/name Hub id (`HUB_DATASET_ID`), with no `..` in it."""
+    return (
+        isinstance(repo_id, str)
+        and HUB_DATASET_ID.fullmatch(repo_id) is not None
+        and ".." not in repo_id
+    )
+
+
+def named_dataset(policy_dir: Path) -> str | None:
+    """The `dataset.repo_id` the train_config.json beside the policy names, or None when there
+    is no such file or it names none."""
+    config = _json_object(policy_dir / TRAIN_CONFIG)
+    dataset = config.get("dataset") if config is not None else None
+    repo_id = dataset.get("repo_id") if isinstance(dataset, dict) else None
+    return repo_id if isinstance(repo_id, str) and repo_id else None
+
+
+def training_dataset(policy_dir: Path) -> tuple[str | None, str]:
+    """The dataset the policy was trained on, as `prepare` takes it, from the `dataset` block of
+    the train_config.json LeRobot writes beside a policy: the local copy of its `repo_id` under
+    `lerobot_home()`, else the Hub id. The block's `root` is not read: a folder the policy file
+    names is taken only through `--calibration-data`. A `repo_id` that is not an owner/name Hub
+    id is none, and so is one that is also a path under the working directory. Returns (that
+    or None, the dataset's name or why there is none)."""
+    if _json_object(policy_dir / TRAIN_CONFIG) is None:
+        return None, f"the policy has no readable {TRAIN_CONFIG} naming its training dataset"
+    repo_id = named_dataset(policy_dir)
+    if repo_id is None:
+        return None, f"its {TRAIN_CONFIG} names no training dataset (dataset.repo_id)"
+    if not hub_dataset_id(repo_id):
+        return None, f"its {TRAIN_CONFIG}'s dataset.repo_id is not an owner/name Hub id"
+    home = lerobot_home().resolve()
+    local = (home / repo_id).resolve()
+    if local.is_relative_to(home) and (local / "meta" / "info.json").is_file():
+        return str(local), f"{repo_id} (the local copy LeRobot reads)"
+    # prepare reads a string that names an existing path as that folder, not as the Hub id: a
+    # folder of that name under the working directory would be split in the Hub dataset's place.
+    if os.path.lexists(repo_id):
+        return None, (
+            f"its {TRAIN_CONFIG}'s dataset {repo_id} is also a path under the working directory, "
+            "which prepare would read in place of the Hub dataset"
+        )
+    return repo_id, repo_id
+
+
+def with_training_split(
+    calibration: Calibration,
+    policy_dir: Path,
+    work_dir: Path,
+    events: EventStream,
+    auto_provision: bool = True,
+    dataset: tuple[str | None, str] | None = None,
+) -> Calibration:
+    """`calibration`, or for a policy that is not a tune output (`Calibration.untuned`) the split
+    `prepare` writes with its defaults for the dataset the policy's train_config.json names
+    (`training_dataset`): GPTQ calibrates on its training episodes, and `verify` on that split
+    scores its held-out ones. The split is made in `work_dir`, read, and the folder removed. Any
+    failure is no calibration, saying why, and `refused`: with prepare's outcome (failed, else
+    could not check) where the policy names a dataset, could not check where it names none, so
+    int4 is not written (`int4_refusal`) instead of being rounded to nearest. `dataset`:
+    `training_dataset`'s answer when the caller already has it, so that the folder this removes
+    is the one made for the answer it was made for."""
+    if calibration.split is not None or not calibration.untuned:
+        return calibration
+    data, about = dataset if dataset is not None else training_dataset(policy_dir)
+    if data is None:
+        return no_training_dataset(calibration, about)
+    from litetune import vla_prepare
+
+    named = f"{about}, the dataset its {TRAIN_CONFIG} names"
+    stage = events.stage
+    try:
+        try:
+            made = vla_prepare.run_vla_prepare(
+                vla_prepare.VlaPrepareRequest(
+                    data=data, output_dir=work_dir, auto_provision=auto_provision
+                ),
+                events=events,
+            )
+        finally:
+            # prepare's own stage_finished cleared the convert's stage.
+            if stage is not None:
+                events.resume_stage(stage)
+        path = made.split_path
+        if made.outcome == Outcome.FAILED or path is None or not path.is_file():
+            left = [c for c in made.checks.checks if c.outcome != Outcome.PASSED]
+            # prepare's own words stay in its events and the log: they may name a local path,
+            # and this detail is published in convert.json.
+            logger.warning(
+                "prepare could not split %s: %s", data, left[-1].detail if left else "no split"
+            )
+            why = f"its {left[-1].name} check did not pass" if left else "it wrote no split"
+            return replace(
+                calibration,
+                detail=f"{calibration.detail}, and prepare could not split {named}: {why}",
+                tried=(*calibration.tried, work_dir, data),
+                refused=(Outcome.FAILED if made.outcome == Outcome.FAILED else Outcome.UNCHECKED),
+            )
+        split = read_split(path)
+        digest = _sha256(path)
+    except (VlaError, OSError) as exc:
+        logger.warning("the split prepare wrote for %s could not be read: %s", data, exc)
+        return replace(
+            calibration,
+            detail=f"{calibration.detail}, and prepare could not split {named}: the split it "
+            f"wrote could not be read ({type(exc).__name__})",
+            tried=(*calibration.tried, work_dir, data),
+            refused=Outcome.UNCHECKED,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    detail = f"the training episodes of the split prepare writes by default for {named}"
+    # A Hub id beside a folder named like its owner: which dataset was read, in the report.
+    beside = owner_folder_read(split.repo_id, split.revision)
+    if beside is not None and data == split.repo_id:
+        events.note(beside, repo_id=split.repo_id)
+        detail = f"{detail}; {beside}"
+    return Calibration(split, FROM_TRAINING, detail, digest, path)
+
+
+CALIBRATION_WORK: Final = ".vla-calibration.partial-"
+
+
+def no_training_dataset(calibration: Calibration, about: str) -> Calibration:
+    """`calibration` refused, could not check: the policy names no dataset prepare could split
+    (`training_dataset`'s `about` says why)."""
+    return replace(
+        calibration, detail=f"{calibration.detail}, and {about}", refused=Outcome.UNCHECKED
+    )
+
+
+def training_calibration(
+    calibration: Calibration,
+    policy_dir: Path,
+    output_dir: Path,
+    events: EventStream,
+    auto_provision: bool = True,
+) -> Calibration:
+    """`with_training_split` with its work folder in `output_dir`, on the external disk the
+    outputs go to: a folder made for this call alone (`tempfile.mkdtemp`, named
+    `CALIBRATION_WORK` and a random part), so that the removal after it never takes a folder
+    another run, or anyone, left there."""
+    if calibration.split is not None or not calibration.untuned:
+        return calibration
+    # Resolved once: the folder made below is removed only by the call it is made
+    # for, never a folder chosen before a second lookup.
+    dataset = training_dataset(policy_dir)
+    if dataset[0] is None:
+        return no_training_dataset(calibration, dataset[1])
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix=CALIBRATION_WORK, dir=output_dir))
+    except OSError as exc:
+        logger.warning("no work folder for the training split in %s: %s", output_dir, exc)
+        return replace(
+            calibration,
+            detail=f"{calibration.detail}, and no work folder for prepare's split could be made "
+            f"in the output folder ({type(exc).__name__})",
+            refused=Outcome.UNCHECKED,
+        )
+    return with_training_split(calibration, policy_dir, work, events, auto_provision, dataset)
+
+
+CALIBRATION_CHECK: Final = "vla int4 calibration"
+
+
+def int4_refusal(calibration: Calibration | None, flag: bool = True) -> Check | None:
+    """The check a VLA int4 recipe gets in place of a file when GPTQ has no split to calibrate
+    on (`calibration.split` None): the policy names no training dataset, a tune output's recorded
+    split is gone or changed, or the named dataset could not be split. Failed where prepare
+    failed (`Calibration.refused`), else could not check; never int4 rounded to nearest. The
+    run's other recipes are written as usual. `flag`: whether the command takes
+    `--calibration-data` (`convert litertlm` does, `convert onnx` does not). None with a split,
+    or without int4."""
+    if calibration is None or calibration.split is not None:
+        return None
+    action = (
+        "run litetune prepare on your own LeRobot dataset and tune on its split, and convert the "
+        "tune output"
+        + (f", or give a split prepare wrote with {FROM_FLAG}" if flag else "")
+        + "; for a tune output whose split is no longer where its litetune.json records it, put "
+        "the split back there"
+    )
+    detail = (
+        f"int4 was not written: its weights are GPTQ's, computed on frames of the training "
+        f"episodes, and {calibration.detail}. To have int4, {action}. The run's other recipes "
+        "are written as usual"
+    )
+    if calibration.refused == Outcome.FAILED:
+        return Check.failed(CALIBRATION_CHECK, detail)
+    return Check.unchecked(CALIBRATION_CHECK, detail)
+
+
+def without_int4(recipes_: Sequence[str], refusal: Check | None) -> tuple[str, ...]:
+    """The recipes a run converts when int4 has no calibration (`int4_refusal`): all of them but
+    the VLA int4 (`gptq_applies`); all of them when there is no refusal."""
+    if refusal is None:
+        return tuple(recipes_)
+    return tuple(r for r in recipes_ if not gptq_applies(r))
+
+
 def calibration_spec(
     calibration: Calibration, policy_dir: Path, timeout_s: float
 ) -> dict[str, Any] | None:
@@ -752,66 +983,162 @@ def calibration_spec(
 
 def int4_record(got: Mapping[str, Any], calibration: Calibration | None) -> dict[str, Any]:
     """How a VLA int4 recipe's block-32 weights were made, as the folder's report records it:
-    the script's account, or rounded to nearest for want of a split."""
+    the script's account. GPTQ, or GPTQ unfinished (`int4_gptq.GPTQ_UNFINISHED`) for every other
+    answer: a script that rounded to nearest (too few frames, no frame reached the layers, the
+    quantizer refused GPTQ's weights), no split, or no account."""
     said = got.get("int4_weights")
-    if isinstance(said, dict) and said.get("method") in (
-        int4_gptq.GPTQ,
-        int4_gptq.ROUND_TO_NEAREST,
-    ):
+    if isinstance(said, dict) and said.get("method") in (int4_gptq.GPTQ, int4_gptq.GPTQ_UNFINISHED):
         record = dict(said)
+    elif isinstance(said, dict) and said.get("method") == int4_gptq.ROUND_TO_NEAREST:
+        record = {
+            **said,
+            "method": int4_gptq.GPTQ_UNFINISHED,
+            "reason": f"{said.get('reason') or 'no reason given'}; int4 rounded to nearest "
+            "in GPTQ's place is not written",
+        }
     elif calibration is None or calibration.split is None:
         reason = calibration.detail if calibration is not None else "no calibration was attempted"
-        record = {"method": int4_gptq.ROUND_TO_NEAREST, "reason": reason}
+        record = {"method": int4_gptq.GPTQ_UNFINISHED, "reason": reason}
     else:
         record = {
-            "method": int4_gptq.ROUND_TO_NEAREST,
-            "reason": "the export script gave no account of the int4 weights, so they are taken "
-            "as rounded to nearest",
+            "method": int4_gptq.GPTQ_UNFINISHED,
+            "reason": "the export script gave no account of the int4 weights",
         }
     record["calibration"] = calibration.as_dict() if calibration is not None else None
     return record
 
 
-def protected_missing(layers: Sequence[Any]) -> str:
-    """What a report says of the layers int4 keeps at int8 that were not found in the graph."""
-    shown = ", ".join(map(str, layers[:3])) + (", ..." if len(layers) > 3 else "")
+def unbuilt_int4(
+    recipe: str, answer: Mapping[str, Any], calibration: Calibration | None
+) -> dict[str, Any] | None:
+    """The int4 account (`int4_record`) of a recipe the script did not build because GPTQ did not
+    finish (its answer not ok, with "int4_weights" not GPTQ's), or None. The host reads it before
+    requiring a file, so that GPTQ's own reason is the recipe's check."""
+    built = answer.get("recipes")
+    got = built.get(recipe) if isinstance(built, dict) else None
+    if not isinstance(got, dict) or got.get("ok") is True:
+        return None
+    said = got.get("int4_weights")
+    if not isinstance(said, dict) or said.get("method") == int4_gptq.GPTQ:
+        return None
+    return int4_record(got, calibration)
+
+
+def answer_before_gptq(path: Path, why: str, recipes: Sequence[str]) -> dict[str, Any] | None:
+    """The answer a multi-graph script left when it did not end normally (a timeout, a crash, a
+    kill), so that what it built is still checked and published as usual. Either the answer it
+    wrote before GPTQ (`recipes_then_int4`): the recipes it built, and each int4 recipe it had
+    not reached answered as GPTQ unfinished for `why`. Or its final answer, renamed into place
+    before the end: taken as it is when it answers every recipe in `recipes`, the
+    names in the script's spec. None otherwise, so the run is as unanswered as before."""
+    try:
+        answer = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(answer, dict) or not isinstance(answer.get("recipes"), dict):
+        return None
+    if PENDING_INT4 not in answer:
+        built = answer["recipes"]
+        whole = bool(recipes) and all(isinstance(built.get(name), dict) for name in recipes)
+        return answer if whole else None
+    pending = answer.pop(PENDING_INT4)
+    if not isinstance(pending, list) or not pending:
+        return None
+    for name in pending:
+        answer["recipes"][str(name)] = {
+            "ok": False,
+            "phase": "gptq",
+            "reason": why,
+            "int4_weights": {"method": int4_gptq.GPTQ_UNFINISHED, "reason": why},
+        }
+    return answer
+
+
+def gptq_did_not_end(said: str) -> str:
+    """Why int4 is not written when the script ended during GPTQ (`answer_before_gptq`)."""
     return (
-        f"{len(layers)} layer(s) int4 keeps at int8 were not found in the exported graph and may "
-        f"be int4 in this file: {shown}"
+        f"GPTQ did not end: {said}. The other recipes were built before GPTQ started and are "
+        "written as usual"
     )
 
 
-def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
+def off_grid_total(said: Any) -> tuple[int, int | None]:
+    """The off-grid fully connected weights of the GPTQ float files (`off_grid_fully_connected`),
+    summed over the graphs where the account is one a graph ({graph: account}, π0.5's and
+    GR00T's): (weights, not_multiple), `not_multiple` None where an account does not say."""
+    if not isinstance(said, dict):
+        return 0, 0
+    parts = (
+        [said]
+        if "weights" in said or "ops" in said
+        else [v for v in said.values() if isinstance(v, dict)]
+    )
+    weights, unsaid, not_multiple = 0, False, 0
+    for part in parts:
+        n = part.get("weights")
+        n = n if isinstance(n, int) and not isinstance(n, bool) else 0
+        weights += n
+        m = part.get("not_multiple")
+        if isinstance(m, int) and not isinstance(m, bool):
+            not_multiple += m
+        elif n:
+            unsaid = True
+    return weights, None if unsaid else not_multiple
+
+
+def int4_verdict(recipe: str, record: Mapping[str, Any], files: str = MODEL_FILE) -> Check:
     """GPTQ's weights must be the file's, one to one (`int4_gptq.judge` on the script's
-    comparison); a file that does not hold them fails. Rounded to nearest passes, saying why."""
+    comparison); a file that does not hold them fails. Anything but GPTQ over every linear layer
+    could not check, and nothing is published: GPTQ that did not finish
+    (`int4_gptq.GPTQ_UNFINISHED`, a script's rounding to nearest included), a layer no frame
+    reached, a fully connected weight of the graphs GPTQ never computed that the int4 rule
+    rounded (`off_grid_total`'s `not_multiple`), or any weight the int4 rule rounded at all,
+    a constant multiple of a GPTQ weight included: its integers are then the quantizer's."""
     name = INT4_CHECK.format(recipe=recipe)
+
+    def unfinished(reason: str) -> Check:
+        return Check.unchecked(name, int4_gptq.unfinished_detail(reason))
+
     if record.get("method") != int4_gptq.GPTQ:
         reason = record.get("reason")
-        return replace(
-            Check.passed(name, f"int4 weights rounded to nearest, GPTQ skipped: {reason}"),
-            caveat=int4_gptq.rounded_caveat(reason if isinstance(reason, str) else None),
+        return unfinished(str(reason or "no reason given"))
+    rounded = record.get("layers_rounded") or []
+    if rounded:
+        shown = ", ".join(map(str, rounded[:5])) + (" ..." if len(rounded) > 5 else "")
+        return unfinished(
+            f"no calibration frame reached {len(rounded)} linear layer(s) ({shown}), which "
+            "would be rounded to nearest"
         )
     held = record.get("bundle_check")
     if not isinstance(held, dict):
         return Check.unchecked(name, "the script did not compare the file with GPTQ's weights")
     verdict = int4_gptq.judge(held)
     if not verdict.passed:
-        return Check.failed(name, f"{MODEL_FILE} does not hold GPTQ's weights: {verdict.detail}")
-    rounded = record.get("layers_rounded") or []
-    said = record.get("off_grid")
-    off: Mapping[str, Any] = said if isinstance(said, dict) else {}
+        return Check.failed(name, f"{files} does not hold GPTQ's weights: {verdict.detail}")
+    off_weights, not_multiple = off_grid_total(record.get("off_grid"))
+    if not_multiple is None:
+        return Check.unchecked(
+            name, "the script's off-grid account does not say which weights GPTQ computed"
+        )
+    if not_multiple:
+        return unfinished(
+            f"{not_multiple} fully connected weight(s) of the graphs are no GPTQ weight "
+            "and no constant multiple of one: GPTQ never computed them, and the int4 rule "
+            "would round them to nearest"
+        )
+    by_rule = held.get("rounded_off_grid")
+    by_rule = by_rule if isinstance(by_rule, int) and not isinstance(by_rule, bool) else 0
+    if by_rule or off_weights:
+        return unfinished(
+            f"the files hold {max(by_rule, off_weights)} fully connected weight(s) off GPTQ's "
+            "grid that the int4 rule rounds to nearest (a constant the converter folded into a "
+            "GPTQ weight it could not write back on the grid)"
+        )
     return Check.passed(
         name,
         f"int4 weights by GPTQ on {record.get('frames')} frames of "
         f"{record.get('episodes')} training episodes of {record.get('tasks')} task(s); "
         f"{verdict.detail}"
-        + (f"; {len(rounded)} rounded to nearest, never reached" if rounded else "")
-        + (
-            f"; {len(held['absent_scaled'])} a constant multiple of in the graph, rounded by the "
-            "int4 rule"
-            if held.get("absent_scaled")
-            else ""
-        )
         + (
             f"; {len(held['absent_rescaled'])} written with the converter's constant in the scales"
             if held.get("absent_rescaled")
@@ -820,12 +1147,6 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
         + (
             f"; {len(held['absent_not_in_graph'])} not in the graph"
             if held.get("absent_not_in_graph")
-            else ""
-        )
-        + (
-            f"; {off['weights']} weight(s) of the exported graph not on the grid, rounded by "
-            "the int4 rule"
-            if off.get("weights")
             else ""
         )
         + vla_int4_tune.tuning_note(record),
@@ -1070,16 +1391,17 @@ def _counts(value: Any) -> dict[str, int] | None:
 
 # What each weight of a VLA recipe's file must be, by what its rules select (`definition_of`):
 # (dtype, quantized, blockwise) for a weight of `op` that is unaligned to INT4_BLOCK or not, one
-# block wide or not, and flattening or not (`weight_audit`). Read from the rules, and checked
-# against the files lerobot/smolvla_libero converted to on 2026-12-10 and 2026-12-12 (298
-# weights each).
+# block wide or not, and flattening or not (`weight_audit`). Read from the rules. Under `VLA_INT4`
+# every fully connected weight is int4, whatever its width: in blocks where a block of 32 divides
+# its input and it is wider than one block, channelwise otherwise; only the embedding table (an
+# EMBEDDING_LOOKUP's or a constant GATHER's) is int8. A file holding an int8 or float linear
+# weight fails its audit.
 def expected_weight(
     resolved: str,
     op: str,
     unaligned: bool,
     single_block: bool,
     flattening: bool,
-    protected: bool = False,
 ) -> tuple[str, bool, bool] | None:
     """The weight a VLA recipe must have written, or None for a recipe this table does not hold."""
     if resolved == recipes.NO_QUANTIZATION:
@@ -1091,47 +1413,30 @@ def expected_weight(
             return ("FLOAT16", False, False)
         return ("INT8", True, False)
     if resolved == VLA_INT4:
-        if op != "FULLY_CONNECTED" or unaligned or protected:
+        if op == "BATCH_MATMUL":
+            # A linear layer's weight, int4 as every one is; no rule of the recipe writes it.
+            return ("INT4", True, False)
+        if op != "FULLY_CONNECTED":
             return ("INT8", True, False)
-        if single_block:
+        if unaligned or single_block:
             return ("INT4", True, False)
         return ("INT4", True, True)
     return None
 
 
-def weight_problems(resolved: str, weights: Any, require_marked: bool = False) -> list[str] | None:
+def weight_problems(resolved: str, weights: Any) -> list[str] | None:
     """Each kind of weight whose dtype is not what the recipe selects, with its count; [] when
-    every weight is; None when the audit has no weights a VLA recipe can be checked against.
-    Rows have 8 fields (shape-selected only) or 9 fields (with a boolean `protected` mark before
-    the count); `require_marked` insists on 9-field rows."""
+    every weight is; None when the audit has no weights a VLA recipe can be checked against
+    (`weight_audit`'s rows of 8 fields)."""
     if not isinstance(weights, list) or not weights:
         return None
     problems = []
     for row in weights:
-        if isinstance(row, list) and len(row) == 8 and not require_marked:
-            op, dtype, quantized, blockwise, unaligned, single_block, flattening, count = row
-            protected = False
-        elif isinstance(row, list) and len(row) == 9:
-            (
-                op,
-                dtype,
-                quantized,
-                blockwise,
-                unaligned,
-                single_block,
-                flattening,
-                protected,
-                count,
-            ) = row
-        else:
+        if not (isinstance(row, list) and len(row) == 8):
             return None
+        op, dtype, quantized, blockwise, unaligned, single_block, flattening, count = row
         wanted = expected_weight(
-            resolved,
-            op,
-            bool(unaligned),
-            bool(single_block),
-            bool(flattening),
-            bool(protected),
+            resolved, op, bool(unaligned), bool(single_block), bool(flattening)
         )
         if wanted is None:
             return None
@@ -1140,7 +1445,6 @@ def weight_problems(resolved: str, weights: Any, require_marked: bool = False) -
                 ("unaligned", unaligned),
                 ("single block", single_block),
                 ("flattening", flattening),
-                ("protected", protected),
             )
             what = ", ".join([w for w, on in flags if on])
             problems.append(
@@ -1152,13 +1456,14 @@ def weight_problems(resolved: str, weights: Any, require_marked: bool = False) -
     return problems
 
 
-def audit_verdict(recipe: str, audit: Any, protected: bool = False) -> Check:
+def audit_verdict(recipe: str, audit: Any) -> Check:
     """The written file's constant tensors against the recipe it resolves to (`EXPECTED_WEIGHTS`).
 
     A quantizing recipe must have written constants of its type (quantized, for an integer type);
     no quantization must have written no quantized and no 16-bit float constant; a recipe not
     in the table must have written at least one narrow (`NARROW_DTYPES`) or quantized constant.
-    `protected`: require the 9-field `weight_audit` rows that mark protected int8 weights."""
+    A VLA recipe's file is also held weight by weight to what its rules select
+    (`expected_weight`)."""
     name = AUDIT_CHECK.format(recipe=recipe)
     if not isinstance(audit, dict):
         return Check.unchecked(name, "the script's answer has no dtype audit")
@@ -1171,7 +1476,7 @@ def audit_verdict(recipe: str, audit: Any, protected: bool = False) -> Check:
     shown = ", ".join(f"{k} {v}" for k, v in sorted(constants.items())) or "none"
     if expected_weight(resolved, "FULLY_CONNECTED", False, False, False) is not None:
         # A VLA recipe: every weight its rules select, not only one of each type.
-        problems = weight_problems(resolved, audit.get("weights"), require_marked=protected)
+        problems = weight_problems(resolved, audit.get("weights"))
         if problems is None:
             return Check.unchecked(
                 name, "the dtype audit does not list the weights the recipe's rules select"
@@ -1301,7 +1606,6 @@ def script_spec(
         "float": str(staging.float_file),
         "gptq_float": str(staging.gptq_float_file),
         "calibration": cal,
-        "protected_layers": list(PROTECTED_INT8),
         "recipes": [
             {
                 "name": recipe,
@@ -1315,15 +1619,6 @@ def script_spec(
                         for select, rule in GENERATED[resolve(recipe)]
                     ]
                     if resolve(recipe) in GENERATED
-                    else None
-                ),
-                # The layers PROTECTED_INT8 names, kept at int8 channelwise under VLA_INT4.
-                "protected": (
-                    {
-                        "layers": list(PROTECTED_INT8),
-                        "rule": dict(PROTECTED_INT8_RULE),
-                    }
-                    if resolve(recipe) == VLA_INT4
                     else None
                 ),
                 "out": str(staging.out(recipe) / MODEL_FILE),
@@ -1453,6 +1748,24 @@ def run_vla_litert_export(
             Check.unchecked(ENV_CHECK, f"environment {env.name!r} {env.unready_detail}"),
         )
     _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
+    int4_stop: Check | None = None
+    dropped: tuple[str, ...] = ()
+    if result.calibration is not None:
+        result.calibration = training_calibration(
+            result.calibration,
+            source.policy_dir,
+            request.output_dir,
+            events,
+            request.auto_provision,
+        )
+        int4_stop = int4_refusal(result.calibration, flag=True)
+        if int4_stop is not None:
+            # int4 alone is dropped: the run's other recipes are converted as usual.
+            kept = without_int4(request.recipes, int4_stop)
+            if not kept:
+                return _stopped(result, events, int4_stop)
+            dropped = tuple(r for r in request.recipes if r not in kept)
+            request = dataclasses.replace(request, recipes=kept)
     result.threads = devices.runtime_cpu_threads(request.threads or os.cpu_count() or 1)
     said = result.threads.limitation("the parity runs")
     if said:
@@ -1489,6 +1802,13 @@ def run_vla_litert_export(
             result.not_attempted = tuple(request.recipes)
     finally:
         _remove_staging(result, staging)
+    for recipe in dropped:
+        export = VlaLitertExport(
+            recipe=recipe, checks=CheckSet(name=f"convert:litertlm:vla:{recipe}")
+        )
+        assert int4_stop is not None
+        _add(export.checks, events, int4_stop)
+        result.exports.append(export)
     events.stage_finished(result.outcome.value, attempted=len(result.exports))
     return result
 
@@ -1623,6 +1943,10 @@ def _finish_one(
     """Check, assemble and publish one recipe. Every outcome is a check on `export`."""
     recipe = export.recipe
     try:
+        unbuilt = unbuilt_int4(recipe, answer, result.calibration) if gptq_applies(recipe) else None
+        if unbuilt is not None:
+            export.int4 = unbuilt
+            _stop(export.checks, events, int4_verdict(recipe, unbuilt))
         out, got = _built(export, answer, staging, events)
         export.parity, export.dtype_audit = got.get("parity"), got.get("dtype_audit")
         if gptq_applies(recipe):
@@ -1637,11 +1961,9 @@ def _finish_one(
                     f"{export.int4.get('reason')}"
                 )
         assert result.interface is not None
-        prot = got.get("protected")
-        has_protected = isinstance(prot, dict) and bool(prot.get("ops"))
         for check in (
             parity_verdict(recipe, export.parity, result.interface),
-            audit_verdict(recipe, export.dtype_audit, protected=has_protected),
+            audit_verdict(recipe, export.dtype_audit),
         ):
             if check.outcome is not Outcome.PASSED:
                 _stop(export.checks, events, check)
@@ -1709,7 +2031,7 @@ def _built(
             "flattening": "with an op taking a 3-D input to a 2-D output",
         }.get(str(one.get("select")), "chosen by the graph's shapes")
         written = {
-            "unaligned": "int8 channelwise",
+            "unaligned": "int4 channelwise",
             "single_block": "int4 channelwise",
             "flattening": "float16",
         }.get(str(one.get("select")), "by the generated rule")
@@ -1717,19 +2039,8 @@ def _built(
             f", with {one['weights']} fully connected weight(s) {chosen} "
             f"({len(one.get('ops') or [])} ops) as {written}"
         )
-    protected = got.get("protected")
-    if isinstance(protected, dict) and _count(protected.get("weights")) and protected["weights"]:
-        how += (
-            f", with {protected['weights']} protected fully connected weight(s) "
-            f"({len(protected.get('ops') or [])} ops) as int8 channelwise"
-        )
-    built = Check.passed(name, how)
-    missing = protected.get("missing_layers") if isinstance(protected, dict) else None
-    if missing:
-        caveat = protected_missing(missing)
-        built = replace(built, caveat=caveat)
-        export.limitations.append(caveat)
-    _add(export.checks, events, built)
+    caveat = named_int4_caveat(export.recipe_name)
+    _add(export.checks, events, replace(Check.passed(name, how), caveat=caveat))
     return out, got
 
 
@@ -1799,10 +2110,8 @@ def folder_report(
             got.get("generated"),
             readback=by_gptq,
             off_grid=(export.int4 or {}).get("off_grid"),
-            protected=got.get("protected"),
         ),
         "generated_rule": got.get("generated"),
-        "protected_int8": got.get("protected"),
         "verified": False,
         "outcome": so_far.outcome.value,
         "checks": [
@@ -1858,17 +2167,35 @@ def _no_local(value: Any, needles: Sequence[bytes]) -> Any:
     """`value` with every local path (`needles`) inside its strings replaced by `<local path>`:
     the rest of a reason stays, so a fallback still says why."""
     if isinstance(value, str):
-        # The longest first: a folder inside the home folder goes whole, not as its tail.
-        for needle in sorted(needles, key=len, reverse=True):
-            text = needle.decode("utf-8", "replace")
-            if text:
-                value = value.replace(text, "<local path>")
-        return value
+        pattern = _local_path_pattern(needles)
+        return pattern.sub("<local path>", value) if pattern is not None else value
     if isinstance(value, dict):
         return {k: _no_local(v, needles) for k, v in value.items()}
     if isinstance(value, list):
         return [_no_local(v, needles) for v in value]
     return value
+
+
+# One separator as a reason may write it: `/`, `\`, or `\` as JSON escapes it. A reason built on
+# Windows joins a folder litetune was given (`C:\...\policy`) with `/` as often as with `\`.
+_SEPARATOR: Final = r"(?:\\\\|[\\/])"
+
+
+def _local_path_pattern(needles: Sequence[bytes]) -> re.Pattern[str] | None:
+    """One pattern for every path in `needles`, each separator matching any spelling of one,
+    the longest path first: an alternation takes the first branch that matches where it
+    starts, so a folder inside the home folder goes whole, not as the home folder and a tail."""
+    branches: dict[str, int] = {}
+    for needle in needles:
+        parts = re.split(r"[\\/]+", needle.decode("utf-8", "replace"))
+        if not any(parts):
+            continue
+        branch = _SEPARATOR.join(re.escape(part) for part in parts)
+        branches[branch] = max(branches.get(branch, 0), sum(len(part) for part in parts))
+    if not branches:
+        return None
+    ordered = sorted(branches, key=lambda b: (branches[b], len(b)), reverse=True)
+    return re.compile("|".join(ordered))
 
 
 def _publish(
@@ -1967,9 +2294,13 @@ __all__ = [
     "audit_verdict",
     "litert_interface_block",
     "parity_verdict",
+    "named_int4_caveat",
     "recipe_problem",
     "run_vla_litert_export",
     "summarise",
+    "unbuilt_int4",
+    "answer_before_gptq",
+    "gptq_did_not_end",
 ]
 
 
@@ -2037,6 +2368,12 @@ def gpu_sharing(path, gpu):
 # and imports collections, json, mmap and os.
 SCRIPT_TOOLS: Final = r'''
 # -- measuring -----------------------------------------------------------------------------------
+
+
+def gptq_not_finished(gptq):
+    """A recipe answer for an int4 GPTQ did not finish: no file, GPTQ's own reason."""
+    return {"ok": False, "phase": "gptq", "reason": gptq.get("reason"),
+            "int4_weights": {k: v for k, v in gptq.items() if k != "grid"}}
 
 
 def stats(np, pairs):
@@ -2120,10 +2457,17 @@ def audit(path):
 
 
 def weight_audit(path, block, marked=None):
-    """Every weight a FULLY_CONNECTED, EMBEDDING_LOOKUP or GATHER op reads (a GATHER's table is
-    its first input, the others' weight their second), as the file holds it, counted
-    by kind: [op, dtype, quantized, blockwise, unaligned, single_block, flattening, count]. A weight
-    read through a DEQUANTIZE is that DEQUANTIZE's constant input. `unaligned` is a 2-D weight
+    """Every weight a FULLY_CONNECTED, EMBEDDING_LOOKUP, GATHER or BATCH_MATMUL op reads (a
+    GATHER's table is its first input, the others' weight their second; a BATCH_MATMUL's either
+    operand where it is a constant, as a linear layer litert_torch did not write as
+    FULLY_CONNECTED is, GR00T's one-row tables in the float graphs), as the file holds it,
+    counted by kind: [op, dtype, quantized, blockwise, unaligned, single_block, flattening,
+    count]. A weight read through a DEQUANTIZE, TRANSPOSE or RESHAPE of a constant is that
+    constant (`constant_source`). A constant two ops of different kinds read (a table a GATHER
+    and a matmul share) is a row for each kind, held to each one's rule. A quantized
+    embedding table, and a vocabulary head (a FULLY_CONNECTED weight of a table's shape), not in
+    blocks must carry one scale a row along dimension 0; otherwise its dtype reads, say, "INT8
+    per-tensor" and no rule expects it. `unaligned` is a 2-D weight
     whose shape[1] `block` does not divide; `single_block` one whose shape[1] is `block`;
     `flattening` a weight one of whose FULLY_CONNECTED ops takes a 3-D input to a 2-D output: the
     selections `generated_fully_connected` makes on the float file. With `marked`, a set of op
@@ -2138,47 +2482,111 @@ def weight_audit(path, block, marked=None):
     names = {v: k for k, v in vars(schema.TensorType).items() if not k.startswith("_")}
     read_by = {schema.BuiltinOperator.FULLY_CONNECTED: ("FULLY_CONNECTED", 1),
                schema.BuiltinOperator.EMBEDDING_LOOKUP: ("EMBEDDING_LOOKUP", 1),
-               schema.BuiltinOperator.GATHER: ("GATHER", 0)}
+               schema.BuiltinOperator.GATHER: ("GATHER", 0),
+               schema.BuiltinOperator.BATCH_MATMUL: ("BATCH_MATMUL", 1)}
     found = {}
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
         model = schema.Model.GetRootAs(buf, 0)
         codes = [max(model.OperatorCodes(i).BuiltinCode(),
                      model.OperatorCodes(i).DeprecatedBuiltinCode())
                  for i in range(model.OperatorCodesLength())]
+        uses, tables = [], set()
         for g in range(model.SubgraphsLength()):
             sub = model.Subgraphs(g)
-            dequantized = {}
-            for o in range(sub.OperatorsLength()):
-                op = sub.Operators(o)
-                if codes[op.OpcodeIndex()] == schema.BuiltinOperator.DEQUANTIZE:
-                    dequantized[op.Outputs(0)] = op.Inputs(0)
+            source = constant_source(schema, model, sub, codes)
             for o in range(sub.OperatorsLength()):
                 op = sub.Operators(o)
                 kind, slot = read_by.get(codes[op.OpcodeIndex()], (None, None))
-                if kind is None or op.InputsLength() < 2 or op.Inputs(slot) < 0:
+                if kind is None or op.InputsLength() < 2:
                     continue
-                index = dequantized.get(op.Inputs(slot), op.Inputs(slot))
-                weight = sub.Tensors(index)
-                if weight.Buffer() <= 0:
-                    continue
-                q = weight.Quantization()
-                quantized = q is not None and (q.ScaleLength() > 0 or q.DetailsType() != 0)
-                blockwise = bool(quantized and q.DetailsType()
-                                 == schema.QuantizationDetails.BlockwiseQuantization)
-                shape = dims(weight)
-                flattening = (kind == "FULLY_CONNECTED"
-                              and len(dims(sub.Tensors(op.Inputs(0)))) == 3
-                              and len(dims(sub.Tensors(op.Outputs(0)))) == 2)
-                entry = found.setdefault((g, index), [
-                    kind, names.get(weight.Type(), f"TYPE_{weight.Type()}"), quantized, blockwise,
-                    len(shape) == 2 and shape[1] % block != 0,
-                    len(shape) == 2 and shape[1] == block, False,
-                    *(() if marked is None else (False,))])
-                entry[6] = entry[6] or flattening
-                if marked is not None:
-                    entry[7] = entry[7] or sub.Tensors(op.Outputs(0)).Name().decode() in marked
+                slots = (0, 1) if kind == "BATCH_MATMUL" else (slot,)
+                for index in (source(op.Inputs(i)) for i in slots if op.Inputs(i) >= 0):
+                    if index is None:
+                        # Attention's products read two activations: no constant.
+                        continue
+                    uses.append((g, sub, op, kind, index))
+                    if kind in ("GATHER", "EMBEDDING_LOOKUP"):
+                        tables.add(tuple(dims(sub.Tensors(index))))
+        for g, sub, op, kind, index in uses:
+            weight = sub.Tensors(index)
+            per_row = kind in ("GATHER", "EMBEDDING_LOOKUP") or (
+                kind == "FULLY_CONNECTED" and tuple(dims(weight)) in tables)
+            _audit_row(schema, sub, op, kind, index, weight, g, block, marked, names, dims,
+                       found, per_row)
     counts = collections.Counter(tuple(v) for v in found.values())
     return [[*k, n] for k, n in sorted(counts.items(), key=str)]
+
+
+def constant_source(schema, model, sub, codes):
+    """A function from a tensor index of `sub` to the constant it is (one whose buffer holds
+    data), through the DEQUANTIZE, TRANSPOSE and RESHAPE ops that only move a constant's values,
+    or None for an activation. Given a list `moved`, it appends the TRANSPOSE or RESHAPE codes
+    passed. The dtype audit and the grid check both resolve constants with it."""
+    through = {schema.BuiltinOperator.DEQUANTIZE, schema.BuiltinOperator.TRANSPOSE,
+               schema.BuiltinOperator.RESHAPE}
+    made_by = {}
+    for o in range(sub.OperatorsLength()):
+        op = sub.Operators(o)
+        if codes[op.OpcodeIndex()] in through and op.InputsLength() >= 1:
+            made_by[op.Outputs(0)] = (op.Inputs(0), codes[op.OpcodeIndex()])
+
+    def holds_data(index):
+        tensor = sub.Tensors(index)
+        if tensor.Buffer() <= 0:
+            return False
+        data = model.Buffers(tensor.Buffer())
+        return data.DataLength() > 0 or data.Offset() > 1
+
+    def source(index, moved=None):
+        seen = set()
+        while index >= 0 and index not in seen:
+            seen.add(index)
+            if holds_data(index):
+                return index
+            if index not in made_by:
+                return None
+            index, code = made_by[index]
+            if moved is not None and code != schema.BuiltinOperator.DEQUANTIZE:
+                moved.append(code)
+        return None
+
+    return source
+
+
+def _audit_row(schema, sub, op, kind, index, weight, g, block, marked, names, dims, found,
+               per_row=False):
+    """`weight_audit`'s row for one op's constant `weight` (tensor `index` of graph `g`), read as
+    a weight of `kind`. `per_row`: a table or vocabulary head, whose scales are read too."""
+    q = weight.Quantization()
+    quantized = q is not None and (q.ScaleLength() > 0 or q.DetailsType() != 0)
+    blockwise = bool(quantized and q.DetailsType()
+                     == schema.QuantizationDetails.BlockwiseQuantization)
+    shape = dims(weight)
+    flattening = (kind == "FULLY_CONNECTED"
+                  and len(dims(sub.Tensors(op.Inputs(0)))) == 3
+                  and len(dims(sub.Tensors(op.Outputs(0)))) == 2)
+    dtype = names.get(weight.Type(), f"TYPE_{weight.Type()}")
+    if per_row and quantized and not blockwise:
+        dtype += scales_off_rows(q, shape)
+    entry = found.setdefault((g, index, kind), [
+        kind, dtype, quantized, blockwise,
+        len(shape) == 2 and shape[1] % block != 0,
+        len(shape) == 2 and shape[1] == block, False,
+        *(() if marked is None else (False,))])
+    entry[6] = entry[6] or flattening
+    if marked is not None:
+        entry[7] = entry[7] or sub.Tensors(op.Outputs(0)).Name().decode() in marked
+
+
+def scales_off_rows(q, shape):
+    """"" for a quantization with one scale a row of `shape` along dimension 0, else what it
+    has instead (" per-tensor", or " 64 scales on dimension 1"), for `_audit_row`'s dtype."""
+    n = q.ScaleLength()
+    if shape and n == shape[0] and q.QuantizedDimension() == 0:
+        return ""
+    if n == 1:
+        return " per-tensor"
+    return f" {n} scales on dimension {q.QuantizedDimension()}"
 
 
 def quantizer_recipe(rules):
@@ -2286,6 +2694,7 @@ import json
 import math
 import mmap
 import os
+import re
 import sys
 import time
 import traceback
@@ -2728,10 +3137,13 @@ def calibration_dataset(torch, policy, cal):
     return dataset_of, pre, task_of, sorted(int(e) for e in cal["episodes"])
 
 
-def calibration_batches(torch, policy, cal):
+def calibration_batches(torch, policy, cal, guard=None):
     """The policy's own preprocessor on `cal["frames"]` frames of the split's training episodes:
     drawn with the seed, evenly over the tasks those episodes perform (`episodes_by_task`,
-    `frames_by_task`). Returns (episodes, tasks covered, rows, the batches)."""
+    `frames_by_task`). Returns (episodes, tasks covered, rows, the batches). `guard(pre)`, when
+    given, installs on the preprocessor what the export installs on its own (π0.5's refusal of a
+    prompt its tokenizer would cut, `pi05_refuse_truncation`) and returns the exception it
+    raises: such a frame is None among the batches."""
     import random
     from torch.utils.data import default_collate
 
@@ -2741,21 +3153,18 @@ def calibration_batches(torch, policy, cal):
     dataset = dataset_of(episodes)
     row_tasks = [task_of[int(e)] for e in dataset.hf_dataset["episode_index"]]
     rows = frames_by_task(rng, row_tasks, cal["frames"])
-    return (episodes, len({task_of[e] for e in episodes}), rows,
-            (pre(default_collate([dataset[r]])) for r in rows))
+    covered = len({task_of[e] for e in episodes})
+    if guard is None:
+        return episodes, covered, rows, (pre(default_collate([dataset[r]])) for r in rows)
+    refused = guard(pre)
 
-
-def protected_layers(torch, model, patterns):
-    """The linear layers of `model` whose names `patterns` (`PROTECTED_INT8`) match, each pattern
-    at least one."""
-    import re
-
-    linear = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)]
-    found = {p: [n for n in linear if re.search(p, n)] for p in patterns}
-    empty = [p for p, names in found.items() if not names]
-    if empty:
-        raise ValueError(f"int4 keeps {empty} at int8, and they name no linear layer of the policy")
-    return sorted({n for names in found.values() for n in names})
+    def guarded():
+        for r in rows:
+            try:
+                yield pre(default_collate([dataset[r]]))
+            except refused:
+                yield None
+    return episodes, covered, rows, guarded()
 
 
 def input_hessians(torch, np, policy, targets, batches, seed):
@@ -2842,7 +3251,7 @@ JOINED_TOLERANCE = 5e-3
 
 
 def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_group,
-                    progress=None, batch_size=1):
+                    progress=None, batch_size=1, restore=True, after_last_call=False):
     """Sequential group-by-group GPTQ over `targets`: each shared-input group (`core.in_groups`)
     is measured on the current policy and quantized in place via `quantise_group(names, h)` before
     the next group is measured, so downstream layers see upstream quantization error.
@@ -2858,10 +3267,13 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
       quantized, call #0's output (including its KV cache) is deep-cloned and memoized per frame
       after a two-call frame-0 check catches in-place cache mutation.
     - Single-call groups (`call_counts == 1`) stop the forward immediately after reading their
-      input; multi-call groups (e.g. Euler denoising steps) run the full frame.
+      input; multi-call groups (e.g. Euler denoising steps) run the full frame, or with
+      `after_last_call` (a graph whose calls a frame are fixed: π0.5's and GR00T's unrolled
+      heads) stop once they have read as many inputs as on frame 0, the rest of the frame
+      being computed for nothing; a frame that reads fewer fails.
 
-    Restores modified target weights and temporary wrappers on any exception.
-    Returns `(frames, counts, mode_description)`."""
+    Restores modified target weights (with `restore`, from a copy of them taken first) and
+    temporary wrappers on any exception. Returns `(frames, counts, mode_description)`."""
     import copy
 
     class _Stop(Exception):
@@ -2890,7 +3302,7 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
     saved_weights = {
         n: m.weight.detach().clone()
         for n, m in targets.items()
-        if hasattr(m, "weight") and m.weight is not None
+        if restore and hasattr(m, "weight") and m.weight is not None
     }
     model = getattr(policy, "model", None)
     orig_ep_own = model is not None and "embed_prefix" in getattr(model, "__dict__", {})
@@ -3113,10 +3525,11 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
             ml_by_start[g_indices[0]] = (ml_name, ml, child_targets, g_indices)
             ml_group_indices.update(g_indices)
 
-        def measure_full(names, stop_early):
+        def measure_full(names, stop_early, stop_after=None):
             leader = names[0]
             total = None
             rows = 0
+            calls = {"now": 0}
 
             def hook(mod, inputs):
                 nonlocal total, rows
@@ -3124,17 +3537,22 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 part = (x.T @ x).to(torch.float64)
                 total = part if total is None else total + part
                 rows += int(x.shape[0])
-                if stop_early:
+                calls["now"] += 1
+                if stop_early or calls["now"] == stop_after:
                     raise _Stop()
 
             h = targets[leader].register_forward_pre_hook(hook)
             try:
                 with torch.no_grad():
                     for f in range(frames):
+                        calls["now"] = 0
                         try:
                             call_policy(f)
                         except _Stop:
                             pass
+                        if stop_after is not None and calls["now"] != stop_after:
+                            raise ValueError(f"{leader} read {calls['now']} inputs on frame {f}, "
+                                             f"not the {stop_after} of frame 0")
             finally:
                 h.remove()
             for n in names:
@@ -3359,7 +3777,9 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                     gi = g_indices[-1] + 1
                     continue
             group = groups[gi]
-            h_mat = measure_full(group, stop_early=call_counts.get(group[0], 0) == 1)
+            many = call_counts.get(group[0], 0)
+            h_mat = measure_full(group, stop_early=many == 1,
+                                 stop_after=many if after_last_call and many > 1 else None)
             quantise_group(group, h_mat)
             done.update(group)
             gi += 1
@@ -3427,6 +3847,502 @@ def gptq_core():
 
 '''
 
+# GPTQ over a policy cut into graphs, shared by π0.5's and GR00T's scripts of `convert litertlm`
+# and `convert onnx`. Each graph's torch module is one stage: its items (one camera image, one
+# frame's prefix, ...) are computed from the calibration frames through the stages before it,
+# already quantized, and `sequential_gptq` measures each group's Hessian on the stage's own
+# module with the groups before it already quantized. A stage whose layers are modules called one
+# after another with the same other arguments is replayed layer by layer (`sequential_gptq`'s
+# stage A); any other is run whole for each group. Uses `sequential_gptq`, `gptq_one`, `in_blocks`
+# and `calibration_batches`, which each script puts ahead of it.
+GRAPHS_GPTQ_SOURCE: Final = r'''
+class GraphStage:
+    """One graph's torch module as `sequential_gptq` drives a policy: `run(item)` computes one
+    item through it. `modules` are held under one module, with any list of per-layer blocks the
+    graph calls as a ModuleList, which `sequential_gptq` replays one by one."""
+
+    def __init__(self, torch, modules, run):
+        import types
+
+        holder = torch.nn.Module()
+        for k, m in enumerate(modules):
+            holder.add_module(f"m{k}", m if isinstance(m, torch.nn.Module)
+                              else torch.nn.ModuleList(m))
+        self.model = holder
+        self.config = types.SimpleNamespace(chunk_size=1, max_action_dim=1)
+        self._run = run
+
+    def reset(self):
+        pass
+
+    def predict_action_chunk(self, batch, noise=None):
+        return self._run(batch["item"])
+
+
+def reached_linears(torch, run, linears):
+    """The layers of `linears` ({name: module}) that `run()` calls, in the order first called."""
+    order = {}
+
+    def hook_for(name):
+        def hook(module, inputs):
+            order.setdefault(name, module)
+        return hook
+
+    hooks = [m.register_forward_pre_hook(hook_for(n)) for n, m in linears.items()]
+    try:
+        with torch.no_grad():
+            run()
+    finally:
+        for h in hooks:
+            h.remove()
+    return order
+
+
+def policy_linears(torch, policy):
+    """Every linear layer of the policy by its name in it, those kept as a table of one weight
+    (`table_linear`) too, but one whose weight is an embedding table's (a tied output head):
+    writing it on the int4 grid would write the table."""
+    tables = {id(m.weight) for m in policy.modules() if isinstance(m, torch.nn.Embedding)}
+    return {n: m for n, m in policy.named_modules()
+            if (isinstance(m, torch.nn.Linear) and id(m.weight) not in tables)
+            or table_linear(torch, m)}
+
+
+def table_linear(torch, m):
+    """Whether `m` is a linear layer kept as a table of one (1, in, out) weight a category, as
+    GR00T's action head holds its embodiment's own (`head_graph` slices them to one)."""
+    w = getattr(m, "W", None)
+    return (isinstance(w, torch.nn.Parameter) and w.dim() == 3 and w.shape[0] == 1
+            and hasattr(m, "b"))
+
+
+def kn_linear(torch, m):
+    """Whether `m` is a linear layer a graph reads as x @ kn + b, its weight `kn` kept (in, out)
+    (`matmul_layer`): GR00T's ONNX head on one embodiment, its vision patch embedding."""
+    w = getattr(m, "kn", None)
+    return isinstance(w, torch.nn.Parameter) and w.dim() == 2
+
+
+def graph_linears(torch, policy, modules):
+    """The linear layers GPTQ may take: the policy's (`policy_linears`) and the ones a graph holds
+    as its own (`kn_linear`: GR00T's ONNX head on one embodiment, its vision patch embedding in
+    both formats), these named `<graph>.<module>`; each module once."""
+    linears = policy_linears(torch, policy)
+    seen = {id(m) for m in linears.values()}
+    for g, module in modules.items():
+        for n, m in module.named_modules():
+            if kn_linear(torch, m) and id(m) not in seen:
+                seen.add(id(m))
+                linears[f"{g}.{n}"] = m
+    return linears
+
+
+def weight_of(torch, m):
+    """A target's weight as float32 (out, in), as a fully connected op reads it."""
+    w = (m.W[0].t() if table_linear(torch, m) else m.kn.t() if kn_linear(torch, m)
+         else m.weight)
+    return w.detach().to(torch.float32).numpy().copy()
+
+
+def set_weight(torch, m, values):
+    """`values` ((out, in)) written into the target in place."""
+    with torch.no_grad():
+        if table_linear(torch, m):
+            m.W.data[0].copy_(torch.from_numpy(values).t())
+        elif kn_linear(torch, m):
+            m.kn.data.copy_(torch.from_numpy(values).t())
+        else:
+            m.weight.data.copy_(torch.from_numpy(values))
+
+
+def vanishing_blocks(np, values, block):
+    """Whether a weight has a block of `block` input weights whose int4 scale is 0 in float16,
+    `vanishing_weights`' test, read on its values."""
+    rows, cols = values.shape
+    if cols % block:
+        return False
+    peaks = np.abs(values.reshape(rows, -1, block)).max(-1)
+    return bool((np.float16(peaks / 8.0) == 0).any())
+
+
+def fresh_report():
+    return {"layers_gptq": 0, "layers_rounded": [], "repaired_blocks": 0, "repaired_rows": 0,
+            "rows_for_vanishing": [], "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}}
+
+
+def merge_report(report, part):
+    for key in ("layers_gptq", "repaired_blocks", "repaired_rows"):
+        report[key] += part[key]
+    for key in ("gptq", "round_to_nearest"):
+        report["weighted_error"][key] += part["weighted_error"][key]
+
+
+def vanishing_grid(np, core, name, w, h, block, report, hinv=None):
+    """`gptq_one` on the grid π0.5's and GR00T's int4 rules write: a weight whose blocks of
+    `block` would hold one with a vanishing scale (`vanishing_blocks`) is int4 channelwise there
+    (`vla_groot.generated`, "unaligned_or_vanishing"), so its values are computed on one scale a
+    row; every other weight as `gptq_one` puts it. Returns (values, rounded)."""
+    part = fresh_report()
+    values, rounded = gptq_one(np, core, w, h, block, part, hinv)
+    if in_blocks(w.shape[1], block) and vanishing_blocks(np, values, block):
+        part = fresh_report()
+        values, rounded = gptq_one(np, core, w, h, block, part, hinv, blocks=False)
+        report["rows_for_vanishing"].append(name)
+    merge_report(report, part)
+    return values, rounded
+
+
+def graphs_gptq(torch, np, core, stages, linears, seed, block, report, grid,
+                quantise_group=None):
+    """Sequential GPTQ over `stages`, in order, each [{"name", "modules", "items", "run"}]:
+    `items()` (called once the stages before are quantized) lists the stage's items, `run(item)`
+    computes one. A stage's targets are the layers of `linears` its first item reaches that no
+    stage before took. Each group is put on its int4 grid in place by `quantise_group(names, h)`:
+    by default LiteRT's (`vanishing_grid`), into `grid` ({name: values}) and `report`. Returns
+    {stage: what it calibrated on}."""
+    done = set()
+    account = {}
+
+    def litert_group(names, h):
+        live = h is not None and np.any(np.diag(h))
+        hinv = core.inverse_factor(h) if live else None
+        for name in names:
+            module = linears[name]
+            w = weight_of(torch, module)
+            values, rounded = vanishing_grid(np, core, name, w, h if live else None, block,
+                                             report, hinv)
+            if rounded:
+                report["layers_rounded"].append(name)
+            set_weight(torch, module, values)
+            grid[name] = values
+
+    quantise_group = quantise_group or litert_group
+    for stage in stages:
+        started = time.time()
+        items = stage["items"]()
+        if not items:
+            account[stage["name"]] = {"items": 0, "layers": 0}
+            continue
+        run = stage["run"]
+        targets = {n: m for n, m in reached_linears(torch, lambda: run(items[0]),
+                                                     linears).items() if n not in done}
+        if not targets:
+            account[stage["name"]] = {"items": len(items), "layers": 0}
+            continue
+        policy = GraphStage(torch, stage["modules"], run)
+        # No copy of the weights to restore: the float graphs are written before GPTQ runs, and
+        # a failure rounds int4 from them (π0.5's prefix alone is 8 GB in float32).
+        _, counts, mode = sequential_gptq(torch, np, core, policy, targets,
+                                          [{"item": item} for item in items], seed,
+                                          quantise_group, restore=False, after_last_call=True)
+        done.update(targets)
+        account[stage["name"]] = {"items": len(items), "layers": len(targets),
+                                  "rows": {"min": min(counts.values()),
+                                           "max": max(counts.values())},
+                                  "hessians": mode, "seconds": time.time() - started}
+    return account
+
+
+def build_graph(entry, src, dst, rules, g, vanishing_of, block, appended=None):
+    """`rules` with the recipe's generated ones read off `src`, and `appended` (selection, rule)
+    last, quantized into `dst`; returns the generated selections and times it in `block`."""
+    recipe = phase("recipe", lambda: quantizer_recipe(rules))
+    generated = None
+    if entry.get("generated"):
+        generated = []
+        for extra in entry["generated"]:
+            gone = phase("recipe", lambda: vanishing_of(g, src, extra["block"]))
+            one = phase("recipe", lambda: generated_rule(
+                str(src), extra["select"], extra["block"], gone))
+            recipe = phase("recipe", lambda: with_generated(recipe, one, extra["rule"]))
+            generated.append(one)
+    if appended is not None:
+        selection, rule = appended
+        recipe = phase("recipe", lambda: with_generated(recipe, selection, rule))
+    began = time.time()
+    phase("quantize", lambda: quantize(src, dst, recipe))
+    block["quantize_seconds"] = time.time() - began
+    return generated
+
+
+def int4_from_gptq(spec, entry, np, gptq, graphs_answer, out_dir, vanishing_of):
+    """int4 of every graph from its GPTQ file: the readback rules, the generated ones, and the
+    int4 rule for the weights the converter built off the grid (`off_grid_fully_connected`),
+    then the written graphs compared with GPTQ's weights together (`grid_check_files`). The
+    embed graph holds no linear weight and is quantized from its float file. Returns the int4
+    account; where the quantizer refuses GPTQ's weights, rounded to nearest, saying why, with
+    nothing written, and the caller writes no int4 (`gptq_not_finished`)."""
+    from pathlib import Path
+
+    core = gptq_core()
+    int4 = {k: v for k, v in gptq.items() if k != "grid"}
+    grid = gptq["grid"]
+    offs, files = {}, []
+    try:
+        for g in GRAPHS:
+            dst = out_dir / f"{g}.tflite"
+            block = graphs_answer[g]
+            if g not in gptq["graphs"]:
+                block["generated"] = build_graph(entry, Path(spec["float_dir"]) / f"{g}.tflite",
+                                                 dst, entry["quantizer"], g, vanishing_of, block)
+                continue
+            src = Path(spec["gptq_float_dir"]) / f"{g}.tflite"
+            # litetune's own reading of the GPTQ file: a failure here stops the recipe.
+            off = phase("recipe", lambda: off_grid_fully_connected(
+                np, core, str(src), grid, entry["weight_block"]))
+            offs[g] = off
+            block["generated"] = build_graph(entry, src, dst, entry["gptq"]["readback"], g,
+                                             vanishing_of, block,
+                                             (off, entry["gptq"]["off_grid_rule"]))
+            files.append((str(dst), off["ops"], multiples_of(off)))
+    except Stopped as exc:
+        if exc.phase != "quantize":
+            raise
+        return {"method": "round_to_nearest", "gptq_attempt": int4,
+                "reason": f"the quantizer did not take GPTQ's weights ({exc.phase}): "
+                          f"{str(exc)[:600]}"}
+    held = phase("audit", lambda: grid_check_files(np, core, files, grid,
+                                                   entry["weight_block"]))
+    merged = {"tensors": [t for o in offs.values() for t in o["tensors"]],
+              "in_graph": sorted({n for o in offs.values() for n in o["in_graph"]}),
+              "multiples": [m for o in offs.values() for m in o.get("multiples") or ()]}
+    rescaled = {d["weight"] for d in int4.get("rescaled") or ()}
+    held["absent_rescaled"] = [n for n in held["absent"] if n in rescaled]
+    split = absent_explained([n for n in held["absent"] if n not in rescaled], merged)
+    held.update({"absent": split["unexplained"], "absent_scaled": split["scaled"],
+                 "absent_not_in_graph": split["not_in_graph"]})
+    int4["bundle_check"] = held
+    int4["off_grid"] = {g: {k: v for k, v in o.items() if k != "tensors"}
+                        for g, o in offs.items()}
+    return int4
+
+
+def with_gptq_threads(torch, spec, fn):
+    """`fn()` with torch on the threads GPTQ is given (`spec["gptq_threads"]`, every core), not the
+    one a LiteRT parity run on an SME2 host keeps (`spec["threads"]`); the count put back after."""
+    before = torch.get_num_threads()
+    torch.set_num_threads(int(spec.get("gptq_threads") or before))
+    try:
+        return fn()
+    finally:
+        torch.set_num_threads(before)
+
+
+def frames_now(torch, spec, policy, record_one, fits, guard=None):
+    """`calibration_frames` run now, for a `graphs_int4_by_gptq` later (GR00T's, before its head
+    is cut to one embodiment): a callable that gives what it gave, or raises what it raised."""
+    try:
+        got = with_gptq_threads(torch, spec, lambda: calibration_frames(
+            torch, policy, spec["calibration"], record_one, fits, guard))
+    except Exception as exc:  # noqa: BLE001 -- raised again where GPTQ would have met it
+        failed = exc
+
+        def again():
+            raise failed
+        return again
+    return lambda: got
+
+
+def graphs_int4_by_gptq(spec, torch, np, litert_torch, policy, modules, inputs, record_one, fits,
+                        stages_of, graphs, guard=None, recorded=None):
+    """GPTQ for the int4 recipe, once, after the float graphs are written: the calibration
+    frames through LeRobot (`calibration_frames` with `record_one` and `fits`), every linear
+    layer `graphs` read put on its int4 grid stage by stage (`graphs_gptq` over
+    `stages_of(records, store)`), and those graphs exported again into
+    `spec["gptq_float_dir"]`, the converter's scaled weights put back on the grid
+    (`rescale_off_grid`). Returns the account with "grid", or rounded to nearest with the
+    reason where GPTQ does not apply; a step that fails is "gptq_unfinished", saying why."""
+    from pathlib import Path
+
+    started = time.time()
+    cal = spec["calibration"]
+    store = ArrayStore(Path(spec["gptq_float_dir"]) / "_items")
+    try:
+        return with_gptq_threads(torch, spec, lambda: _graphs_int4_by_gptq(
+            spec, torch, np, litert_torch, policy, modules, inputs, record_one, fits, stages_of,
+            graphs, guard, recorded, started, cal, store))
+    finally:
+        store.clear()
+
+
+def _graphs_int4_by_gptq(spec, torch, np, litert_torch, policy, modules, inputs, record_one, fits,
+                         stages_of, graphs, guard, recorded, started, cal, store):
+    """`graphs_int4_by_gptq`'s work, on GPTQ's threads."""
+    from pathlib import Path
+
+    try:
+        core = gptq_core()
+        records, frames = (recorded() if recorded is not None else calibration_frames(
+            torch, policy, cal, record_one, fits, guard))
+        if len(records) < cal["min_frames"]:
+            return {"method": "round_to_nearest",
+                    "reason": f"{frames['frames']} usable frames ({frames['left_out']} of "
+                              f"{frames['drawn']} drawn left out: not the graphs' layout, or "
+                              f"{frames.get('too_long', 0)} a prompt the tokenizer would cut) in "
+                              f"the {frames['episodes']} training episodes drawn, fewer than "
+                              f"{cal['min_frames']}"}
+        grid, report = {}, fresh_report()
+        # The graphs' own layers too: GR00T's vision patch embedding is one (`matmul_layer`).
+        linears = graph_linears(torch, policy, {g: modules[g] for g in graphs})
+        account = graphs_gptq(torch, np, core, stages_of(records, store), linears, cal["seed"],
+                              cal["block"], report, grid)
+        store.clear()
+        del records
+        gc.collect()
+        if not report["layers_gptq"]:
+            return {"method": "round_to_nearest",
+                    "reason": "no calibration frame reached any of the linear layers the graphs "
+                              "read, so every one would be rounded to nearest"}
+        out = Path(spec["gptq_float_dir"])
+        out.mkdir(parents=True, exist_ok=True)
+        rescaled = []
+        for g in graphs:
+            sample = tuple(torch.from_numpy(np.asarray(a)) for a in inputs[g][0]["inputs"])
+            with torch.no_grad():
+                converted = litert_torch.convert(modules[g], sample, enable_x64=False)
+            converted.export(str(out / f"{g}.tflite"))
+            del converted
+            gc.collect()
+            rescaled += rescale_off_grid(np, core, str(out / f"{g}.tflite"), grid, cal["block"])
+    except Exception as exc:  # noqa: BLE001 -- a step that fails is GPTQ unfinished, said
+        return {"method": "gptq_unfinished",
+                "reason": f"the GPTQ step failed: {type(exc).__name__}: {exc}"[:900]}
+    finally:
+        store.clear()
+    return graphs_gptq_record(started, frames, account, report, grid,
+                              {"graphs": list(graphs), "rescaled": rescaled})
+
+
+class ArrayStore:
+    """Arrays kept on disk under `root`, one .npy each, read back on demand: a stage's items
+    that would not fit beside the policy (π0.5's prefix keys and values, 26 MB a frame)."""
+
+    def __init__(self, root):
+        from pathlib import Path
+
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def put(self, key, *arrays):
+        import numpy as np
+
+        for i, a in enumerate(arrays):
+            np.save(self.root / f"{key}-{i}.npy", np.ascontiguousarray(a))
+        return key
+
+    def get(self, key, count):
+        import numpy as np
+
+        return [np.load(self.root / f"{key}-{i}.npy") for i in range(count)]
+
+    def clear(self):
+        import shutil
+
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def calibration_frames(torch, policy, cal, record_one, fits, guard=None):
+    """The calibration frames (`calibration_batches`, with `guard`) each through
+    `record_one(batch, noise)`, the script's own record of what LeRobot computes for it, with
+    seeded noise of the policy's own shape; a frame `fits` refuses (another prompt width or image
+    grid than the graphs were cut for) or the guard refused (a prompt the tokenizer would cut) is
+    left out and counted. Returns (records, {"episodes", "tasks", "frames", "drawn", "left_out",
+    "too_long"})."""
+    episodes, tasks, rows, batches = calibration_batches(torch, policy, cal, guard)
+    records, left_out, too_long = [], 0, 0
+    for i, batch in enumerate(batches):
+        if batch is None:
+            left_out += 1
+            too_long += 1
+            continue
+        generator = torch.Generator().manual_seed(cal["seed"] + i)
+        noise = torch.randn(noise_shape(policy), generator=generator)
+        r = record_one(batch, noise)
+        if fits(r):
+            records.append(r)
+        else:
+            left_out += 1
+    return records, {"episodes": len(episodes), "tasks": tasks, "frames": len(records),
+                     "drawn": len(rows), "left_out": left_out, "too_long": too_long}
+
+
+def graphs_gptq_record(started, frames, account, report, grid, extra=None):
+    """The int4 account GPTQ over the graphs gives: `int4_by_gptq`'s fields, by stage."""
+    stages = [a for a in account.values() if a.get("rows")]
+    return {"method": "gptq", "grid": grid, "episodes": frames["episodes"],
+            "tasks": frames["tasks"], "frames": frames["frames"],
+            "frames_left_out": frames["left_out"],
+            "frames_too_long": frames.get("too_long", 0),
+            "hessians": "; ".join(f"{k}: {a['hessians']}" for k, a in account.items()
+                                  if a.get("hessians")),
+            "rows": {"min": min(a["rows"]["min"] for a in stages),
+                     "max": max(a["rows"]["max"] for a in stages)},
+            "stages": {k: {x: y for x, y in a.items() if x != "hessians"}
+                       for k, a in account.items()},
+            "seconds": time.time() - started, **report, **(extra or {})}
+
+
+# The key of an answer written before GPTQ, the int4 recipes still to come (the host's
+# vla_litert.PENDING_INT4).
+PENDING_INT4 = "pending_int4"
+
+
+def write_answer(spec, answer):
+    """The answer file, whole or not at all: written beside it and renamed over it, so a host
+    reading it after a timeout never sees half of one."""
+    import json
+    import os
+
+    part = spec["answer"] + ".part"
+    with open(part, "w", encoding="utf-8") as f:
+        json.dump(answer, f)
+    os.replace(part, spec["answer"])
+
+
+def gptq_will_run(spec):
+    """Whether `recipes_then_int4` runs GPTQ: an int4 recipe by GPTQ and calibration frames.
+    Without it a script frees the policy before the recipes."""
+    return bool(spec.get("calibration")) and any(e.get("gptq") for e in spec["recipes"])
+
+
+def recipes_then_int4(spec, answer, one, make_gptq):
+    """Every recipe but int4 by GPTQ first, then the answer written with int4's names under
+    `PENDING_INT4`, then GPTQ and int4. A run that ends during GPTQ leaves the other recipes
+    answered for the host to publish. `one(entry, gptq)` builds one recipe;
+    `make_gptq()` runs GPTQ. No file is made for an int4 GPTQ did not finish."""
+    import gc
+
+    def run(entry, gptq):
+        try:
+            if entry.get("gptq") and gptq is not None and gptq["method"] != "gptq":
+                return gptq_not_finished(gptq)
+            return one(entry, gptq)
+        except Stopped as exc:
+            return {"ok": False, "phase": exc.phase, "reason": str(exc)}
+        finally:
+            gc.collect()
+
+    later = [e for e in spec["recipes"] if e.get("gptq")]
+    for entry in spec["recipes"]:
+        if not entry.get("gptq"):
+            answer["recipes"][entry["name"]] = run(entry, None)
+    if not later:
+        return answer
+    answer[PENDING_INT4] = [e["name"] for e in later]
+    write_answer(spec, answer)
+    gptq = None
+    if gptq_will_run(spec):
+        try:
+            gptq = make_gptq()
+        except Stopped as exc:
+            gptq = {"method": "gptq_unfinished", "reason": str(exc)}
+    for entry in later:
+        answer["recipes"][entry["name"]] = run(entry, gptq)
+    del answer[PENDING_INT4]
+    return answer
+
+
+'''
 _SMOLVLA_SCRIPT_TAIL: Final = r'''
 def parity(np, path, probes, refs, seed, action_dim, threads):
     """LiteRT on the CPU against the patched torch model on the probe inputs. The headline numbers
@@ -3482,52 +4398,58 @@ def parity(np, path, probes, refs, seed, action_dim, threads):
 # -- int4 by GPTQ (vla_litert, "int4 by GPTQ") ---------------------------------------------------
 
 
-def extract_weights(torch, model, names):
-    """Float32 copies of the named linear layers' weights from `model`, in torch's (N, K) layout."""
-    wanted = set(names)
-    if not wanted:
-        return {}
-    return {
-        n: m.weight.detach().to(torch.float32).numpy().copy()
-        for n, m in model.named_modules()
-        if n in wanted and isinstance(m, torch.nn.Linear)
-    }
+def gptq_targets(torch, model, block):
+    """Every linear layer: the int4 rules write each one's weight in int4, in blocks of `block`
+    where `in_blocks` says so and with one scale a row otherwise, and GPTQ puts it on that grid."""
+    return {n: m for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)}
 
 
-def gptq_targets(torch, model, block, exclude=()):
-    """The linear layers whose weights the int4 rules write in blocks: an input width `block`
-    divides and that is wider than one block, excluding layers protected at int8
-    (`PROTECTED_INT8`)."""
-    skip = set(exclude)
-    return {n: m for n, m in model.named_modules()
-            if isinstance(m, torch.nn.Linear) and n not in skip
-            and m.in_features % block == 0 and m.in_features > block}
+def in_blocks(width, block):
+    """Whether the int4 rules write a weight of input width `width` in blocks of `block`: a
+    width `block` divides, wider than one block. The others are int4 channelwise."""
+    return width % block == 0 and width > block
 
 
-def put_on_grid(torch, np, core, targets, hessians):
-    """GPTQ of each target onto the int4 block-32 grid, written into the module as float
-    weights exactly on it (`core.make_recoverable`, the quantizer's readback reads them back);
-    a target no frame reached is rounded to nearest on the same grid. Returns ({name: values},
-    report)."""
+def gptq_one(np, core, w, h, block, report, hinv=None, blocks=None):
+    """GPTQ of one weight `w` onto the grid its rules write (`in_blocks`, or `blocks` when
+    given): blocks of `core.GROUP` (`core.gptq`), or one scale a row (`core.gptq_rows`), from
+    Hessian `h`; a weight no frame reached (`h` None or all 0) rounded to nearest on that grid.
+    Then made exactly what the quantizer reads back (`core.make_recoverable`,
+    `make_recoverable_rows`). Adds to `report`; returns (values, rounded)."""
+    if blocks is None:
+        blocks = in_blocks(w.shape[1], block)
+    rtn, solve, dq = ((core.rtn, core.gptq, core.dequantize) if blocks
+                      else (core.rtn_rows, core.gptq_rows, core.dequantize_rows))
+    rounded = h is None or not np.any(np.diag(h))
+    if rounded:
+        q, s = rtn(w)
+    else:
+        q, s = solve(w, h, hinv=hinv)
+        rq, rs = rtn(w, clip=False)
+        report["layers_gptq"] += 1
+        report["weighted_error"]["gptq"] += core.weighted_error(w, dq(q, s), h)
+        report["weighted_error"]["round_to_nearest"] += core.weighted_error(w, dq(rq, rs), h)
+    if blocks:
+        q, changed = core.make_recoverable(q, s, w)
+        report["repaired_blocks"] += changed
+    else:
+        q, s, changed = core.make_recoverable_rows(q, s, w)
+        report["repaired_rows"] += changed
+    return dq(q, s), rounded
+
+
+def put_on_grid(torch, np, core, targets, hessians, block=32):
+    """GPTQ of each target onto its int4 grid (`gptq_one`), written into the module as float
+    weights exactly on it; a target no frame reached is rounded to nearest on the same grid.
+    Returns ({name: values}, report)."""
     grid = {}
-    report = {"layers_gptq": 0, "layers_rounded": [], "repaired_blocks": 0,
+    report = {"layers_gptq": 0, "layers_rounded": [], "repaired_blocks": 0, "repaired_rows": 0,
               "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}}
     for name, module in targets.items():
         w = module.weight.detach().to(torch.float32).numpy().copy()
-        h = hessians.get(name)
-        if h is None or not np.any(np.diag(h)):
-            q, s = core.rtn(w)
+        values, rounded = gptq_one(np, core, w, hessians.get(name), block, report)
+        if rounded:
             report["layers_rounded"].append(name)
-        else:
-            q, s = core.gptq(w, h)
-            rq, rs = core.rtn(w, clip=False)
-            report["layers_gptq"] += 1
-            report["weighted_error"]["gptq"] += core.weighted_error(w, core.dequantize(q, s), h)
-            report["weighted_error"]["round_to_nearest"] += core.weighted_error(
-                w, core.dequantize(rq, rs), h)
-        q, changed = core.make_recoverable(q, s, w)
-        report["repaired_blocks"] += changed
-        values = core.dequantize(q, s)
         module.weight.data.copy_(torch.from_numpy(values))
         grid[name] = values
     return grid, report
@@ -3642,20 +4564,19 @@ def folded_norms(torch, np, policy, whole, trace):
 def int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace):
     """GPTQ for the int4 recipe, once: calibrate, put the block-32 weights on the grid in the
     torch policy, and export that policy as a second float file (`spec["gptq_float"]`). Returns
-    {"method": "gptq", "grid", ...} or {"method": "round_to_nearest", "reason"}: a step that
-    fails leaves int4 rounded to nearest, saying why. Runs after the float file and the parity
-    references, so the other recipes never see these weights."""
+    {"method": "gptq", "grid", ...}, {"method": "round_to_nearest", "reason"} where GPTQ does not
+    apply, or {"method": "gptq_unfinished", "reason"} for a step that fails. Runs after the
+    float file and the parity references, so the other recipes never see these weights."""
     from pathlib import Path
 
     started = time.time()
     cal = spec["calibration"]
-    protected_names = protected_layers(torch, policy.model, spec["protected_layers"])
     try:
         core = gptq_core()
-        targets = gptq_targets(torch, policy.model, cal["block"], protected_names)
+        targets = gptq_targets(torch, policy.model, cal["block"])
         if not targets:
             return {"method": "round_to_nearest",
-                    "reason": f"no linear layer wider than one block of {cal['block']}"}
+                    "reason": "the policy has no linear layer"}
         episodes, tasks, rows, batches = calibration_batches(torch, policy, cal)
         if len(rows) < cal["min_frames"]:
             return {"method": "round_to_nearest",
@@ -3663,30 +4584,20 @@ def int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace):
                               f"fewer than {cal['min_frames']}"}
         # Before the Hessians: GPTQ measures each layer's input as the folded layer reads it.
         norms = folded_norms(torch, np, policy, whole, trace)
-        protected_weights = extract_weights(torch, policy.model, protected_names)
         grid = {}
         report = {"layers_gptq": 0, "layers_rounded": [], "repaired_blocks": 0,
-                  "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}}
+                  "repaired_rows": 0, "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}}
 
         def quantise_group(names, h):
-            hinv = None if h is None or not np.any(np.diag(h)) else core.inverse_factor(h)
+            live = h is not None and np.any(np.diag(h))
+            hinv = core.inverse_factor(h) if live else None
             for name in names:
                 module = targets[name]
                 w = module.weight.detach().to(torch.float32).numpy().copy()
-                if hinv is None:
-                    q, s = core.rtn(w)
+                values, rounded = gptq_one(np, core, w, h if live else None, cal["block"],
+                                           report, hinv)
+                if rounded:
                     report["layers_rounded"].append(name)
-                else:
-                    q, s = core.gptq(w, h, hinv=hinv)
-                    rq, rs = core.rtn(w, clip=False)
-                    report["layers_gptq"] += 1
-                    report["weighted_error"]["gptq"] += core.weighted_error(
-                        w, core.dequantize(q, s), h)
-                    report["weighted_error"]["round_to_nearest"] += core.weighted_error(
-                        w, core.dequantize(rq, rs), h)
-                q, changed = core.make_recoverable(q, s, w)
-                report["repaired_blocks"] += changed
-                values = core.dequantize(q, s)
                 module.weight.data.copy_(torch.from_numpy(values))
                 grid[name] = values
 
@@ -3703,10 +4614,10 @@ def int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace):
             converted = litert_torch.convert(whole, trace, enable_x64=False)
         converted.export(str(path))
         report["rescaled"] = rescale_off_grid(np, core, path, grid, cal["block"])
-    except Exception as exc:  # noqa: BLE001 -- any failure means: round to nearest, said
-        return {"method": "round_to_nearest",
+    except Exception as exc:  # noqa: BLE001 -- a step that fails is GPTQ unfinished, said
+        return {"method": "gptq_unfinished",
                 "reason": f"the GPTQ step failed: {type(exc).__name__}: {exc}"[:900]}
-    return {"method": "gptq", "grid": grid, "protected_weights": protected_weights,
+    return {"method": "gptq", "grid": grid,
             "episodes": len(episodes), "tasks": tasks, "frames": frames, "hessians": mode,
             "rows": {"min": min(counts.values()), "max": max(counts.values())},
             "norms_folded": norms, "seconds": time.time() - started, **report}
@@ -3733,9 +4644,9 @@ def norms_held(torch, model, run):
 
 
 def int4_tuned(spec, torch, np, litert_torch, policy, whole, trace, tuned, tuning):
-    """The tuned policy (`tuned_int4`) exported as the file the readback rules quantize, with no
-    layer kept at int8 but the ones blocks cannot hold. The account is `int4_by_gptq`'s, with
-    "tuning"; the policy is given back as it was."""
+    """The tuned policy (`tuned_int4`) exported as the file the readback rules quantize, every
+    linear layer on its int4 grid (channelwise where blocks cannot hold it). The account is
+    `int4_by_gptq`'s, with "tuning"; the policy is given back as it was."""
     from pathlib import Path
 
     started = time.time()
@@ -3750,7 +4661,9 @@ def int4_tuned(spec, torch, np, litert_torch, policy, whole, trace, tuned, tunin
             one.update({"q": q, "s": s})
         layers[name] = one
     norms = {n: w.half().float() for n, w in tuned["norms"].items()}
-    grid = {n: core.dequantize(o["q"], o["s"]) for n, o in layers.items() if "q" in o}
+    # A channelwise layer's values are its tuned ones: `grid_check` matches them by integers.
+    grid = {n: core.dequantize(o["q"], o["s"]) if "q" in o
+            else np.asarray(o["w"], np.float32) for n, o in layers.items()}
     undo = put_tuned(torch, np, core, policy, {"layers": layers, "norms": norms})
     try:
         def run():
@@ -3769,7 +4682,7 @@ def int4_tuned(spec, torch, np, litert_torch, policy, whole, trace, tuned, tunin
     finally:
         undo()
     rescaled = rescale_off_grid(np, core, path, grid, spec["calibration"]["block"])
-    return {"method": "gptq", "grid": grid, "protected_weights": {},
+    return {"method": "gptq", "grid": grid,
             "episodes": tuning["hessian_episodes"], "tasks": tuning["tasks"],
             "frames": tuning["hessian_frames"], "hessians": "one pass over the float policy",
             "layers_gptq": len(grid), "layers_rounded": [], "repaired_blocks": repaired,
@@ -3789,9 +4702,11 @@ def tensor_bytes(np, model, raw, tensor):
 
 def rescale_off_grid(np, core, path, grid, block):
     """The fully connected weights of `path` that are a constant times a GPTQ weight (the
-    converter folded an attention or connector scale into them) written back as GPTQ's integers
-    with each block's scale times that constant, as a file stores it. Their values are added to
-    `grid`. Returns what it changed."""
+    converter folded an attention or connector scale into them, or a negative step) written
+    back as GPTQ's integers with each block's scale times the constant's size, the integers
+    negated for a negative one, as a file stores it. Their values are added to `grid`. A
+    negative constant on integers holding -8, which has no negation on four bits, is left as it
+    is: off the grid, so the int4 check does not pass it. Returns what it changed."""
     from ai_edge_litert import schema_py_generated as schema
 
     with open(path, "rb") as f:
@@ -3826,7 +4741,7 @@ def rescale_off_grid(np, core, path, grid, block):
             for name, v in by_shape.get(shape, []):
                 i = int(np.argmax(np.abs(v)))
                 c = float(values.flat[i]) / float(v.flat[i]) if v.flat[i] else 0.0
-                if c > 0 and np.abs(values[0] - c * v[0]).max() <= 1e-3 * np.abs(values[0]).max():
+                if c != 0 and np.abs(values[0] - c * v[0]).max() <= 1e-3 * np.abs(values[0]).max():
                     if float(np.linalg.norm(values - c * v)) <= 1e-3 * norm:
                         found = (name, v, c)
                         break
@@ -3836,7 +4751,11 @@ def rescale_off_grid(np, core, path, grid, block):
             q, s = core.readback(v)
             if not np.array_equal(core.dequantize(q, s), v):
                 raise ValueError(f"{name}: GPTQ's own weight does not read back")
-            s = core.stored_scale(s * np.float32(c))
+            if c < 0:
+                if (q == core.QMIN).any():
+                    continue
+                q = (-q.astype(np.int16)).astype(np.int8)
+            s = core.stored_scale(s * np.float32(abs(c)))
             q, repaired = core.make_recoverable(q, s, values)
             new = core.dequantize(q, s)
             at = stored.__array_interface__["data"][0] - np.frombuffer(
@@ -3853,103 +4772,13 @@ def rescale_off_grid(np, core, path, grid, block):
     return done
 
 
-# A weight of fewer rows is not matched column by column: one row is a multiple of any other.
-MIN_ROWS_BY_COLUMN = 16
-
-
-def protected_fully_connected(np, path, weights):
-    """The FULLY_CONNECTED ops of the float file whose 2-D float32 weight equals one of `weights`
-    (the protected torch linear layers), or within relative residual 1e-3 is a positive multiple of
-    one, or one with each input column scaled (the converter folds a constant scale, and a
-    LayerNorm's per-column scale, into the weight after it). `missing_layers` are those not found.
-    Matched by weight value because LiteRT op scopes do not carry module paths for every layer."""
-    import hashlib
-    import re
-    from ai_edge_litert import schema_py_generated as schema
-
-    def digest(array):
-        return hashlib.sha256(np.ascontiguousarray(array, np.float32).tobytes()).digest()
-
-    by_digest = {}
-    by_shape = {}
-    for layer, arr in sorted(weights.items()):
-        a = np.ascontiguousarray(arr, dtype=np.float32)
-        by_digest.setdefault(digest(a), layer)
-        by_shape.setdefault(tuple(a.shape), []).append((layer, a))
-
-    with open(path, "rb") as f:
-        raw = f.read()
-    model = schema.Model.GetRootAs(raw, 0)
-    codes = [max(model.OperatorCodes(i).BuiltinCode(),
-                 model.OperatorCodes(i).DeprecatedBuiltinCode())
-             for i in range(model.OperatorCodesLength())]
-    fc_weights = {}
-    for g in range(model.SubgraphsLength()):
-        sub = model.Subgraphs(g)
-        for o in range(sub.OperatorsLength()):
-            op = sub.Operators(o)
-            if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
-                continue
-            if op.InputsLength() < 2 or op.Inputs(1) < 0:
-                continue
-            tensor = sub.Tensors(op.Inputs(1))
-            shape = [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
-            if (tensor.Buffer() <= 0 or tensor.Type() != schema.TensorType.FLOAT32
-                    or len(shape) != 2):
-                continue
-            entry = fc_weights.setdefault((g, op.Inputs(1)), {
-                "tensor": tensor.Name().decode("utf-8", "replace"), "shape": shape, "ops": [],
-                "values": np.frombuffer(np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(),
-                                        dtype=np.float32).reshape(shape)})
-            entry["ops"].append(sub.Tensors(op.Outputs(0)).Name().decode())
-    hits = []
-    for entry in fc_weights.values():
-        values = entry["values"]
-        exact = by_digest.get(digest(values))
-        if exact is not None:
-            match = {"layer": exact, "scale": 1.0, "residual": 0.0}
-        else:
-            match = None
-            norm = float(np.linalg.norm(values)) or 1.0
-            candidates = by_shape.get(tuple(values.shape), ())
-            for layer, ref in candidates:
-                gg = float(np.vdot(ref, ref))
-                scale = float(np.vdot(values, ref)) / gg if gg else 0.0
-                if scale <= 0.0:
-                    continue
-                residual = float(np.linalg.norm(values - scale * ref)) / norm
-                if residual <= 1e-3 and (match is None or residual < match["residual"]):
-                    match = {"layer": layer, "scale": scale, "residual": residual}
-            if match is None and values.shape[0] >= MIN_ROWS_BY_COLUMN:
-                for layer, ref in candidates:
-                    gg = np.einsum("ij,ij->j", ref, ref)
-                    by_column = np.einsum("ij,ij->j", values, ref) / np.where(gg > 0, gg, 1.0)
-                    residual = float(np.linalg.norm(values - ref * by_column)) / norm
-                    if residual <= 1e-3 and (match is None or residual < match["residual"]):
-                        match = {"layer": layer, "scale": "by input column", "residual": residual}
-        if match is not None:
-            hits.append({"tensor": entry["tensor"], "shape": entry["shape"],
-                         "ops": entry["ops"], **match})
-    ops = sorted({s for e in hits for s in e["ops"]})
-    matched = sorted({e["layer"] for e in hits})
-    missing = sorted(set(weights) - set(matched))
-    shapes = collections.Counter("x".join(map(str, e["shape"])) for e in hits)
-    regex = ("^(?:" + "|".join(re.escape(n) for n in ops) + ");$") if ops else None
-    return {"select": "protected", "layers": sorted(weights), "matched_layers": matched,
-            "missing_layers": missing, "ops": ops, "weights": len(hits),
-            "weight_shapes": dict(sorted(shapes.items())), "regex": regex,
-            "tensors": [{k: v for k, v in e.items() if k != "ops"} | {"ops": len(e["ops"])}
-                        for e in hits]}
-
-
-def off_grid_fully_connected(np, core, path, grid, block, exclude_ops=()):
+def off_grid_fully_connected(np, core, path, grid, block):
     """The fully connected weights of the GPTQ float file the readback rule would reach (2-D
     float32, an input width `block` divides, wider than one block) whose values are not on the
     int4 grid: a constant the converter built from a layer's weight rather than the weight as
     GPTQ wrote it. The quantizer's readback refuses such a weight, so the int4 rule rounds it
     (`entry["gptq"]["off_grid_rule"]`), and each is named with the GPTQ weight of its shape it is
-    closest to as a multiple (scale, relative residual). Weights whose ops are in `exclude_ops`
-    (protected int8 weights) are left to their own rule. Same shape as
+    closest to as a multiple (scale, relative residual). Same shape as
     `generated_fully_connected`'s answer, plus `tensors`, and `in_graph`: the GPTQ weights some
     fully connected op of the file reads exactly as GPTQ wrote them, whatever rule then takes
     them (`absent_explained`)."""
@@ -3966,8 +4795,8 @@ def off_grid_fully_connected(np, core, path, grid, block, exclude_ops=()):
     def digest(array):
         return hashlib.sha256(np.ascontiguousarray(array, np.float32).tobytes()).digest()
 
-    excluded = set(exclude_ops)
-    weights, present = {}, set()
+    weights, present, multiples = {}, set(), []
+    named = {}
     for g in range(model.SubgraphsLength()):
         sub = model.Subgraphs(g)
         for o in range(sub.OperatorsLength()):
@@ -3977,14 +4806,23 @@ def off_grid_fully_connected(np, core, path, grid, block, exclude_ops=()):
             if op.InputsLength() < 2 or op.Inputs(1) < 0:
                 continue
             tensor = sub.Tensors(op.Inputs(1))
+            if tensor.Buffer() > 0:
+                named.setdefault((g, tensor.Name().decode("utf-8", "replace")),
+                                 set()).add(op.Inputs(1))
             shape = [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
             if (tensor.Buffer() <= 0 or tensor.Type() != schema.TensorType.FLOAT32
                     or len(shape) != 2):
                 continue
             if (g, op.Inputs(1)) not in weights and (shape[1] % block or shape[1] <= block):
-                # Not this rule's to read; only whether it is a GPTQ weight as written.
-                present.add(digest(np.frombuffer(
-                    np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(), np.float32)))
+                # Not this rule's to read (int4 channelwise); whether it is a GPTQ weight as
+                # written, or a constant times one (`multiples`: the factor `channelwise_reading`
+                # may then find in its row scales, and no other).
+                values = np.frombuffer(
+                    np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(), np.float32)
+                present.add(digest(values))
+                bound = {"subgraph": g, "tensor": tensor.Name().decode("utf-8", "replace")}
+                multiples += [{**m, **bound}
+                              for m in constant_multiples(np, values.reshape(shape), grid)]
                 continue
             entry = weights.setdefault((g, op.Inputs(1)), {
                 "tensor": tensor.Name().decode("utf-8", "replace"), "shape": shape, "ops": [],
@@ -3995,8 +4833,6 @@ def off_grid_fully_connected(np, core, path, grid, block, exclude_ops=()):
     on_grid = {digest(v) for v in grid.values()}
     off = []
     for entry in weights.values():
-        if excluded and any(op_name in excluded for op_name in entry["ops"]):
-            continue
         values = entry["values"]
         if digest(values) in on_grid:
             continue
@@ -4018,11 +4854,53 @@ def off_grid_fully_connected(np, core, path, grid, block, exclude_ops=()):
     ops = sorted({s for e in off for s in e["ops"]})
     shapes = collections.Counter("x".join(map(str, e["shape"])) for e in off)
     regex = ("^(?:" + "|".join(re.escape(n) for n in ops) + ");$") if ops else None
+    # A weight no multiple of a GPTQ weight (relative residual over 1e-3, `absent_explained`'s
+    # test) is one GPTQ never computed, which the int4 rule would round to nearest.
+    not_multiple = sum(1 for e in off
+                       if e.get("closest") is None or e.get("residual", 1.0) > 1e-3)
+    # A name two weights of one graph carry binds no constant to either (`multiples_of`).
+    ambiguous = [{"subgraph": g, "tensor": n} for (g, n), held in sorted(named.items())
+                 if len(held) > 1]
     return {"select": "off_grid", "block": block, "ops": ops, "weights": len(off),
+            "not_multiple": not_multiple, "multiples": multiples, "ambiguous": ambiguous,
             "weight_shapes": dict(sorted(shapes.items())), "regex": regex,
             "tensors": [{k: v for k, v in e.items() if k != "ops"} | {"ops": len(e["ops"])}
                         for e in off],
             "in_graph": sorted(n for n, v in grid.items() if digest(v) in present)}
+
+
+def constant_multiples(np, values, grid):
+    """The GPTQ weights of `grid` that `values` is a constant times, the constant not 1 (the
+    converter folded an attention or connector scale into the weight, or SmolVLA's Euler step
+    dt = -1/steps into its action projection: negative), as [{"weight", "factor"}]: the same
+    test as `rescale_off_grid`'s."""
+    found = []
+    norm = float(np.linalg.norm(values))
+    if not norm:
+        return found
+    for name, v in sorted(grid.items()):
+        if tuple(v.shape) != tuple(values.shape) or np.array_equal(v, values):
+            continue
+        i = int(np.argmax(np.abs(v)))
+        c = float(values.flat[i]) / float(v.flat[i]) if v.flat[i] else 0.0
+        if c != 0 and float(np.linalg.norm(values - c * v)) <= 1e-3 * norm:
+            found.append({"weight": name, "factor": c})
+    return found
+
+
+def multiples_of(off):
+    """{(subgraph, tensor): {weight: [factors]}} from `off_grid_fully_connected`'s "multiples"
+    of one file's account: each constant bound to the tensor of the graph it was folded into,
+    the only one `channelwise_reading` may then find it in. A name more than one weight of a
+    graph carries ("ambiguous") is None: no evidence, shared or not, and no int4 weight of that
+    name is matched (`_file_readings`)."""
+    out = {}
+    for m in (off or {}).get("multiples") or ():
+        key = (int(m.get("subgraph", 0)), str(m.get("tensor")))
+        out.setdefault(key, {}).setdefault(m["weight"], []).append(float(m["factor"]))
+    for a in (off or {}).get("ambiguous") or ():
+        out[(int(a.get("subgraph", 0)), str(a.get("tensor")))] = None
+    return out
 
 
 def absent_explained(absent, off_grid):
@@ -4040,7 +4918,10 @@ def absent_explained(absent, off_grid):
         return e.get("closest") is not None and e.get("residual", 1.0) <= 1e-3
 
     scaled = {e["closest"]: e for e in tensors if multiple(e)}
-    in_graph = set(off_grid.get("in_graph", []))
+    # A constant times it is in the graph (a channelwise weight's `multiples`): it is there,
+    # under the constant, so its absence is no dropped layer.
+    in_graph = set(off_grid.get("in_graph", [])) | {
+        m["weight"] for m in off_grid.get("multiples") or ()}
     # An off-grid weight that is no multiple of a GPTQ weight (a fused or reshaped constant,
     # say) may hold any absent one: then nothing is taken as dropped.
     accounted = all(multiple(e) for e in tensors)
@@ -4056,16 +4937,58 @@ def absent_explained(absent, off_grid):
     return out
 
 
-def grid_check(np, core, path, grid, block, rounded_ops=()):
-    """Whether the file's int4 block-`block` fully connected weights are GPTQ's, value for value
-    (`core.match_exact`). Weights another rule wrote (int8, or int4 channelwise) are counted, not
-    compared, and so are those of `rounded_ops`, the off-grid ones the int4 rule rounded
-    (`off_grid_fully_connected`); an int4 weight in blocks of another size, or with scales that
-    are not float16 one per row and block, is listed under `not_int4_block32`; an op reading a
-    weight's integers with other scales than the first, to other values, under
-    `readings_differ` (`int4_gptq.judge` fails on each)."""
+def grid_check(np, core, path, grid, block, rounded_ops=(), factors=None):
+    """`grid_check_files` on one file, `factors` its `multiples_of`."""
+    return grid_check_files(np, core, [(path, rounded_ops, factors)], grid, block)
+
+
+def grid_check_files(np, core, files, grid, block):
+    """Whether the int4 fully connected weights of `files`, [(path, rounded_ops[, factors])],
+    are GPTQ's,
+    value for value, every file's weights matched against `grid` together, so that a weight
+    one graph holds is not absent for being missing from another (`core.match_exact`). In each
+    file, those in blocks of `block` are compared as they are, the channelwise ones by their
+    integers (`channelwise_reading`, under "channelwise"). Weights another rule wrote (int8)
+    are counted, not compared, and so are those of `rounded_ops`, the off-grid ones the int4
+    rule rounded (`off_grid_fully_connected`); an int4 weight in blocks of another size, or
+    with scales that are not float16 one per row and block, or a channelwise one whose scales
+    are not one a row, or not finite and positive, is listed under `not_int4_block32`; an op
+    reading a weight's integers with other scales than the first, to other values, under
+    `readings_differ`, channelwise ones included, each tensor that reads a shared buffer decoded
+    (`int4_gptq.judge` fails on each). A file's `factors` (`multiples_of` of its float file):
+    the constants the converter folded into a GPTQ weight, each bound to its graph and tensor:
+    a tensor with one on record is matched at that factor only, one with none at 1 only, and
+    a channelwise weight whose name is not unique in its graph, in either file, is not matched
+    (under `not_int4_block32`)."""
     from ai_edge_litert import schema_py_generated as schema
 
+    shipped, other = [], []
+    taken = set()
+    rows_report = {"by_integers": 0, "scaled": []}
+    differ = []
+    by_other_rules = collections.Counter()
+    rounded = 0
+    for path, rounded_ops, *factors in files:
+        got = _file_readings(np, core, schema, path, grid, block, set(rounded_ops), taken,
+                             rows_report, (factors or [None])[0] or {})
+        shipped += got["shipped"]
+        other += [o for o in got["other"] if o not in other]
+        differ += got["differ"]
+        by_other_rules.update(got["by_other_rules"])
+        rounded += got["rounded"]
+    report = core.match_exact(shipped, grid)
+    report["not_int4_block32"] = other
+    report["by_other_rules"] = dict(by_other_rules)
+    report["rounded_off_grid"] = rounded
+    report["readings_differ"] = differ
+    report["channelwise"] = rows_report
+    report.pop("pairs", None)
+    return report
+
+
+def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows_report,
+                   factors=None):
+    """One file's part of `grid_check_files`: its int4 weights as read, and what is not."""
     with open(path, "rb") as f:
         raw = f.read()
     model = schema.Model.GetRootAs(raw, 0)
@@ -4073,26 +4996,41 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
                  model.OperatorCodes(i).DeprecatedBuiltinCode())
              for i in range(model.OperatorCodesLength())]
     shipped, other, seen, readings = [], [], set(), set()
+    channelwise, channelwise_seen, first_channelwise = [], set(), {}
     first_reading, differ = {}, []
     by_other_rules = collections.Counter()
-    rounded_ops = set(rounded_ops)
     rounded = 0
     for g in range(model.SubgraphsLength()):
         sub = model.Subgraphs(g)
-        dequantized = {}
+        source = constant_source(schema, model, sub, codes)
         for o in range(sub.OperatorsLength()):
             op = sub.Operators(o)
-            if codes[op.OpcodeIndex()] == schema.BuiltinOperator.DEQUANTIZE:
-                dequantized[op.Outputs(0)] = op.Inputs(0)
-        for o in range(sub.OperatorsLength()):
-            op = sub.Operators(o)
+            if codes[op.OpcodeIndex()] == schema.BuiltinOperator.BATCH_MATMUL:
+                # A constant int4 operand of a batch matmul is a linear weight no GPTQ weight is
+                # compared with here: the file is not GPTQ's as far as this can tell.
+                for i in range(min(op.InputsLength(), 2)):
+                    index = source(op.Inputs(i)) if op.Inputs(i) >= 0 else None
+                    if index is not None and sub.Tensors(index).Type() == schema.TensorType.INT4:
+                        bad = {"tensor": sub.Tensors(index).Name().decode("utf-8", "replace"),
+                               "batch_matmul": True}
+                        if bad not in other:
+                            other.append(bad)
+                continue
             if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
                 continue
             if op.InputsLength() < 2 or op.Inputs(1) < 0:
                 continue
-            index = dequantized.get(op.Inputs(1), op.Inputs(1))
+            moved = []
+            index = source(op.Inputs(1), moved)
+            if index is None:
+                continue
             tensor = sub.Tensors(index)
-            if tensor.Buffer() <= 0:
+            if moved and tensor.Type() == schema.TensorType.INT4:
+                # An int4 constant read through a TRANSPOSE or RESHAPE: the audit counts it a
+                # linear weight, and its values as the op reads them are not compared here.
+                bad = {"tensor": tensor.Name().decode("utf-8", "replace"), "moved": True}
+                if bad not in other:
+                    other.append(bad)
                 continue
             # Every op is judged on how it reads its weight, before any once-per-buffer skip:
             # one op reading a weight right must not hide another reading it otherwise
@@ -4115,6 +5053,12 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
                        "type": int(tensor.Type())}
                 if bad not in other:
                     other.append(bad)
+                continue
+            if details is None and tensor.Type() == schema.TensorType.INT4:
+                # Each tensor reading the buffer, its own scales with it: decoded below.
+                if (g, index) not in channelwise_seen:
+                    channelwise_seen.add((g, index))
+                    channelwise.append((name, tensor))
                 continue
             if details is None:
                 if first_time:
@@ -4159,36 +5103,114 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
                 rounded += 1
                 continue
             shipped.append((name, values))
-    report = core.match_exact(shipped, grid)
-    report["not_int4_block32"] = other
-    report["by_other_rules"] = dict(by_other_rules)
-    report["rounded_off_grid"] = rounded
-    report["readings_differ"] = differ
-    report.pop("pairs", None)
-    return report
+        names = collections.Counter(name for name, _ in channelwise)
+        for name, tensor in channelwise:
+            if names[name] > 1 or (factors or {}).get((g, name), {}) is None:
+                # Two weights of one name: what the float file holds for that name, folded
+                # constant or none, is no evidence for either.
+                bad = {"tensor": name, "name_not_unique": True}
+                if bad not in other:
+                    other.append(bad)
+                continue
+            got = channelwise_reading(np, core, model, raw, tensor, grid, taken,
+                                      (factors or {}).get((g, name)))
+            if isinstance(got, dict):
+                other.append(got)
+                continue
+            values, matched, read = got
+            first = first_channelwise.setdefault((g, tensor.Buffer()), read)
+            if first is not read:
+                # Another tensor on the same integers: it must read them to the same values,
+                # as the file computes them, not as the GPTQ weight they matched.
+                if not np.array_equal(first, read):
+                    differ.append({"tensor": name})
+                continue
+            if matched is not None:
+                rows_report["by_integers"] += 1
+                if matched["factor"] != 1.0:
+                    rows_report["scaled"].append(matched)
+            shipped.append((name, values))
+        channelwise.clear()
+    return {"shipped": shipped, "other": other, "differ": differ,
+            "by_other_rules": by_other_rules, "rounded": rounded}
 
 
-def build_recipe(spec, entry, src, rules, out, appended=None, protected=None):
-    """`rules` with the generated ones read off `src` (excluding `protected` ops, then appending
-    the protected-int8 rule and `appended`, (selection, rule), last), quantized into `out`;
-    returns (seconds, generated)."""
+def channelwise_reading(np, core, model, raw, tensor, grid, taken, folded=None):
+    """A channelwise int4 weight of the file as `grid_check` compares it. The quantizer's
+    min-max reads a GPTQ weight back to GPTQ's integers also when the converter folded a
+    constant into it (the row scales take its size; a negative one, SmolVLA's Euler step folded
+    into its action projection, negates the integers, as the scales stay positive), so the
+    weight is matched by its integers: equal to those of a GPTQ weight of its shape (one no
+    other took first), or to their negation, with each row's scale that weight's times one
+    factor, it is that weight's values, and ({"weight", "factor"}) says which, the factor signed;
+    otherwise its own values and None. Returned with the file's own reading of it (integers
+    times scales). A weight whose scales are not one a row along its output dimension, or not
+    finite and positive where its row holds an integer, is a dict for `not_int4_block32`. The
+    factor is 1, or a constant the converter folded into this tensor's GPTQ weight in the float
+    file (`folded`, {weight: [constants]}, this tensor's part of `multiples_of`); any other is
+    no match: a file computing twice GPTQ's values, or minus them, does not hold them. Once a
+    constant is on record for this tensor, its factor is that constant, for that weight, and 1
+    is no match either: a file that lost the fold does not hold what the float file computes,
+    and is a dict for `not_int4_block32` ("fold_not_held"), whatever its values equal."""
+    name = tensor.Name().decode("utf-8", "replace")
+    shape = tuple(int(x) for x in tensor.ShapeAsNumpy())
+    quant = tensor.Quantization()
+    scales = (np.asarray(quant.ScaleAsNumpy(), np.float32)
+              if quant is not None and quant.ScaleLength() else np.zeros(0, np.float32))
+    if (len(shape) != 2 or scales.size != shape[0]
+            or quant.QuantizedDimension() != 0):
+        return {"tensor": name, "channelwise_scales": int(scales.size), "shape": list(shape)}
+    rows, cols = shape
+    ints = core.unpack_int4(tensor_bytes(np, model, raw, tensor), rows * cols).reshape(rows, cols)
+    used = np.any(ints != 0, axis=1)
+    if not np.all(np.isfinite(scales)) or np.any(scales < 0) or np.any(scales[used] <= 0):
+        return {"tensor": name, "channelwise_scales": int(scales.size), "shape": list(shape),
+                "scales_not_positive": True}
+    values = core.dequantize_rows(ints, scales)
+    candidates = sorted((n for n, v in grid.items() if tuple(v.shape) == shape),
+                        key=lambda n: n in taken)
+    for weight in candidates:
+        gq, gs = core.minmax_rows(grid[weight])
+        if np.array_equal(gq, ints):
+            sign = 1.0
+        elif np.array_equal(gq, -ints.astype(np.int16)):
+            sign = -1.0
+        else:
+            continue
+        live = np.abs(grid[weight]).max(axis=1) > 0
+        ratios = scales[live].astype(np.float64) / gs[live].astype(np.float64)
+        size = float(np.median(ratios)) if ratios.size else 1.0
+        if ratios.size and float(np.abs(ratios / size - 1).max()) > 1e-5:
+            continue
+        factor = sign * size
+        if folded:
+            if not any(abs(factor / c - 1.0) <= 1e-4 for c in folded.get(weight, ())):
+                continue
+        elif abs(factor - 1.0) > 1e-5:
+            continue
+        taken.add(weight)
+        return grid[weight], {"weight": weight, "tensor": name, "factor": factor}, values
+    if folded:
+        # The float file computes a constant times a GPTQ weight here and the file holds none
+        # at that factor: its values are not what the float file computes, even where they equal
+        # a GPTQ weight's (the fold lost).
+        return {"tensor": name, "fold_not_held": sorted(
+            {float(c) for constants in folded.values() for c in constants})}
+    return values, None, values
+
+
+def build_recipe(spec, entry, src, rules, out, appended=None):
+    """`rules` with the generated ones read off `src` and `appended`, (selection, rule), last,
+    quantized into `out`; returns (seconds, generated)."""
     recipe = phase("recipe", lambda: quantizer_recipe(rules))
-    excluded = set(protected["ops"]) if protected and protected.get("ops") else set()
     generated = None
     if entry.get("generated"):
         generated = []
         for extra in entry["generated"]:
-            if excluded:
-                one = phase("recipe", lambda: generated_fully_connected(
-                    src, extra["select"], extra["block"], exclude=excluded))
-            else:
-                one = phase("recipe", lambda: generated_fully_connected(
-                    src, extra["select"], extra["block"]))
+            one = phase("recipe", lambda: generated_fully_connected(
+                src, extra["select"], extra["block"]))
             recipe = phase("recipe", lambda: with_generated(recipe, one, extra["rule"]))
             generated.append(one)
-    if protected is not None and entry.get("protected"):
-        recipe = phase("recipe", lambda: with_generated(
-            recipe, protected, entry["protected"]["rule"]))
     if appended is not None:
         selection, rule = appended
         recipe = phase("recipe", lambda: with_generated(recipe, selection, rule))
@@ -4197,7 +5219,7 @@ def build_recipe(spec, entry, src, rules, out, appended=None, protected=None):
     return time.time() - began, generated
 
 
-def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None, protected_weights=None):
+def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
     import shutil
     from pathlib import Path
 
@@ -4206,51 +5228,36 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None, protecte
     out.parent.mkdir(parents=True, exist_ok=True)
     quantize_seconds = None
     generated = None
-    protected = None
     int4 = None
-
-    def select_protected(src, weights):
-        if not (entry.get("protected") and weights):
-            return None
-        return phase("recipe", lambda: protected_fully_connected(np, src, weights))
 
     if entry["quantizer"] is None:
         phase("quantize", lambda: shutil.copyfile(spec["float"], out))
     elif entry.get("gptq") and gptq is not None and gptq["method"] == "gptq":
-        int4 = {k: v for k, v in gptq.items() if k not in ("grid", "protected_weights")}
+        int4 = {k: v for k, v in gptq.items() if k != "grid"}
         core = gptq_core()
-        pweights = (gptq["protected_weights"] if gptq.get("protected_weights") is not None
-                    else protected_weights)
-        protected = select_protected(spec["gptq_float"], pweights)
         # litetune's own reading of the GPTQ file: a failure here stops the recipe, it is not
         # the quantizer refusing GPTQ's weights.
-        if protected and protected["ops"]:
-            off = phase("recipe", lambda: off_grid_fully_connected(
-                np, core, spec["gptq_float"], gptq["grid"], entry["weight_block"],
-                exclude_ops=protected["ops"]))
-        else:
-            off = phase("recipe", lambda: off_grid_fully_connected(
-                np, core, spec["gptq_float"], gptq["grid"], entry["weight_block"]))
+        off = phase("recipe", lambda: off_grid_fully_connected(
+            np, core, spec["gptq_float"], gptq["grid"], entry["weight_block"]))
         int4["off_grid"] = off
         try:
             quantize_seconds, generated = build_recipe(
                 spec, entry, spec["gptq_float"], entry["gptq"]["readback"], out,
-                (off, entry["gptq"]["off_grid_rule"]), protected=protected)
+                (off, entry["gptq"]["off_grid_rule"]))
         except Stopped as exc:
             if exc.phase != "quantize":
                 # litetune's own reading of the file (the generated rules): not the quantizer
                 # refusing GPTQ's weights, so it stops the recipe.
                 raise
-            # The quantizer refused the readback: int4 as it was before, said plainly.
-            int4 = {"method": "round_to_nearest", "gptq_attempt": int4,
-                    "reason": f"the quantizer did not take GPTQ's weights ({exc.phase}): "
-                              f"{str(exc)[:600]}"}
-            protected = select_protected(spec["float"], protected_weights)
-            quantize_seconds, generated = build_recipe(
-                spec, entry, spec["float"], entry["quantizer"], out, protected=protected)
+            # The quantizer refused the readback: no int4 rounded to nearest in its place.
+            return gptq_not_finished({
+                "method": "round_to_nearest", "gptq_attempt": int4,
+                "reason": f"the quantizer did not take GPTQ's weights ({exc.phase}): "
+                          f"{str(exc)[:600]}"})
         else:
             held = phase("audit", lambda: grid_check(
-                np, core, out, gptq["grid"], entry["weight_block"], off["ops"]))
+                np, core, out, gptq["grid"], entry["weight_block"], off["ops"],
+                multiples_of(off)))
             # A weight the converter scaled is in the grid under its scaled name as well
             # (`rescale_off_grid`), and `grid_check` looks for that one too.
             rescaled = {d["weight"] for d in int4.get("rescaled") or ()}
@@ -4261,25 +5268,17 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None, protecte
                          "absent_not_in_graph": split["not_in_graph"]})
             int4["bundle_check"] = held
     else:
-        protected = select_protected(spec["float"], protected_weights)
         quantize_seconds, generated = build_recipe(
-            spec, entry, spec["float"], entry["quantizer"], out, protected=protected)
+            spec, entry, spec["float"], entry["quantizer"], out)
         if entry.get("gptq") and gptq is not None:
-            int4 = {k: v for k, v in gptq.items() if k not in ("grid", "protected_weights")}
+            int4 = {k: v for k, v in gptq.items() if k != "grid"}
     block = phase("parity", lambda: parity(np, out, probes, refs, spec["seed"], action_dim,
                                            spec["threads"]))
     answer = {"ok": True, "parity": block,
               "dtype_audit": phase("audit", lambda: {
-                  **audit(out),
-                  "weights": (
-                      weight_audit(out, entry["weight_block"], set(protected["ops"]))
-                      if protected and protected["ops"]
-                      else weight_audit(out, entry["weight_block"])
-                  )}),
+                  **audit(out), "weights": weight_audit(out, entry["weight_block"])}),
               "seconds": time.time() - started, "quantize_seconds": quantize_seconds,
               "generated": generated}
-    if protected is not None:
-        answer["protected"] = protected
     if int4 is not None:
         answer["int4_weights"] = int4
     return answer
@@ -4287,25 +5286,24 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None, protecte
 
 def other_weights(rows):
     """The kinds of weight (`weight_audit`'s rows) that are not what the tuned int4 file holds: a
-    fully connected one int4, in blocks unless it is one block wide, and int8 where blocks do not
-    fit; every other one int8. The host's `expected_weight` refuses a file for the same."""
+    fully connected one int4, in blocks unless blocks do not fit it or it is one block wide, then
+    channelwise; every other one int8. The host's `expected_weight` refuses a file for the same."""
     wrong = []
     for op, dtype, quantized, blockwise, unaligned, single, *_, count in rows:
-        if op != "FULLY_CONNECTED" or unaligned:
+        if op != "FULLY_CONNECTED":
             wanted = ("INT8", True, False)
         else:
-            wanted = ("INT4", True, not single)
+            wanted = ("INT4", True, not (single or unaligned))
         if (dtype, quantized, blockwise) != wanted:
             wrong.append(f"{count} {op} {dtype}")
     return wrong
 
 
-def tuned_answer(spec, entry, np, probes, refs, action_dim, gptq, protected_weights):
+def tuned_answer(spec, entry, np, probes, refs, action_dim, gptq):
     """`recipe_answer` for the tuned file, and what is wrong with it by the script's own reading,
-    or None: what the host would refuse it for, where the int4/int8 mix can still be made."""
+    or None: what the host would refuse it for, where the untuned GPTQ file can still be made."""
     try:
-        made = recipe_answer(spec, entry, np, probes, refs, action_dim, gptq,
-                             protected_weights=protected_weights)
+        made = recipe_answer(spec, entry, np, probes, refs, action_dim, gptq)
     except Stopped as exc:
         return None, f"{exc.phase}: {exc}"
     int4 = made["int4_weights"]
@@ -4322,6 +5320,17 @@ def tuned_answer(spec, entry, np, probes, refs, action_dim, gptq, protected_weig
         return None, f"weights the recipe does not write: {other}"
     problem = parity_problem(made["parity"])
     return (None, problem) if problem else (made, None)
+
+
+def tuned_not_kept(tuning, why):
+    """The int4 account once the tuned policy was made but its file is not kept: GPTQ
+    unfinished, int4 not written. GPTQ is not run again without tuning: that pass is on the CPU
+    (`int4_by_gptq`), and on SmolVLA it ran over 80 minutes after the tuned file (L4,
+    2026-12-31). `why` is said on stderr at once, for a log read while the script runs."""
+    print(f"litetune: int4: {why}", file=sys.stderr, flush=True)
+    return {"method": "gptq_unfinished", "tuning": not_kept(tuning, why),
+            "reason": f"{why}; int4 by GPTQ without tuning is not made after it (on the CPU it "
+                      "takes hours): convert again with LITETUNE_DEVICE=cpu for that file"}
 
 
 def main(spec, answer):
@@ -4374,13 +5383,9 @@ def main(spec, answer):
     started = time.time()
     phase("export", export)
     answer["export_seconds"] = time.time() - started
-    protected_weights = {}
-    if any(e.get("protected") for e in spec["recipes"]):
-        protected_weights = phase("recipe", lambda: extract_weights(
-            torch, policy.model, protected_layers(torch, policy.model, spec["protected_layers"])))
     gptq = None
 
-    def mix(tuning):
+    def untuned(tuning):
         made = int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace)
         return {**made, "tuning": tuning}
 
@@ -4389,23 +5394,26 @@ def main(spec, answer):
             try:
                 gptq = int4_tuned(spec, torch, np, litert_torch, policy, whole, trace, tuned,
                                   tuning)
-            except Exception as exc:  # noqa: BLE001 -- the mix is made instead, saying why
-                tuning = not_kept(tuning, "the tuned policy was not exported: "
-                                          f"{type(exc).__name__}: {exc}")
+            except Exception as exc:  # noqa: BLE001 -- int4 is not written, saying why
+                gptq = tuned_not_kept(tuning, "the tuned policy was not exported: "
+                                              f"{type(exc).__name__}: {exc}")
         if gptq is None:
-            gptq = mix(tuning)
+            gptq = untuned(tuning)
     for entry in spec["recipes"]:
         try:
             if entry.get("gptq") and (gptq.get("tuning") or {}).get("tuned"):
-                made, problem = tuned_answer(spec, entry, np, probes, refs, action_dim, gptq,
-                                             protected_weights)
+                made, problem = tuned_answer(spec, entry, np, probes, refs, action_dim, gptq)
                 if problem is None:
                     answer["recipes"][entry["name"]] = made
                     continue
-                gptq = mix(not_kept(gptq["tuning"], f"the tuned file was not kept: {problem}"))
+                gptq = tuned_not_kept(gptq["tuning"], f"the tuned file was not kept: {problem}")
+            if entry.get("gptq") and gptq is not None and gptq["method"] != "gptq":
+                # No file for an int4 the host would not publish: no second quantization, no
+                # parity run that could fail or time out in front of GPTQ's own reason.
+                answer["recipes"][entry["name"]] = gptq_not_finished(gptq)
+                continue
             answer["recipes"][entry["name"]] = recipe_answer(
-                spec, entry, np, probes, refs, action_dim, gptq,
-                protected_weights=protected_weights)
+                spec, entry, np, probes, refs, action_dim, gptq)
         except Stopped as exc:
             answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
                                                 "reason": str(exc)}
@@ -4438,3 +5446,60 @@ EXPORT_SCRIPT: Final = (
     + vla_int4_tune.TUNE_SOURCE
     + _SMOLVLA_SCRIPT_TAIL
 )
+
+
+def script_functions(source: str, names: Sequence[str]) -> str:
+    """The top-level functions, classes and one-name assignments (a constant) `names` of a
+    script's `source`, in that order, as their source text. Raises ValueError for a name the
+    source does not define: a script built without one of its helpers must not be written."""
+    import ast
+
+    tree = ast.parse(source)
+    found: dict[str, ast.stmt] = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef | ast.ClassDef)
+    }
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            found.setdefault(node.targets[0].id, node)
+    missing = [n for n in names if n not in found]
+    if missing:
+        raise ValueError(f"the script source defines no {', '.join(missing)}")
+    parts = []
+    for name in names:
+        segment = ast.get_source_segment(source, found[name])
+        if segment is None:
+            raise ValueError(f"the source of {name} could not be read back")
+        parts.append(segment)
+    return "\n\n\n".join(parts) + "\n\n\n"
+
+
+# The int4-by-GPTQ readers of the SmolVLA script that π0.5's and GR00T's LiteRT scripts share:
+# GPTQ onto each weight's grid, the converter's scaled weights put back on it, the off-grid
+# weights named, and the written files compared with GPTQ's weights.
+GPTQ_FILE_SOURCE: Final = script_functions(
+    _SMOLVLA_SCRIPT_TAIL,
+    (
+        "tensor_bytes",
+        "in_blocks",
+        "gptq_one",
+        "rescale_off_grid",
+        "off_grid_fully_connected",
+        "constant_multiples",
+        "multiples_of",
+        "absent_explained",
+        "grid_check",
+        "grid_check_files",
+        "_file_readings",
+        "channelwise_reading",
+    ),
+)
+
+
+def graphs_int4_sources() -> str:
+    """What a multi-graph script needs for int4 by GPTQ, ahead of its own body: the dataset
+    check, the calibration frames and `sequential_gptq`, the file readers, `graphs_gptq`."""
+    return DATASET_CHECK_SOURCE + GPTQ_CALIBRATION_SOURCE + GPTQ_FILE_SOURCE + GRAPHS_GPTQ_SOURCE
