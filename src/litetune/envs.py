@@ -210,6 +210,9 @@ _TOKEN_NAME = re.compile(r"""(?i)tokens?["']?[ \t]*(?:[:=]>?)?[ \t]*$""")
 
 
 _NON_SPACE = re.compile(r"\S+")
+# Another credential's name inside an unquoted value (`password=abc,api_key=X`): the value ends
+# where that name starts, and the pass goes on from there, so the second value is read too.
+_NAME_IN_VALUE = re.compile(rf"(?i){_CREDENTIAL_NAME}[ \t]*[:=]")
 
 
 def _values_masked(text: str) -> str:
@@ -218,7 +221,8 @@ def _values_masked(text: str) -> str:
     A value is kept when it is the mask already (one that merely ends in it,
     `password=X,token=hf_***`, still holds X), or when it is a count or a constant after a
     token name. After any other name a count is no value of its own: the value is the whole
-    word it starts (`password=2024,X`), as for any unquoted value."""
+    word it starts (`password=2024,X`), as for any unquoted value. An unquoted value ends
+    before another credential's name in it (`_NAME_IN_VALUE`)."""
     said: list[str] = []
     at = 0
     while (match := _VALUE_AFTER_NAME.search(text, at)) is not None:
@@ -232,6 +236,9 @@ def _values_masked(text: str) -> str:
             if match.group("literal"):
                 word = _NON_SPACE.match(text, start)
                 end = word.end() if word is not None else end
+            if match.group(2) is None:
+                inner = _NAME_IN_VALUE.search(text, start + 1, end)
+                end = inner.start() if inner is not None else end
             said.append(text[at:start] + "***")
         at = end
     said.append(text[at:])
@@ -241,16 +248,47 @@ def _values_masked(text: str) -> str:
 # The fields of a child's report litetune prints as the child's own words: masked where the
 # report is read (`masked_messages`), and nothing else in it, since the rest is data litetune
 # reads on (paths, file names, keys).
-MESSAGE_FIELDS = ("reason", "refused", "failed", "training_refused", "error")
+MESSAGE_FIELDS = (
+    "reason",
+    "refused",
+    "failed",
+    "training_refused",
+    "error",
+    # A Whisper int4 cache's notes (`stt_litert`): "<path>: <error>".
+    "not_written",
+    "qat_not_written",
+)
 
 
 def masked_messages(report: dict[str, Any]) -> dict[str, Any]:
-    """`report` with its `MESSAGE_FIELDS` that are text `_masked_values`-ed, and every other
-    field as it was: a path such as `~/hf_downloads/out.litertlm` is read as the path it is."""
+    """`report` with every text under its `MESSAGE_FIELDS` `_masked_values`-ed, at any depth
+    and in any shape a child gave it (a list of lines, a dict of causes), and with each dict
+    nested in the rest read the same way. Every other value is as it was: a path such as
+    `~/hf_downloads/out.litertlm` is read as the path it is."""
     return {
-        key: _masked_values(value) if key in MESSAGE_FIELDS and isinstance(value, str) else value
+        key: _masked_words(value) if key in MESSAGE_FIELDS else _masked_nested(value)
         for key, value in report.items()
     }
+
+
+def _masked_words(value: Any) -> Any:
+    # A message, whatever its shape: every text in it masked, keys included.
+    if isinstance(value, str):
+        return _masked_values(value)
+    if isinstance(value, dict):
+        return {_masked_words(k): _masked_words(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return type(value)(_masked_words(v) for v in value)
+    return value
+
+
+def _masked_nested(value: Any) -> Any:
+    # Data, with the messages of the reports nested in it masked (`masked_messages`).
+    if isinstance(value, dict):
+        return masked_messages(value)
+    if isinstance(value, list | tuple):
+        return type(value)(_masked_nested(v) for v in value)
+    return value
 
 
 # How much of the end of a child's output `masked_tail` masks: a build's output runs to megabytes.

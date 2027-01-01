@@ -1009,6 +1009,18 @@ _METADATA_NAME, _METADATA_BUFFER = 0, 1
 _TENSOR_TYPE_FLOAT32 = 0
 
 
+def tensors_sha256(adapter_path: Path, adapter: AdapterFile) -> str:
+    """The digest `lora_adapter.ADAPTER_SCRIPT` reports as `tensors_sha256`: each tensor's
+    name, shape and bytes, in the order of their offsets."""
+    digest = hashlib.sha256()
+    with Path(adapter_path).open("rb") as fh:
+        for tensor in sorted(adapter.tensors.values(), key=lambda t: t.offset):
+            fh.seek(tensor.offset)
+            digest.update(tensor.name.encode() + b"\0" + json.dumps(list(tensor.shape)).encode())
+            digest.update(fh.read(tensor.size))
+    return digest.hexdigest()
+
+
 def read_adapter(path: Path, header_bytes: int | None = None) -> AdapterFile:
     """The tensors, rank and litetune metadata of an adapter file.
 

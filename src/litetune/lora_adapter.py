@@ -341,17 +341,23 @@ def adapter_spec(
 
 
 def _file_problem(report: dict[str, Any], output: Path) -> str | None:
-    """Why the report does not describe the file the script wrote, or None: its size and
-    sha256 are read from the file itself, since both name it (`lora_export`'s `<sha8>`)."""
+    """Why the report does not describe the file the script wrote, or None: its size, sha256
+    and tensors' digest are each read from the file itself, since the first two name it
+    (`lora_export`'s `<sha8>`) and the last is recorded as what it holds."""
     try:
         size = output.stat().st_size
         digest = hashlib.sha256(output.read_bytes()).hexdigest()
+        tensors = lora.tensors_sha256(output, lora.read_adapter(output))
     except OSError as exc:
         return f"the file it describes could not be read ({type(exc).__name__})"
+    except lora.LoraError as exc:
+        return f"the file it describes is not an adapter litetune can read ({exc})"
     if report["bytes"] != size:
         return f"it says {report['bytes']} bytes, and the file holds {size}"
     if report["sha256"] != digest:
         return "its 'sha256' is not the file's"
+    if report["tensors_sha256"] != tensors:
+        return "its 'tensors_sha256' is not the file's tensors'"
     return None
 
 

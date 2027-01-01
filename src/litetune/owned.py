@@ -1194,10 +1194,11 @@ def _try_lock(fd: int) -> bool | OSError:
 
 
 def hold(root: Path, marker: str = MARKER) -> None:
-    """Hold `root` for this process; `FolderInUse` when another process holds it. A lock file
-    that cannot be made (a read-only cache folder) is not a refusal: the run goes on unheld.
-    Nor is a lock the disk cannot give, for a folder with no run's `marker` in it yet; one
-    with a marker is refused, since the run that wrote it may still be writing there."""
+    """Hold `root` for this process; `FolderInUse` when another process holds it. When it
+    cannot be held at all -- a lock file that cannot be made (a read-only cache folder), or
+    a lock the disk cannot give -- the run goes on unheld into a folder with no run's
+    `marker` in it yet, and one with a marker is refused: the run that wrote it may still be
+    writing there, and nothing else tells."""
     key = _lock_key(root)
     if key in _HELD:
         return
@@ -1206,18 +1207,13 @@ def hold(root: Path, marker: str = MARKER) -> None:
         folder = _lock_dir()
         folder.mkdir(parents=True, exist_ok=True)
         fd = os.open(folder / name, os.O_RDWR | os.O_CREAT, 0o644)
-    except OSError:
+    except OSError as exc:
+        _unheld(root, marker, "the lock file could not be made", exc)
         return
     locked = _try_lock(fd)
     if isinstance(locked, OSError):
         os.close(fd)
-        if os.path.lexists(Path(root) / marker):
-            raise FolderInUse(
-                f"{root} holds an earlier run's record, and whether that run is still writing "
-                f"there cannot be told: the lock could not be taken in {_lock_dir()} "
-                f"({locked.strerror}). Set LITETUNE_CACHE_DIR to a folder on a disk that can "
-                "lock files, or pass a new --output-dir"
-            )
+        _unheld(root, marker, "the lock could not be taken", locked)
         return
     if not locked:
         os.close(fd)
@@ -1226,6 +1222,17 @@ def hold(root: Path, marker: str = MARKER) -> None:
             "end, or pass a new --output-dir"
         )
     _HELD[key] = fd
+
+
+def _unheld(root: Path, marker: str, what: str, exc: OSError) -> None:
+    # `hold` without a lock: a folder another run marked is refused, an unmarked one is not.
+    if os.path.lexists(Path(root) / marker):
+        raise FolderInUse(
+            f"{root} holds an earlier run's record, and whether that run is still writing "
+            f"there cannot be told: {what} in {_lock_dir()} ({exc.strerror or exc}). Set "
+            "LITETUNE_CACHE_DIR to a folder on a disk that can lock files, or pass a new "
+            "--output-dir"
+        )
 
 
 def release(root: Path) -> None:

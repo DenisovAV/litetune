@@ -745,6 +745,11 @@ BAD_ADAPTER_REPORTS = [
         "its 'sha256' is not the file's",
         id="another-sha",
     ),
+    pytest.param(
+        lambda real: {**real, "tensors_sha256": "0" * 64},
+        "its 'tensors_sha256' is not the file's tensors'",
+        id="another-tensors-sha",
+    ),
 ]
 
 
@@ -1041,42 +1046,92 @@ def test_a_tail_leaves_an_ordinary_error_as_it_is(module, line):
     assert module._tail(f"Traceback\n{line}", 400).endswith(line)
 
 
+# Credentials side by side: each name with each separator, joined by each joiner, in pairs
+# and triples. An unquoted value stops where the next credential's name starts.
+_NEIGHBOUR_NAMES = ["password", "api_key", "token", "secret", "--password", "db_password"]
+_NEIGHBOUR_SEPARATORS = ["=", "= ", ": ", ":"]
+_NEIGHBOUR_JOINERS = [",", ";", "&", " ", ", "]
+
+
+def _neighbours() -> list[Any]:
+    import itertools
+
+    cases = []
+    for count in (2, 3):
+        for names in itertools.permutations(_NEIGHBOUR_NAMES, count):
+            for sep, join in itertools.product(_NEIGHBOUR_SEPARATORS, _NEIGHBOUR_JOINERS):
+                values = [f"s3cr3tVALUE{i}xyzQ" for i in range(count)]
+                text = join.join(f"{n}{sep}{v}" for n, v in zip(names, values, strict=True))
+                cases.append((text, values))
+    return cases
+
+
+def test_neighbouring_credentials_are_each_masked():
+    leaks = [
+        (text, envs._masked_values(text))
+        for text, values in _neighbours()
+        if any(v in envs._masked_values(text) for v in values)
+    ]
+    assert leaks == [], f"{len(leaks)} leak, e.g. {leaks[:3]}"
+
+
+def test_a_towers_warning_masks_neighbouring_credentials():
+    said = envs.masked_tail("password=abc,api_key= s3cr3tVALUE9xyzQ", 400)
+    assert "s3cr3tVALUE9xyzQ" not in said and "abc" not in said, said
+
+
 @pytest.mark.parametrize(("text", "secret"), SECRETS)
 def test_the_value_mask_masks_every_credential_shape(text, secret):
     assert secret not in envs._masked_values(text)
     assert secret not in envs.masked_tail(text, 400)
 
 
-def test_a_towers_reason_from_its_child_is_masked(tmp_path, monkeypatch):
+# The shapes a child's message comes in: text, a list of lines, a dict of causes.
+_SHAPES = {
+    "text": lambda said: said,
+    "list": lambda said: ["first line", said],
+    "dict": lambda said: {"cause": said, "nested": [{"why": said}]},
+}
+
+
+@pytest.mark.parametrize("shape", _SHAPES)
+def test_a_towers_reason_from_its_child_is_masked(tmp_path, monkeypatch, shape):
+    said = "download failed\nAuthorization: Bearer hf_abcdefgh12345678"
     monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
     monkeypatch.setattr(
-        envs.StageEnv,
-        "run",
-        _answers('{"reason": "download failed\\nAuthorization: Bearer hf_abcdefgh12345678"}'),
+        envs.StageEnv, "run", _answers(json.dumps({"reason": _SHAPES[shape](said)}))
     )
     with pytest.raises(towers.TowersError) as got:
         _drop(tmp_path)
-    assert "download failed" in str(got.value) and "abcdefgh" not in str(got.value)
+    assert "abcdefgh" not in str(got.value)
+    # A reason that is not text is refused unprinted (`towers`: "a reason that is not text").
+    assert ("download failed" if shape == "text" else "not text") in str(got.value)
 
 
-def test_a_speech_tune_refusal_from_its_child_is_masked(toolchain, tmp_path):
+@pytest.mark.parametrize("shape", _SHAPES)
+def test_a_speech_tune_refusal_from_its_child_is_masked(toolchain, tmp_path, shape):
     toolchain.returncode = stt_tune.REFUSED_EXIT
     toolchain.answer = lambda s, spec: {
         "stage": "load",
-        "refused": "the checkpoint could not be read: Authorization: Bearer abcdef123456",
+        "refused": _SHAPES[shape](
+            "the checkpoint could not be read: Authorization: Bearer abcdef123456"
+        ),
     }
     result = stt_run(tmp_path)
     shown = json.dumps(result.as_dict())
     assert "the checkpoint could not be read" in shown and "abcdef123456" not in shown
 
 
-def test_a_speech_convert_refusal_from_its_child_is_masked(toolchain, tmp_path):
+@pytest.mark.parametrize("shape", _SHAPES)
+def test_a_speech_convert_refusal_from_its_child_is_masked(toolchain, tmp_path, shape):
     toolchain.answer = trained
     assert stt_run(tmp_path).outcome is Outcome.PASSED
     toolchain.returncode = stt_litert.REFUSED_EXIT
     toolchain.answer = lambda s, spec: {
         "stage": "load",
-        "refused": "the checkpoint could not be read: Authorization: Bearer abcdef123456",
+        "refused": _SHAPES[shape](
+            "the checkpoint could not be read: Authorization: Bearer abcdef123456"
+        ),
     }
     result = stt_litert.run_stt_convert(
         stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
@@ -1257,6 +1312,60 @@ def test_without_locks_an_empty_folder_is_claimed_unheld(tmp_path, monkeypatch):
     assert owned._HELD == {}
 
 
+def _unlockable(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if kind == "cache-read-only":
+        # A cache folder the lock file cannot be made in: here a path under a file.
+        blocker = tmp_path / "cache-file"
+        blocker.write_text("", encoding="utf-8")
+        monkeypatch.setenv("LITETUNE_CACHE_DIR", str(blocker / "cache"))
+    else:
+        _no_locks(monkeypatch)
+
+
+_UNLOCKABLE = [
+    "cache-read-only",
+    pytest.param("no-locks", marks=pytest.mark.skipif(sys.platform == "win32", reason="flock")),
+]
+
+
+@pytest.mark.parametrize("kind", _UNLOCKABLE)
+@pytest.mark.parametrize("resume", [False, True], ids=["new", "resume"])
+def test_an_unheld_run_leaves_a_folder_another_run_marked_alone(
+    tmp_path, monkeypatch, kind, resume
+):
+    # Two processes share the cache and the output directory; neither can hold the folder.
+    # B comes after A's marker and before A's first file: B must not take A's run id.
+    _unlockable(kind, tmp_path, monkeypatch)
+    out = tmp_path / "t"
+    first, why = owned.claim(out, ["tune.json", "train_config.json"])
+    assert first is not None, why
+    owned.write_marker(out, first)
+    owned.release_all()  # A, still writing, in another process
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    second, why = owned.claim(out, ["tune.json", "train_config.json"], resume=resume)
+    assert second is None, "B took A's run id"
+    assert why is not None and "--output-dir" in why and "LITETUNE_CACHE_DIR" in why, why
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+
+
+@pytest.mark.parametrize("kind", _UNLOCKABLE)
+def test_an_unheld_prepare_leaves_a_folder_with_a_record_alone(tmp_path, monkeypatch, kind):
+    _unlockable(kind, tmp_path, monkeypatch)
+    out = tmp_path / "p"
+    out.mkdir()
+    (out / "litetune-prepare.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(owned.FolderInUse, match="LITETUNE_CACHE_DIR"):
+        owned.OwnedFolder.claim(out, "litetune-prepare.json", files=("split.json",))
+
+
+@pytest.mark.parametrize("kind", _UNLOCKABLE)
+def test_an_unheld_run_still_claims_an_empty_folder(tmp_path, monkeypatch, kind):
+    _unlockable(kind, tmp_path, monkeypatch)
+    run_id, why = owned.claim(tmp_path / "t", ["tune.json"])
+    assert run_id is not None, why
+    assert owned._HELD == {}
+
+
 def test_a_resumed_run_s_marker_is_not_rewritten(tmp_path):
     out = tmp_path / "t"
     owned.write_marker(out, "first")
@@ -1295,6 +1404,31 @@ def test_only_the_words_of_a_child_s_report_are_masked():
     assert read["files"] == {"int8": "/u/token=abc12345x/model.tflite"}
     assert read["reason"] == "Authorization: ***" and read["refused"] == "token=***"
     assert read["failed"] == 3
+
+
+def test_a_child_s_words_are_masked_in_every_shape_and_at_every_depth():
+    bearer = "Authorization: Bearer abcdef123456"
+    read = envs.masked_messages(
+        {
+            "refused": [bearer, ("token=abc12345x", 2)],
+            "reason": {bearer: {"why": [bearer]}},
+            "graphs": {"int4": {"error": bearer, "path": "/u/token=abc12345x/a.onnx"}},
+            "probe": {"folders": [{"error": [bearer]}]},
+            "files": ["/u/token=abc12345x/model.tflite"],
+        }
+    )
+    shown = json.dumps(read)
+    assert "abcdef123456" not in shown, shown
+    assert read["refused"] == ["Authorization: ***", ("token=***", 2)]
+    assert read["graphs"]["int4"]["path"] == "/u/token=abc12345x/a.onnx"
+    assert read["files"] == ["/u/token=abc12345x/model.tflite"]
+
+
+@pytest.mark.parametrize("field", ["refused", "not_written", "qat_not_written"])
+def test_a_whisper_int4_cache_note_is_masked(field):
+    # `stt_litert`'s cache notes, "<path>: <error>", nested in the ONNX report's `int4`.
+    read = envs.masked_messages({"int4": {"cache": {field: "/c: OSError: token=abcdefgh1234"}}})
+    assert read["int4"]["cache"][field] == "/c: OSError: token=***"
 
 
 @pytest.mark.parametrize("folder", ["hf_downloads", "hf_checkpoints"])

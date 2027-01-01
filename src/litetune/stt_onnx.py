@@ -468,28 +468,6 @@ def claim_output_dir(output_dir: Path) -> OwnedFolder:
     return folder
 
 
-def _masked_folders(folders: object) -> object:
-    """Each folder's entry with its messages masked (`envs.masked_messages`)."""
-    if not isinstance(folders, dict):
-        return folders
-    return {
-        name: envs.masked_messages(entry) if isinstance(entry, dict) else entry
-        for name, entry in folders.items()
-    }
-
-
-def _masked_report(report: dict[str, Any]) -> dict[str, Any]:
-    """The script's report with its messages masked: its own, and the `error` of each folder
-    in `graphs` and in the probe's `folders`, which the checks quote."""
-    report = envs.masked_messages(report)
-    if "graphs" in report:
-        report["graphs"] = _masked_folders(report["graphs"])
-    probe = report.get("probe")
-    if isinstance(probe, dict) and "folders" in probe:
-        report["probe"] = {**probe, "folders": _masked_folders(probe["folders"])}
-    return report
-
-
 def run_stt_onnx(request: SttOnnxRequest, events: EventStream | None = None) -> SttOnnxResult:
     events = events or EventStream(echo_json=False)
     result = SttOnnxResult(request=request, checks=CheckSet(name=f"convert-onnx:{request.model}"))
@@ -658,7 +636,7 @@ def _run(
     (staging / LOG_NAME).write_text((proc.stdout or "") + (proc.stderr or ""), encoding="utf-8")
     try:
         loaded = json.loads((staging / RESULT_NAME).read_text(encoding="utf-8"))
-        result.script = _masked_report(loaded) if isinstance(loaded, dict) else {}
+        result.script = envs.masked_messages(loaded) if isinstance(loaded, dict) else {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         result.script = {}
     if proc.returncode == REFUSED_EXIT and isinstance(result.script.get("training_refused"), str):

@@ -2585,15 +2585,8 @@ def _generation_of(manifest: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def tensors_sha256(adapter_path: Path, adapter: lora.AdapterFile) -> str:
-    """The digest `ADAPTER_SCRIPT` reports as `tensors_sha256`: names, shapes and bytes."""
-    digest = hashlib.sha256()
-    with Path(adapter_path).open("rb") as fh:
-        for tensor in sorted(adapter.tensors.values(), key=lambda t: t.offset):
-            fh.seek(tensor.offset)
-            digest.update(tensor.name.encode() + b"\0" + json.dumps(list(tensor.shape)).encode())
-            digest.update(fh.read(tensor.size))
-    return digest.hexdigest()
+# `lora.tensors_sha256`, under the name the bundle path calls (and its tests replace).
+tensors_sha256 = lora.tensors_sha256
 
 
 def _decision_section_problems(manifest: dict[str, Any], section: dict[str, Any]) -> list[str]:
