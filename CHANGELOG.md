@@ -5,6 +5,7 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - Prepare and tune again a json-schema model made with 0.13.3 or earlier if your app constrains replies: `prepare` now writes schema completions as compact JSON, `tune` refuses a split with the old spelling, and `verify` ends `failed_gate` when the constraint costs exact match and an exact McNemar test puts the loss below p=0.05 (#236).
+- Convert a picture or audio model again for its fp32 or fp16 `.litertlm` (`none`, `weight_only_wf16_afp32`): its vision and audio encoders now hold that precision, where they were int8 (#274).
 - Convert a language model's `int4` and `int4-tuned` `.litertlm` again: they keep the embedding table and the output projection at int8 per channel, with every fully connected weight int4 by GPTQ (#269).
 - `convert` calibrates GPTQ for a base model on general text (wikitext-2 and C4, built once and kept in the cache) where it had the model write its own rows (#269).
 - A language model's block-32 int4 recipe that GPTQ cannot compute fails, where it was exported rounded to nearest (#269).

@@ -32,7 +32,16 @@ from conftest import (
     run_compose_script,
 )
 
-from litetune import envs, int4_scales, metrics, models, onnx_convert, onnx_verify, template_checks
+from litetune import (
+    envs,
+    int4_scales,
+    metrics,
+    models,
+    onnx_convert,
+    onnx_verify,
+    template_checks,
+    tower_types,
+)
 from litetune import export as export_module
 from litetune.checks import Check, Outcome
 from litetune.cli import summarise_convert
@@ -141,6 +150,28 @@ def kv_cache_lengths_built(flags: dict[str, str]) -> list[int]:
     return [int(flags.get("cache_length", "32771"))]
 
 
+def exporter_weight_types(flags: dict[str, str]) -> dict[str, dict]:
+    """The report `tower_types.SCRIPT` gives of the bundle litert-torch 0.11.1 writes for `flags`:
+    each encoder by its own recipe, int8 where none is given (read off bundles of a small
+    Gemma 4 built each way)."""
+
+    def encoder(key: str, sections: tuple[str, str]) -> dict[str, dict]:
+        recipe = flags.get(key, "dynamic_wi8_afp32")
+        stored = {"none": "FLOAT32", "dynamic_wi8_afp32": "INT8"}.get(recipe, "FLOAT16")
+        other = "INT8" if stored == "INT8" else "FLOAT32"
+        return {
+            sections[0]: {"FULLY_CONNECTED": {stored: 15}, "CONV_2D": {other: 1}},
+            sections[1]: {"FULLY_CONNECTED": {stored: 1}},
+        }
+
+    out: dict[str, dict] = {"prefill_decode": {"FULLY_CONNECTED": {"INT8": 34}}}
+    if flags.get("export_vision_encoder") == "True":
+        out |= encoder("vision_encoder_quantization_recipe", ("vision_encoder", "vision_adapter"))
+    if flags.get("export_audio_encoder") == "True":
+        out |= encoder("audio_encoder_quantization_recipe", ("audio_encoder_hw", "audio_adapter"))
+    return {"sections": out}
+
+
 @dataclass
 class FakeToolchain:
     """Stands in for `envs.StageEnv.run`.
@@ -238,6 +269,11 @@ class FakeToolchain:
     # default a bundle with no int4 block stored with a scale of 0.
     scales_report: dict | None = None
     scales_returncode: int = 0
+    # The weight types script's report (`tower_types.SCRIPT`), in place of the one the last
+    # export's flags give (`exporter_weight_types`), and its exit code.
+    types_report: dict | None = None
+    types_returncode: int = 0
+    exported_flags: dict[str, str] = field(default_factory=dict)
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         self.calls.append(Call(argv=list(args), timeout=timeout, kwargs=dict(kwargs)))
@@ -267,8 +303,13 @@ class FakeToolchain:
             }
             Path(args[3]).write_text(json.dumps(report), encoding="utf-8")
             return subprocess.CompletedProcess(args, self.scales_returncode, "", "")
+        if args[0] == "python" and str(args[1]).endswith(tower_types.SCRIPT_NAME):
+            types = self.types_report or exporter_weight_types(self.exported_flags)
+            Path(args[3]).write_text(json.dumps(types), encoding="utf-8")
+            return subprocess.CompletedProcess(args, self.types_returncode, "", "no such file")
         assert args[:2] == ["litert-torch", "export_hf"], args
         flags = dict(a.removeprefix("--").split("=", 1) for a in args[2:] if "=" in a)
+        self.exported_flags = flags
         run = self.runs.get(flags["quantization_recipe"], self.default)
         if run.raises is not None and not run.raises_after_writes:
             raise run.raises
