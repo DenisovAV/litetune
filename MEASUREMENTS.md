@@ -6807,7 +6807,8 @@ frames, each one a picture in its turn with the checkpoint's own text around it.
 `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` at `4cde9d20`, LoRA on the text model, lr 2e-4,
 2 epochs, batch 8, seed 0, `tune` on MPS in float32 with a sequence length of 8192: 200 steps in
 2,532 s, final loss 0.2895, the 199 frozen tensors unchanged. `convert litertlm` built all four
-recipes with an 8192-token cache, `int4` by GPTQ on 256 training rows. `convert onnx` built the
+recipes with an 8192-token cache, `int4` by GPTQ on 256 training rows; the vision encoder is int8
+in all four, `fp32` and `fp16` included. `convert onnx` built the
 CPU and WebGPU folders; their vision graph, its attention onnxruntime's MultiHeadAttention, takes
 up to 64 frames of a video (`max_frames`) in one run, 4,096 rows for 64, and two pictures in one batch give
 each one's rows alone to 2.1e-06.
@@ -6875,7 +6876,8 @@ string 0.13.0).
   as micro-batches of one row, bfloat16, seed 0, the towers and token embeddings frozen.
 - **Converts.** `.litertlm` fp32 is `none`, fp16 `weight_only_wf16_afp32`, int8
   `dynamic_wi8_afp32`; int4 is GPTQ on 256 training rows with their pictures or clips, exported
-  at `dynamic_wi4b32_afp32`. ONNX folders are built by mobius; fp16 is the CUDA folder.
+  at `dynamic_wi4b32_afp32`. The vision and audio encoders are int8 in every `.litertlm`, fp32 and
+  fp16 included. ONNX folders are built by mobius; fp16 is the CUDA folder.
 - **The cost.** Positive means the converted file scored below the float reference on the same
   300 rows; the interval is McNemar's at 95%.
 
