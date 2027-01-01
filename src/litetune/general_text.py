@@ -6,16 +6,10 @@ model, as published -- is calibrated on these rows: 2000 paragraphs of wikitext-
 split and 2000 documents of C4's first English validation shard, each cut at a word boundary
 near its middle into a prompt and its completion, no task and no instruction.
 
-Measured 2026-12-30 against rows the model writes itself, the default before, on 1000 emotion
-rows (LiteRT-LM 0.21.0, an M5 Pro, block-32 int4): Qwen2.5-1.5B-Instruct's loss against its
-float model went from resolved to none resolved on the CPU (0.449 against 0.449) and the GPU,
-and LiquidAI/LFM2.5-350M's int4 with an int8 table and head, tuned (`int4-tuned`), cost
-+0.0080 [-0.0043, +0.0209] on the CPU.
-
 The rows are built once per machine in `CALIBRATION_TEXT`, from the two files at pinned
 revisions, each checked against its sha256, and kept in litetune's cache; the file written is
-checked against `ROWS_SHA256`, the file those measurements calibrated on, so a build that does
-not reproduce it byte for byte is refused rather than calibrated on.
+checked against `ROWS_SHA256`, so a build that does not reproduce it byte for byte is refused
+rather than calibrated on.
 """
 
 from __future__ import annotations

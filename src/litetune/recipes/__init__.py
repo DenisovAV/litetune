@@ -93,10 +93,9 @@ NO_QUANTIZATION = "none"
 # projection int8 per channel (`dynamic_wi4b32_emb8_afp32`; under `convert litertlm` the fully
 # connected weights by GPTQ, `int4_gptq`, the projection rounded by the quantizer): every
 # linear layer int4, the table and the head int8, convolutions, position tables and norms as
-# they are. On LiquidAI/LFM2.5-350M
-# (2027-01-01, 1000 emotion rows, LiteRT-LM 0.21.0 on a 4 vCPU Xeon, GPTQ calibrated on general
-# text, `int4_gptq.GENERAL_TEXT`; MEASUREMENTS.md, int4 with an int8 table and head), this layout
-# cost +0.0230 [+0.0117, +0.0362] on the CPU, and tuned (`int4-tuned`) +0.0240 [+0.0115, +0.0382].
+# they are. On LiquidAI/LFM2.5-350M (2027-01-01, 1000 emotion rows, LiteRT-LM 0.21.0 on a 4 vCPU
+# Xeon; MEASUREMENTS.md, int4 with an int8 table and head) this layout answered as the float
+# model on 93.5% of rows (int8 96.3%), and tuned (`int4-tuned`) on 92.6%.
 #
 # `int4-tuned` is the same layout as `int4`, its weights GPTQ's integers at scales tuned on a GPU
 # toward the float model's answers (`int4_tune`). It stands for the same toolchain

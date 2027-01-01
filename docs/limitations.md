@@ -331,8 +331,7 @@
   of rows (below).
 - **Without calibration rows a base model calibrates on general text.** A checkpoint with no
   `tune` record beside it and no `--calibration-data` calibrates on wikitext-2 and C4 text
-  ([int4 by GPTQ](formats.md#int4-by-gptq); measured on LFM2.5-350M,
-  [MEASUREMENTS.md](../MEASUREMENTS.md#int4-with-an-int8-table-and-head)). One whose recorded
+  ([int4 by GPTQ](formats.md#int4-by-gptq)). One whose recorded
   training split is not on the converting machine, or with fewer than 16 usable rows: the model
   writes up to 256 rows, as a LoRA base does. For LoRA bases that cost more than the tasks' own rows
   on seven of eight pairs (below). A Gemma 4 or Nemotron 3.5 Bolt checkpoint trained on pictures or audio clips
@@ -379,8 +378,8 @@
   where `int4` cost nothing.** On nine checkpoints, one task and one tuning run per checkpoint and
   format, eleven in all, it removed `int4`'s resolved cost on Gemma 4 E2B (as a `.litertlm`) and on
   gemma-3-270m-it and Qwen2.5-0.5B-Instruct (as ONNX folders). On LFM2.5-350M as a `.litertlm`
-  it did not: on emotion `int4` cost 0.0230 and `int4-tuned` 0.0240, both resolved, though the
-  tuning removed `int4`'s resolved cost on held-out text
+  it did not: on emotion rows `int4-tuned` answered as the float model on 92.6% and `int4` on
+  93.5%, though the tuning removed `int4`'s resolved cost on held-out text
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-with-an-int8-table-and-head)).
   Where `int4` already cost nothing that resolves (Nemotron 3.5 Bolt E2B and E4B, Gemma 4 E4B, a
   Gemma 4 E2B tuned on pictures, Qwen2.5-0.5B-Instruct and Qwen3.5-0.8B as `.litertlm` files,
