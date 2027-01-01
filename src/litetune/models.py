@@ -491,12 +491,12 @@ class ModelRules:
     # split, for a family whose state a session on a shared Engine may not
     # reset; empty for every other family. A decision for such a family is
     # scored on an Engine of its own per option, never rewound
-    # (`decision_verify.METHOD_FRESH_ENGINE`), and its section says so.
+    # (`decision_section.METHOD_FRESH_ENGINE`), and its section says so.
     engine_per_prompt_reason: str = ""
     # Why a score the runtime computes after rewinding a session -- a decision's
     # options, a LoRA file's twin -- is not taken for this family, where verify
     # still shares one Engine across prompts; empty for every other family. Such
-    # scoring then goes an Engine per option (`decision_verify.METHOD_FRESH_ENGINE`),
+    # scoring then goes an Engine per option (`decision_section.METHOD_FRESH_ENGINE`),
     # as for a family with an `engine_per_prompt_reason`.
     rewind_refused_reason: str = ""
     # Whether this family's packed template ends every generation prompt by opening
