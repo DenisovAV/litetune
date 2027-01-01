@@ -5007,13 +5007,14 @@ def off_grid_fully_connected(np, core, path, grid, block):
         return hashlib.sha256(np.ascontiguousarray(array, np.float32).tobytes()).digest()
 
     weights, present, multiples = {}, set(), []
-    named = {}
+    named, op_names = {}, collections.Counter()
     for g in range(model.SubgraphsLength()):
         sub = model.Subgraphs(g)
         for o in range(sub.OperatorsLength()):
             op = sub.Operators(o)
             if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
                 continue
+            op_names[(g, sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace"))] += 1
             if op.InputsLength() < 2 or op.Inputs(1) < 0:
                 continue
             tensor = sub.Tensors(op.Inputs(1))
@@ -5073,8 +5074,13 @@ def off_grid_fully_connected(np, core, path, grid, block):
     # A name two weights of one graph carry binds no constant to either (`multiples_of`).
     ambiguous = [{"subgraph": g, "tensor": n} for (g, n), held in sorted(named.items())
                  if len(held) > 1]
+    # An op is known across files by its output's name (`multiples`' "op", `ops`): a name two
+    # fully connected ops of one graph carry says of neither which weight it read.
+    ops_not_unique = [{"subgraph": g, "op": n} for (g, n), k in sorted(op_names.items())
+                      if k > 1]
     return {"select": "off_grid", "block": block, "ops": ops, "weights": len(off),
             "not_multiple": not_multiple, "multiples": multiples, "ambiguous": ambiguous,
+            "ops_not_unique": ops_not_unique,
             "weight_shapes": dict(sorted(shapes.items())), "regex": regex,
             "tensors": [{k: v for k, v in e.items() if k != "ops"} | {"ops": len(e["ops"])}
                         for e in off],
@@ -5109,7 +5115,10 @@ def multiples_of(off):
     "not_bound", [(subgraph, tensor)]: a fold no one weight can be held to, which refuses the
     file. Each op that read a folded weight (a multiple's "op", its output's name) is listed under
     "consumers", {(subgraph, op): {"tensor", "factors": {weight: [factors]}}}: in the int4 file
-    that op must read a weight matched at one of those factors (`_file_readings`)."""
+    that op must read a weight matched at one of those factors (`_file_readings`). The ops whose
+    name two fully connected ops of a graph carry ("ops_not_unique") are listed under
+    "ops_not_unique", [(subgraph, op)]: such a name that the check would hold to anything refuses
+    the file (`_file_readings`), as no one op can be told by it."""
     out = {}
     consumers = {}
     for m in (off or {}).get("multiples") or ():
@@ -5129,6 +5138,10 @@ def multiples_of(off):
         out[key] = None
     if unbound:
         out["not_bound"] = sorted(unbound)
+    repeated = sorted({(int(a.get("subgraph", 0)), str(a.get("op")))
+                       for a in (off or {}).get("ops_not_unique") or ()})
+    if repeated:
+        out["ops_not_unique"] = repeated
     return out
 
 
@@ -5195,7 +5208,10 @@ def grid_check_files(np, core, files, grid, block):
     read a folded weight in the float file and here reads none matched at its constant
     ("fold_not_read": a second copy of a shared weight left unfolded reads GPTQ's values at 1,
     no duplicate of the folded one), and each op that read the weight as GPTQ wrote it in the
-    float file and here reads it matched at a folded constant ("fold_read_unfolded")."""
+    float file and here reads it matched at a folded constant ("fold_read_unfolded"). An op is
+    known across the files by its output's name, so a name two fully connected ops of a graph
+    carry, in either file, that any of these holds to a fold or to the int4 rule's rounding is
+    listed there too ("op_name_not_unique"), not matched to one of the ops."""
     from ai_edge_litert import schema_py_generated as schema
 
     shipped, other = [], []
@@ -5238,6 +5254,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
     # channelwise int4 weight was matched at.
     held_folds = set()
     op_reads, read_as_fold, fold_of_buffer = {}, {}, {}
+    op_names = collections.Counter()
     first_reading, differ = {}, []
     by_other_rules = collections.Counter()
     rounded = 0
@@ -5259,6 +5276,8 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                 continue
             if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
                 continue
+            op_name = sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace")
+            op_names[(g, op_name)] += 1
             if op.InputsLength() < 2 or op.Inputs(1) < 0:
                 continue
             moved = []
@@ -5266,8 +5285,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             if index is None:
                 continue
             tensor = sub.Tensors(index)
-            op_reads[(g, sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace"))] = (
-                g, index)
+            op_reads.setdefault((g, op_name), []).append((g, index))
             if moved and tensor.Type() == schema.TensorType.INT4:
                 # An int4 constant read through a TRANSPOSE or RESHAPE: the audit counts it a
                 # linear weight, and its values as the op reads them are not compared here.
@@ -5290,7 +5308,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             seen.add((g, tensor.Buffer()))
             # The int4 rule's own: int4 in blocks of `block` read like any other, its values the
             # quantizer's, so not compared with GPTQ's.
-            by_rule = sub.Tensors(op.Outputs(0)).Name().decode() in rounded_ops
+            by_rule = op_name in rounded_ops
             if by_rule and details is None:
                 bad = {"tensor": name, "rounded_by_rule": True, "block": None,
                        "type": int(tensor.Type())}
@@ -5386,21 +5404,39 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             other.append({"tensor": key[1], "subgraph": key[0], "fold_not_found": True})
     for g, name in (factors or {}).get("not_bound") or ():
         other.append({"tensor": name, "subgraph": g, "fold_not_bound": True})
+    # An op is known across the two files by its output's name only: a name two fully connected
+    # ops of a graph carry, in either file, that the check holds to a fold (a consumer, or an op
+    # here reading a folded weight) or to the int4 rule's rounding, is refused, not matched to
+    # one of the ops.
+    consumers = (factors or {}).get("consumers") or {}
+
+    def folded(at):
+        factor = read_as_fold.get(at, (None, None))[1]
+        return factor is not None and abs(factor - 1.0) > 1e-4
+
+    repeated = {k for k, n in op_names.items() if n > 1} | {
+        tuple(k) for k in (factors or {}).get("ops_not_unique") or ()}
+    held_to = set(consumers) | {k for k, ats in op_reads.items() if any(map(folded, ats))}
+    ambiguous = sorted(k for k in repeated if k in held_to or k[1] in rounded_ops)
+    for g, op_name in ambiguous:
+        other.append({"subgraph": g, "op": op_name, "op_name_not_unique": True})
     # Every op that read a folded weight in the float file reads, here, a weight matched at one
     # of its constants: a second copy of the weight left unfolded (GPTQ's values at 1) is no
     # duplicate of the folded one.
-    for (g, op_name), reader in sorted(((factors or {}).get("consumers") or {}).items()):
-        weight, factor = read_as_fold.get(op_reads.get((g, op_name)), (None, None))
+    for (g, op_name), reader in sorted(consumers.items()):
+        if (g, op_name) in ambiguous:
+            continue
+        weight, factor = read_as_fold.get((op_reads.get((g, op_name)) or [None])[0],
+                                          (None, None))
         if factor is None or not any(abs(factor / c - 1.0) <= 1e-4
                                      for c in reader["factors"].get(weight, ())):
             other.append({"tensor": reader["tensor"], "subgraph": g, "op": op_name,
                           "fold_not_read": True})
     # And the other way: an op that read the weight as GPTQ wrote it in the float file reads no
     # folded copy here, or it computes what the float file did not.
-    consumers = (factors or {}).get("consumers") or {}
-    for (g, op_name), at in sorted(op_reads.items()):
-        weight, factor = read_as_fold.get(at, (None, None))
-        if factor is not None and abs(factor - 1.0) > 1e-4 and (g, op_name) not in consumers:
+    for (g, op_name), ats in sorted(op_reads.items()):
+        at = ats[0]
+        if (g, op_name) not in ambiguous and folded(at) and (g, op_name) not in consumers:
             other.append({"tensor": model.Subgraphs(at[0]).Tensors(at[1]).Name().decode(
                 "utf-8", "replace"), "subgraph": g, "op": op_name, "fold_read_unfolded": True})
     return {"shipped": shipped, "other": other, "differ": differ,
