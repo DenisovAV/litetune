@@ -150,13 +150,13 @@ def test_a_norm_with_a_bias_is_left_as_it_is(script):
 # -- a whole tuning -------------------------------------------------------------------------------
 
 
-def _model(family: str) -> Any:
+def _model(family: str, layers: int = 2) -> Any:
     torch.manual_seed(0)
     common = dict(
         vocab_size=96,
         hidden_size=64,
         intermediate_size=128,
-        num_hidden_layers=2,
+        num_hidden_layers=layers,
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=32,
@@ -372,7 +372,9 @@ def test_a_tuning_that_gains_nothing_keeps_its_record(script):
 # -- GPTQ's script on the ONNX grid ----------------------------------------------------------------
 
 
-def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=(), model=None):
+def _gptq_on_a_small_qwen2(
+    tmp_path, monkeypatch, grid, dense=(), model=None, head_int8=False, expect="gptq"
+):
     """GPTQ's own script on `model` (`_model("qwen2")` when not given) and 32 rows: the model,
     the rows, GPTQ's report."""
     import importlib.util
@@ -423,6 +425,7 @@ def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=(), model=None):
         progress_out=None,
         grid=grid,
         dense=dense,
+        head_int8=head_int8,
     )
     (work / "gptq_core.py").write_bytes(int4_gptq.CORE_FILE.read_bytes())
     path = work / "litetune_gptq.py"
@@ -438,11 +441,29 @@ def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=(), model=None):
         module.main(str(spec), str(result))
     assert done.value.code in (0, None)
     report = json.loads(result.read_text(encoding="utf-8"))
-    assert report["method"] == "gptq", report
+    assert report["method"] == expect, report
     return model_dir, data, work, result, report
 
 
 RENDERING = {"runtime_rendered": False, "tools": None, "call_probe": None, "source": None}
+
+
+@pytest.mark.parametrize("grid", [int4_gptq.LITERT_GRID, int4_gptq.ONNX_GRID])
+def test_a_decoder_no_activation_reaches_is_refused_not_reported_as_gptq(
+    tmp_path, monkeypatch, grid
+):
+    """With every norm and bias at zero, no decoder weight sees a nonzero input: each has a zero
+    Hessian, and each would be rounded to nearest. Saved, that file would be reported as GPTQ
+    with `layers_gptq` 0; the step ends as GPTQ not applying, so the recipe fails."""
+    model = _model("qwen2")
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.dim() == 1:
+                p.zero_()
+    _, _, _, _, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, grid, model=model, expect=int4_gptq.ROUND_TO_NEAREST
+    )
+    assert "no decoder weight" in report["reason"], report
 
 
 def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_path, monkeypatch):
@@ -503,11 +524,13 @@ def test_gptq_on_the_onnx_grid_leaves_a_weight_outside_the_decoder_layers_to_the
 # -- the whole tuning step, on GPTQ's checkpoint -----------------------------------------------
 
 
-def _tune(script, tmp_path, monkeypatch, model_dir, data, gptq_work, gptq_result):
+def _tune(
+    script, tmp_path, monkeypatch, model_dir, data, gptq_work, gptq_result, extra=None, device="cpu"
+):
     import json
 
     # A GPU is not needed to compute it; the step's device check is what refuses without one.
-    monkeypatch.setitem(script, "tuning_device", lambda torch, setting, need: ("cpu", None))
+    monkeypatch.setitem(script, "tuning_device", lambda torch, setting, need: (device, None))
     settings = int4_tune.tuning_spec(None) | {
         "fit_rows": 24,
         "choose_rows": 8,
@@ -529,6 +552,7 @@ def _tune(script, tmp_path, monkeypatch, model_dir, data, gptq_work, gptq_result
         "settings": settings,
         "progress_out": None,
         "target": "litert",
+        **(extra or {}),
     }
     result = tmp_path / "tune.json"
     with pytest.raises(SystemExit):
@@ -580,3 +604,392 @@ def test_a_norm_with_no_key_of_its_own_stops_the_step_before_the_tuning(
     assert told["method"] == "unfinished", told
     assert "model.norm" in told["reason"] and "no key of their own" in told["reason"], told
     assert not out.exists()
+
+
+class _Stop(Exception):
+    pass
+
+
+def test_the_teacher_computes_the_untouched_model_and_the_student_the_files_int8(
+    script, tmp_path, monkeypatch
+):
+    """The student reads the token table and the output projection as the file stores them
+    (int8 per channel); the teacher, the same shared modules, must still compute the checkpoint
+    itself: its logits are the untouched model's, and the student's are not."""
+    model_dir, data, work, result, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.LITERT_GRID, head_int8=True
+    )
+    assert report["head"]["method"] == int4_gptq.HEAD_INT8_METHOD
+    untouched = transformers.AutoModelForCausalLM.from_pretrained(
+        str(model_dir), dtype=torch.float32
+    ).eval()
+    seen = {}
+
+    def tune_int4(torch_, np_, core, model, rows, *args, **kwargs):
+        row = rows("fit")[0]
+        inputs = {k: row[k] for k in ("input_ids", "attention_mask")}
+        head = model.get_output_embeddings()
+        heard, raw = [], []
+        # The projection's input before any hook of the step's, and its output.
+        head.register_forward_pre_hook(lambda m, a: raw.append(a[0]), prepend=True)
+        head.register_forward_hook(lambda m, a, out: heard.append((raw[-1], out, m.weight)))
+        with torch.no_grad():
+            script["set_mode"](False)
+            seen["teacher"] = model(**inputs, use_cache=False).logits
+            script["set_mode"](True)
+            seen["student"] = model(**inputs, use_cache=False).logits
+            script["set_mode"](False)
+            seen["untouched"] = untouched(**inputs, use_cache=False).logits
+        seen["heard"] = heard
+        raise _Stop
+
+    monkeypatch.setitem(script, "tune_int4", tune_int4)
+    with pytest.raises(_Stop):
+        _tune(script, tmp_path, monkeypatch, model_dir, data, work, result)
+    assert torch.equal(seen["teacher"], seen["untouched"])
+    assert not torch.allclose(seen["student"], seen["untouched"])
+    # The student's projection is the file's: its int8 rows, on an int8 input, as LiteRT-LM's
+    # CPU computes a compute_precision INTEGER fully connected.
+    float_w = untouched.get_output_embeddings().weight.detach()
+    w8 = script["int8_rows"](torch, float_w)
+    (t_in, t_out, t_w), (s_in, s_out, s_w) = seen["heard"]
+    assert torch.equal(t_w, float_w) and torch.equal(s_w, w8)
+    assert torch.equal(t_out, torch.nn.functional.linear(t_in, float_w))
+    expected = torch.nn.functional.linear(script["int8_input"](torch, s_in.float()), w8)
+    assert torch.allclose(s_out, expected, rtol=0, atol=1e-6)
+    assert not torch.allclose(s_out, torch.nn.functional.linear(s_in, w8), rtol=0, atol=1e-6)
+
+
+def test_int8_rows_are_the_quantizers_symmetric_per_channel_rounding(script):
+    """`int8_rows` is litert-quantizer's int8 per channel read back: one scale a row of
+    max(max|w|, 1e-9) / 127, integers rounded to nearest within -128..127."""
+    w = torch.tensor([[0.5, -1.27, 0.01], [3e-12, -1e-12, 0.0], [0.0, 0.0, 0.0]])
+    got = script["int8_rows"](torch, w)
+    s0 = 1.27 / 127
+    assert torch.allclose(got[0], torch.round(w[0] / s0) * s0, rtol=0, atol=1e-7)
+    # Below the 1e-9 floor every value rounds to 0, as the quantizer stores it.
+    assert torch.equal(got[1], torch.zeros(3)) and torch.equal(got[2], torch.zeros(3))
+
+
+def _accelerator():
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return None
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            _accelerator() or "gpu",
+            marks=pytest.mark.skipif(_accelerator() is None, reason="no CUDA or MPS device"),
+        ),
+    ],
+)
+def test_a_media_rows_text_is_read_by_the_files_table_for_the_student_and_the_float_for_the_teacher(
+    script, tmp_path, monkeypatch, device
+):
+    """A row with a picture or a clip reaches the language model as `inputs_embeds`. Its text
+    positions must be embedded by the table each side reads -- the float one for the teacher,
+    the file's int8 one for the student -- and its media positions stay as the tower made them.
+    On a GPU too, where the tables stay on the CPU and their output is moved to the GPU, while
+    the row's embeddings were made on the CPU."""
+    model_dir, data, work, result, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.LITERT_GRID, head_int8=True
+    )
+    real_tune = script["tune_int4"]
+    media_id, seen = 95, {}
+
+    def tune_int4(torch_, np_, core, model, rows, *args, **kwargs):
+        script["set_mode"](False)
+        text = rows("fit")[0]
+        ids = text["input_ids"].clone()
+        ids[0, 1:3] = media_id
+        with torch.no_grad():
+            embeds = model.get_input_embeddings()(ids).clone()
+        seen["media"] = torch.randn(1, 2, embeds.shape[-1])
+        embeds[0, 1:3] = seen["media"]
+        row = {"ids": ids[0].tolist(), "embeds": embeds}
+        media = script["media_row"](torch, model, row, media_id)
+        calls = []
+
+        def hook(module, args_, kwargs_):
+            calls.append(kwargs_["inputs_embeds"].detach().cpu().clone())
+            if len(calls) == 2:
+                raise _Stop
+
+        model.register_forward_pre_hook(hook, with_kwargs=True)
+        seen["ids"], seen["calls"] = ids, calls
+        script["set_mode"](False)
+        seen["float"] = model.get_input_embeddings().weight.detach().cpu().clone()
+        script["set_mode"](True)
+        seen["file"] = model.get_input_embeddings().weight.detach().cpu().clone()
+        script["set_mode"](False)
+        return real_tune(torch_, np_, core, model, lambda part: [media], *args, **kwargs)
+
+    monkeypatch.setitem(script, "tune_int4", tune_int4)
+    with pytest.raises(_Stop):
+        _tune(script, tmp_path, monkeypatch, model_dir, data, work, result, device=device)
+    teacher, student = seen["calls"]
+    ids = seen["ids"][0]
+    text = ids != media_id
+    assert not torch.equal(seen["float"], seen["file"])
+    assert torch.equal(teacher[0][text], seen["float"][ids[text]])
+    assert torch.equal(student[0][text], seen["file"][ids[text]])
+    for side in (teacher, student):
+        assert torch.equal(side[0, 1:3], seen["media"][0])
+
+
+def test_a_media_row_whose_text_is_not_the_tables_own_is_refused(script):
+    """`media_row` re-embeds the text by the table; a row whose text embeddings were made some
+    other way (a scale, another table) would make the student's text another model's."""
+    table = torch.nn.Embedding(8, 4)
+    model = type("M", (), {"get_input_embeddings": lambda self: table})()
+    ids = [1, 7, 2, 3]
+    with torch.no_grad():
+        embeds = table(torch.tensor([ids])).clone()
+    embeds[0, 1] = 0.0
+    assert set(script["media_row"](torch, model, {"ids": ids, "embeds": embeds}, 7)) >= {
+        "text_ids",
+        "text_mask",
+    }
+    embeds[0, 0] *= 2.0
+    with pytest.raises(script["NotTuned"]):
+        script["media_row"](torch, model, {"ids": ids, "embeds": embeds}, 7)
+
+
+def _onnx_head8(tmp_path, model_dir, offset=0.01):
+    """What `int4_onnx.head8` hands the tuning: the exporter's 8-bit projection read back (here
+    the float one moved by `offset`, so that it differs) and its record."""
+    import numpy
+
+    w = transformers.AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=torch.float32)
+    values = w.get_output_embeddings().weight.detach().numpy() + offset
+    path = tmp_path / "head8.npy"
+    numpy.save(path, values.astype(numpy.float32))
+    head8 = {"digest": "d" * 64, "stored": "8-bit blocks of 32", "table_reads_head": False}
+    return {"head8": head8, "head8_values": str(path)}, torch.from_numpy(values)
+
+
+def test_an_onnx_student_reads_the_exporters_8_bit_head_and_the_teacher_the_float_one(
+    script, tmp_path, monkeypatch
+):
+    model_dir, data, work, result, _ = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.ONNX_GRID
+    )
+    extra, values = _onnx_head8(tmp_path, model_dir)
+    float_w = (
+        transformers.AutoModelForCausalLM.from_pretrained(str(model_dir), dtype=torch.float32)
+        .get_output_embeddings()
+        .weight.detach()
+    )
+    seen = {}
+
+    def tune_int4(torch_, np_, core, model, rows, *args, **kwargs):
+        row = rows("fit")[0]
+        inputs = {k: row[k] for k in ("input_ids", "attention_mask")}
+        head, raw, heard = model.get_output_embeddings(), [], []
+        head.register_forward_pre_hook(lambda m, a: raw.append(a[0]), prepend=True)
+        head.register_forward_hook(lambda m, a, out: heard.append((raw[-1], out, m.weight)))
+        with torch.no_grad():
+            for student in (False, True):
+                script["set_mode"](student)
+                model(**inputs, use_cache=False)
+        script["set_mode"](False)
+        seen["heard"], seen["record"] = heard, args[-1]
+        raise _Stop
+
+    monkeypatch.setitem(script, "tune_int4", tune_int4)
+    with pytest.raises(_Stop):
+        _tune(
+            script, tmp_path, monkeypatch, model_dir, data, work, result, extra | {"target": "onnx"}
+        )
+    (t_in, t_out, t_w), (s_in, s_out, s_w) = seen["heard"]
+    assert torch.equal(t_w, float_w) and torch.equal(s_w, values)
+    assert torch.equal(t_out, torch.nn.functional.linear(t_in, float_w))
+    blocks = script["int8_blocks"](torch, s_in.float(), 32)
+    assert torch.allclose(s_out, torch.nn.functional.linear(blocks, values), rtol=0, atol=1e-6)
+    assert seen["record"]["student_head"] == {"stored": "8-bit blocks of 32", "digest": "d" * 64}
+
+
+def test_blocks_8bit_rows_are_what_mobius_embedding_graph_stores(script):
+    """`blocks_8bit_rows` reads a table back as `onnx_mobius`'s quantize step stores it
+    (`blocks_8bit`, which `gather_8bit` writes): the same codes and scales, a block of zeros as
+    zeros."""
+    from litetune import onnx_mobius
+
+    quantize: dict[str, Any] = {"__name__": "onnx_quantize"}
+    exec(compile(onnx_mobius.QUANTIZE_SOURCE, "onnx_quantize.py", "exec"), quantize)  # noqa: S102
+    rng = np.random.default_rng(0)
+    w = rng.normal(size=(6, 64)).astype(np.float32)
+    w[2, :32] = 0.0
+    codes, scales = quantize["blocks_8bit"](w, 32)
+    stored = (codes.astype(np.float32).reshape(6, 2, 32) - 128) * scales[..., None]
+    got = script["blocks_8bit_rows"](torch, torch.from_numpy(w))
+    assert torch.equal(got, torch.from_numpy(stored.reshape(6, 64)))
+    assert torch.equal(got[2, :32], torch.zeros(32))
+
+
+def test_a_gemma4s_per_layer_table_is_named_among_what_the_student_computes_in_float(script):
+    "mobius stores Gemma 4's per-layer table at 8 bits; the student computes it in float."
+    model = _gemma4_text()
+    names = script["per_layer_tables"](model)
+    assert names and all(n.endswith("embed_tokens_per_layer") for n in names)
+    assert script["per_layer_tables"](_model("qwen2")) == []
+
+
+@pytest.mark.parametrize("reads_head", [True, False, "blocks"])
+def test_an_onnx_students_tied_table_is_the_heads_8_bits_only_where_the_table_reads_them(
+    script, tmp_path, monkeypatch, reads_head
+):
+    torch.manual_seed(0)
+    tied = _model("qwen2")
+    tied.config.tie_word_embeddings = True
+    tied.lm_head.weight = tied.model.embed_tokens.weight
+    model_dir, data, work, result, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.ONNX_GRID, model=tied
+    )
+    assert (report.get("head") or {}).get("tied"), report.get("head")
+    extra, values = _onnx_head8(tmp_path, model_dir)
+    extra["head8"]["table_reads_head"] = reads_head is True
+    if reads_head == "blocks":
+        # mobius: the table stored apart from the projection, at 8 bits in blocks of 32.
+        extra["head8"]["table"] = "8 bits in blocks of 32, symmetric"
+    seen = {}
+
+    def tune_int4(torch_, np_, core, model, rows, *args, **kwargs):
+        table = model.get_input_embeddings()
+        script["set_mode"](False)
+        seen["teacher"] = table.weight.detach().cpu().clone()
+        script["set_mode"](True)
+        seen["student"] = table.weight.detach().cpu().clone()
+        script["set_mode"](False)
+        seen["record"] = args[-1]
+        raise _Stop
+
+    monkeypatch.setitem(script, "tune_int4", tune_int4)
+    with pytest.raises(_Stop):
+        _tune(
+            script, tmp_path, monkeypatch, model_dir, data, work, result, extra | {"target": "onnx"}
+        )
+    record = seen["record"]
+    if reads_head == "blocks":
+        blocks = script["blocks_8bit_rows"](torch, seen["teacher"])
+        assert torch.equal(seen["student"], blocks) and not torch.equal(blocks, seen["teacher"])
+        assert record["student_table"].startswith("8 bits in blocks of 32, symmetric")
+        assert "model.embed_tokens" not in record["student_in_float"]
+    elif reads_head:
+        assert torch.equal(seen["student"], values.to(seen["student"].dtype))
+        assert record["student_table"] == "the output projection's 8 bits, which it reads"
+        assert "model.embed_tokens" not in record["student_in_float"]
+    else:
+        assert torch.equal(seen["student"], seen["teacher"])
+        assert "student_table" not in record
+        assert "model.embed_tokens" in record["student_in_float"]
+
+
+def test_an_onnx_tuning_without_the_exporters_head_is_not_tuned(script, tmp_path, monkeypatch):
+    model_dir, data, work, result, _ = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.ONNX_GRID
+    )
+    told, _ = _tune(
+        script, tmp_path, monkeypatch, model_dir, data, work, result, {"target": "onnx"}
+    )
+    assert told["method"] == "not_tuned", told
+    assert "8-bit output projection was not given" in told["reason"]
+
+
+def test_the_int8_check_reads_a_bfloat16_checkpoint_in_rows(tmp_path: Any) -> None:
+    """numpy has no bfloat16, the dtype most Gemma 4 family checkpoints are saved in: `Rows` reads
+    such a weight through torch, each row the float32 torch gives, and the check passes on it."""
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    weight = torch.randn(7, 64).to(torch.bfloat16)
+    path = tmp_path / "m.safetensors"
+    safetensors_torch.save_file({"model.embed_tokens.weight": weight}, str(path))
+    source = int4_gptq.COMPARE_SCRIPT
+    space: dict = {"__name__": "_compare_under_test", "__file__": str(int4_gptq.CORE_FILE)}
+    exec(source[: source.index("\ndef main(")], space)  # noqa: S102
+    rows = space["Rows"](path, "model.embed_tokens.weight", (7, 64))
+    read = rows.read(2, 5)
+    assert read.dtype == np.float32
+    assert np.array_equal(read, weight[2:5].float().numpy())
+    full = weight.float().numpy()
+    scales = (np.maximum(np.abs(full).max(axis=1), 1e-9) / 127.0).astype(np.float32)
+    codes = np.clip(np.rint(full / scales[:, None]), -128, 127).astype(np.int8)
+    assert space["per_channel_check_rows"](codes, scales, rows, step=3)["equal"]
+
+
+def test_the_read_back_digests_each_saved_float_weight_as_the_whole_file_read_did(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """After saving, each 2-D float tensor of the file is digested a block of rows at a time
+    (`saved_digests`), not the whole file read back beside the model: the same keys and the same
+    digests as reading it whole, the integer and 1-D tensors left out as before."""
+    numpy_st = pytest.importorskip("safetensors.numpy")
+    rng = np.random.default_rng(3)
+    tensors = {
+        "a.weight": rng.normal(size=(37, 24)).astype(np.float32),
+        "b.weight": rng.normal(size=(5, 8)).astype(np.float16),
+        "c.bias": rng.normal(size=(24,)).astype(np.float32),
+        "d.codes": rng.integers(0, 15, size=(6, 4)).astype(np.uint8),
+    }
+    path = tmp_path / "model.safetensors"
+    numpy_st.save_file(tensors, str(path))
+    script = int4_gptq.gptq_script()
+    (tmp_path / "gptq_core.py").write_bytes(int4_gptq.CORE_FILE.read_bytes())
+    monkeypatch.delitem(sys.modules, "gptq_core", raising=False)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    space: dict = {"__name__": "gptq_under_test", "__file__": str(tmp_path / "gptq.py")}
+    exec(compile(script[: script.index("\ndef main(")], "gptq_script.py", "exec"), space)  # noqa: S102
+    space["DIGEST_VALUES"] = 50  # two rows of a.weight a block: 19 blocks, the last one row
+    whole = [
+        (key, space["digest"](value))
+        for key, value in numpy_st.load_file(str(path)).items()
+        if value.ndim == 2 and value.dtype.kind == "f"
+    ]
+    assert sorted(space["saved_digests"](path)) == sorted(whole)
+    assert {key for key, _ in whole} == {"a.weight", "b.weight"}
+
+
+def test_gptq_replays_each_layer_though_it_keeps_no_later_layers_input(tmp_path, monkeypatch):
+    """The capture keeps layer 0's inputs and layer 1's first, for the replay check, and no other
+    layer input: each later one is given the quantised previous layer's output instead. The step
+    still takes the replay path; a capture that fails falls back to the slower general path. Three
+    layers, so a layer past the second, whose captured input is not kept, is replayed too."""
+    _, _, _, _, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.LITERT_GRID, model=_model("qwen2", layers=3)
+    )
+    assert len([k for k in report["on_grid"] if ".layers.2." in k]) == 7, report["on_grid"]
+    assert not report["layers_rounded"], report["layers_rounded"]
+    assert report["hessians"].startswith("each layer replayed"), report["hessians"]
+
+
+def test_gptq_replayed_layer_by_layer_quantises_as_the_whole_model_run_does(tmp_path, monkeypatch):
+    """Each layer replayed on the quantised previous layer's output sees what the whole model,
+    run with its earlier layers quantised, gives that layer (the general path): the same weights
+    and the same error, on three layers, so the third's input, not kept from the capture, is the
+    second's quantised output and not a stale one."""
+    load_file = pytest.importorskip("safetensors.torch").load_file
+    model = _model("qwen2", layers=3)
+    _, _, replay_work, _, replayed = _gptq_on_a_small_qwen2(
+        tmp_path / "replay", monkeypatch, int4_gptq.LITERT_GRID, model=model
+    )
+    assert replayed["hessians"].startswith("each layer replayed")
+    with monkeypatch.context() as m:
+        # The replay check fails, so the step takes the general path.
+        m.setattr(torch, "allclose", lambda *a, **k: False)
+        _, _, general_work, _, general = _gptq_on_a_small_qwen2(
+            tmp_path / "general", monkeypatch, int4_gptq.LITERT_GRID, model=model
+        )
+    assert not general["hessians"].startswith("each layer replayed")
+    assert replayed["on_grid"] == general["on_grid"]
+    a = load_file(str(next((replay_work / "checkpoint").glob("*.safetensors"))))
+    b = load_file(str(next((general_work / "checkpoint").glob("*.safetensors"))))
+    for key in replayed["on_grid"]:
+        assert torch.allclose(a[key], b[key], rtol=0, atol=1e-6), key
+    assert replayed["weighted_error"]["gptq"] == pytest.approx(
+        general["weighted_error"]["gptq"], rel=1e-5
+    )

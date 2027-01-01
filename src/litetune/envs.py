@@ -4239,6 +4239,14 @@ TRAIN_VISION = StageEnv(
     ),
 )
 
+# What builds the general-text rows GPTQ calibrates on by default (`general_text`): pyarrow reads
+# wikitext's parquet, which no export environment can, and huggingface-hub fetches both files at
+# their pinned revisions. Both pins are VLA's, whose wheels the table has on record.
+CALIBRATION_TEXT = StageEnv(
+    name="calibration-text",
+    requirements=("pyarrow==27.0.0", "huggingface-hub==2.8.0"),
+)
+
 # TRAIN_VISION, plus the decoder the checkpoint's own video processor reads a clip with: the
 # environment `prepare` turns a row's video into frames in (`llm_video.FRAMES_SCRIPT`). Its own,
 # so that TRAIN_VISION stays the environment its measured picture runs trained in.

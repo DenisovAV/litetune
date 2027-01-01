@@ -297,7 +297,8 @@ def int4_rules(tuned: bool) -> list[dict[str, Any]]:
     and after them the output projection (`HEAD_SCOPE`) at that same int8, whose min-max
     rounding gives back weights already on its grid (`head_grid` in the script). litert-quantizer
     takes the last rule whose scope matches an op (`recipe_manager.py:166-183`)."""
-    rules = recipes.readback_definition(_EMB8_RECIPE) or []
+    # The language model's head rule is left out: Whisper scopes its own (`HEAD_SCOPE`).
+    rules = recipes.without_head_rule(recipes.readback_definition(_EMB8_RECIPE))
     fc = [r for r in rules if r.get("operation") == "FULLY_CONNECTED"]
     table = [r for r in rules if r.get("operation") == "EMBEDDING_LOOKUP"]
     if len(fc) != 1 or len(table) != 1:

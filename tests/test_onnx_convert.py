@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 from conftest import buildable_here, mark_provisioned
 
-from litetune import cli, envs, onnx_convert, onnx_templates
+from litetune import cli, envs, int4_onnx, onnx_convert, onnx_templates
 from litetune.checks import Outcome
 from litetune.onnx_convert import (
     BUILDER_MODULE,
@@ -140,6 +140,9 @@ class FakeRun:
     graph_names_answer: Any = None
     quantize_specs: list[dict[str, Any]] = field(default_factory=list)
     media_specs: list[dict[str, Any]] = field(default_factory=list)
+    # `int4_onnx.head8`'s answer (None: a digest and the values written) and the specs it got.
+    head8_answer: Any = None
+    head8_specs: list[dict[str, Any]] = field(default_factory=list)
 
     def __call__(
         self, args, timeout: int = 3600, env=None, **kwargs
@@ -170,6 +173,13 @@ class FakeRun:
             self.media_specs.append(spec)
             got = self.media_answer or MEDIA_OK
             Path(spec["answer"]).write_text(json.dumps(got), encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[0] == "python" and Path(args[1]).name == int4_onnx.HEAD8_SCRIPT_NAME:
+            spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+            self.head8_specs.append(spec)
+            Path(spec["values"]).write_bytes(b"head8 values")
+            got = self.head8_answer or {"digest": HEAD8_DIGEST, "shape": [8, 4]}
+            Path(args[3]).write_text(json.dumps(got), encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, "", "")
         raise AssertionError(args)
 
@@ -389,6 +399,8 @@ def quantized_answer(bits: int) -> dict[str, Any]:
         },
     }
 
+
+HEAD8_DIGEST = "8" * 64
 
 MEDIA_OK = {
     "ok": True,

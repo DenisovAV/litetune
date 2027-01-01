@@ -1364,7 +1364,8 @@ def _through_builder(
 
     For a block-32 int4 recipe the weights are GPTQ's (`_builder_gptq`), read back by the
     readback rules and checked in the bundle, as `convert` does for a checkpoint of its own.
-    Weights rounded to nearest instead are said in `limitations`, as `convert` says them.
+    Where GPTQ gives none, or the readback is refused, the base fails: no base rounded to
+    nearest in its place, as `convert` exports none.
     """
     out_dir = request.output_dir / request.recipe
     stem = _stem(base_model, request, ".merged-legacy")
@@ -1397,31 +1398,17 @@ def _through_builder(
         )
         return None
 
-    def rounded(record: dict[str, Any], exported: _Exported | None, reason: str | None):
-        if exported is not None:
-            limitations.append(int4_gptq.rounded_limitation(reason or "no reason given"))
-        if exported is None:
-            # Nothing was exported: how its weights were to be made goes with the check
-            # that says why, the last one `_run_base_script` added.
-            if checks.checks:
-                last = checks.checks[-1]
-                observed = dict(last.observed or {}) | {"int4": record}
-                checks.checks[-1] = replace(last, observed=observed)
-            return None
-        # The export check that passed carries the caveat: a rounded base is no plain ✓.
-        for i in range(len(checks.checks) - 1, -1, -1):
-            check = checks.checks[i]
-            if check.name == EXPORT_CHECK and check.outcome is Outcome.PASSED:
-                checks.checks[i] = replace(check, caveat=int4_gptq.rounded_caveat(reason))
-                break
-        return replace(exported, int4=record)
-
     try:
         if not weights.gptq:
-            exported = _run_base_script(
-                request, rules, base_model, revision, local, artifact, checks
+            # As `convert` does: no base rounded to nearest in GPTQ's place.
+            checks.add(
+                Check.failed(
+                    EXPORT_CHECK,
+                    int4_gptq.not_gptq_detail(weights.reason or "no reason given"),
+                    observed={"int4": weights.as_dict()},
+                )
             )
-            return rounded(weights.as_dict(), exported, weights.reason)
+            return None
         assert weights.checkpoint is not None
         attempt = CheckSet(name=checks.name)
         exported = _run_base_script(
@@ -1452,19 +1439,18 @@ def _through_builder(
                     observed = dict(check.observed or {}) | {"int4": weights.as_dict()}
                     checks.add(replace(check, observed=observed))
                 return None
-            # The readback refused (a weight off the grid, an op GPTQ did not reach): the
-            # recipe rounded to nearest, with the converter's own words for why, which the
-            # failed check carries (`BASE_REFUSED_MARKER`).
-            fallback = int4_gptq.rounded(
-                f"the export of GPTQ's weights failed ({failed.detail}), so the base was "
-                "exported again rounded to nearest",
-                weights.calibration,
+            # The readback refused (a weight off the grid, an op GPTQ did not reach): failed,
+            # with the converter's own words for why, and not exported again rounded to nearest.
+            checks.add(
+                replace(
+                    failed,
+                    detail=int4_gptq.not_gptq_detail(
+                        f"the export of GPTQ's weights failed ({failed.detail})"
+                    ),
+                    observed=dict(failed.observed or {}) | {"int4": weights.as_dict()},
+                )
             )
-            exported = _run_base_script(
-                request, rules, base_model, revision, local, artifact, checks
-            )
-            record = fallback.as_dict() | {"gptq_attempt": weights.as_dict()}
-            return rounded(record, exported, fallback.reason)
+            return None
         held = int4_gptq.check_bundle(
             request.env,
             artifact,
@@ -1741,6 +1727,7 @@ def _through_export_hf(
             "gptq": True,
             "calibration_data": request.calibration_data,
             "self_calibration": True,
+            "general_calibration": False,
             "gptq_timeout_s": request.gptq_timeout_s,
         }
         if local is None or models.hub_snapshot(local) is not None:

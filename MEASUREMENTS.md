@@ -2897,6 +2897,33 @@ On the same banking77 bundles, the gemma-3-270m-it pair elsewhere:
   median of three fresh processes, every model: load, prefill and decode within 4% of each other
   for the two, peak RSS 4 to 12 MiB lower with the int4 table.
 
+## int4 with an int8 table and head
+
+`int4` is `dynamic_wi4b32_emb8_afp32` again from the release after 0.13.3: every fully connected
+weight int4 in blocks of 32 by GPTQ, the embedding table and the output projection int8 per
+channel, a base model calibrated on general text ([int4 by GPTQ](docs/formats.md#int4-by-gptq)).
+LiquidAI/LFM2.5-350M as released, every file built and measured on one Linux host (4 vCPU Intel
+Xeon @ 2.00GHz, a Tesla T4 for the tuning), 2027-01-01, LiteRT-LM 0.21.0 and onnxruntime on the
+CPU. Emotion: 1,000 rows of `dair-ai/emotion`, `verify --scorer exact-text`, the share of rows a
+file answers as the float model in Transformers does, the answers compared as `verify`'s rows
+file compares them (`same_answer`), with its 95% interval; the float model answers `surprise` to
+918 of the 1,000. Text: the second half of each of 300 wikitext-2-raw test paragraphs given the
+first, nats per token against fp32 (6.4884). ARC-Easy: the first 500 test questions
+(`allenai/ai2_arc`), the answer of highest log-likelihood per byte, against fp32 (57.2%); both
+with their paired 95% interval.
+
+| file | emotion: answered as the float model | text NLL, file − fp32 | ARC-Easy | file − fp32 |
+|---|---|---|---|---|
+| `.litertlm` int8 | 96.3% [94.9, 97.3] | **+0.0827** [+0.0675, +0.0980] | 56.2% | -1.0 [-2.8, +0.8] |
+| `.litertlm` int4 | 93.5% [91.8, 94.9] | **+0.2337** [+0.1949, +0.2725] | 57.2% | +0.0 [-2.9, +2.9] |
+| `.litertlm` int4-tuned | 92.6% [90.8, 94.1] | +0.0213 [-0.0114, +0.0540] | 59.2% | +2.0 [-0.9, +4.9] |
+| ONNX `cpu-int4` | 90.3% [88.3, 92.0] | | | |
+| ONNX `cpu-int4-tuned` | 93.8% [92.1, 95.1] | | | |
+
+int8 answered as the float model on 96.3% of emotion rows and int4 on 93.5%, -2.8 points
+[-4.44, -1.30] on the same rows, and int4-tuned on 92.6%, -0.9 points [-1.86, -0.10] from int4. Tuning took the text NLL from +0.234 to a cost that
+does not resolve, and no file's ARC-Easy difference resolves.
+
 ## One table for the embedding and the head
 
 All five models tie their output projection to the embedding table. With
