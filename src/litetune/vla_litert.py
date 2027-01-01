@@ -283,9 +283,13 @@ def off_grid_rule() -> dict[str, Any]:
 FROM_FLAG: Final = int4_gptq.FROM_FLAG
 FROM_TUNE: Final = int4_gptq.FROM_TUNE
 GPTQ_FLOAT_DIR: Final = "_float_gptq"
-# The key a multi-graph script's answer carries while int4 by GPTQ is still running: the recipes
-# not answered yet (`recipes_then_int4`). The host reads such an answer after a timeout.
+# The keys a multi-graph script's answer carries while it is still building (`recipes_then_int4`):
+# the int4 recipes by GPTQ not answered yet, and the other recipes not answered yet. The host reads
+# such an answer after a timeout or a kill (`answer_before_gptq`).
 PENDING_INT4: Final = "pending_int4"
+PENDING_RECIPES: Final = "pending_recipes"
+# The phase of a recipe the script ended before it answered: not the policy's.
+NOT_BUILT_PHASE: Final = "ended"
 
 
 def resolve(recipe: str) -> str:
@@ -1024,41 +1028,56 @@ def unbuilt_int4(
     return int4_record(got, calibration)
 
 
-def answer_before_gptq(path: Path, why: str, recipes: Sequence[str]) -> dict[str, Any] | None:
+def answer_before_gptq(path: Path, said: str, recipes: Sequence[str]) -> dict[str, Any] | None:
     """The answer a multi-graph script left when it did not end normally (a timeout, a crash, a
-    kill), so that what it built is still checked and published as usual. Either the answer it
-    wrote before GPTQ (`recipes_then_int4`): the recipes it built, and each int4 recipe it had
-    not reached answered as GPTQ unfinished for `why`. Or its final answer, renamed into place
-    before the end: taken as it is when it answers every recipe in `recipes`, the
-    names in the script's spec. None otherwise, so the run is as unanswered as before."""
+    kill; `said` is how it ended), so that what it built is still checked and published as usual.
+    Either an answer it wrote while building (`recipes_then_int4`): the recipes it answered, each
+    other recipe it had not answered (`PENDING_RECIPES`) answered as not built, and each int4
+    recipe by GPTQ (`PENDING_INT4`) as GPTQ unfinished. Or its final answer, renamed into place
+    before the end, taken as it is. Either only when it then answers every recipe in `recipes`,
+    the names in the script's spec; None otherwise, so the run is as unanswered as before."""
     try:
         answer = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(answer, dict) or not isinstance(answer.get("recipes"), dict):
         return None
-    if PENDING_INT4 not in answer:
-        built = answer["recipes"]
-        whole = bool(recipes) and all(isinstance(built.get(name), dict) for name in recipes)
-        return answer if whole else None
-    pending = answer.pop(PENDING_INT4)
-    if not isinstance(pending, list) or not pending:
-        return None
-    for name in pending:
-        answer["recipes"][str(name)] = {
+    pending: dict[str, list[str]] = {}
+    for key in (PENDING_RECIPES, PENDING_INT4):
+        if key in answer:
+            names = answer.pop(key)
+            if not isinstance(names, list):
+                return None
+            pending[key] = [str(name) for name in names]
+    built = answer["recipes"]
+    unbuilt = pending.get(PENDING_RECIPES, [])
+    for name in unbuilt:
+        built[name] = {"ok": False, "phase": NOT_BUILT_PHASE, "reason": not_built(said)}
+    # GPTQ runs after every other recipe: with one still unanswered, it had not started.
+    why = not_built(said, before_gptq=True) if unbuilt else gptq_did_not_end(said)
+    for name in pending.get(PENDING_INT4, []):
+        built[name] = {
             "ok": False,
             "phase": "gptq",
             "reason": why,
             "int4_weights": {"method": int4_gptq.GPTQ_UNFINISHED, "reason": why},
         }
-    return answer
+    whole = bool(recipes) and all(isinstance(built.get(name), dict) for name in recipes)
+    return answer if whole else None
+
+
+def not_built(said: str, before_gptq: bool = False) -> str:
+    """Why a recipe is not written when the script ended before it answered it
+    (`answer_before_gptq`)."""
+    return f"not built: the script ended{' before GPTQ started' if before_gptq else ''} ({said})"
 
 
 def gptq_did_not_end(said: str) -> str:
-    """Why int4 is not written when the script ended during GPTQ (`answer_before_gptq`)."""
+    """Why int4 is not written when the script ended during GPTQ, every other recipe answered
+    (`answer_before_gptq`)."""
     return (
         f"GPTQ did not end: {said}. The other recipes were built before GPTQ started and are "
-        "written as usual"
+        "checked as usual"
     )
 
 
@@ -2315,6 +2334,7 @@ __all__ = [
     "unbuilt_int4",
     "answer_before_gptq",
     "gptq_did_not_end",
+    "not_built",
 ]
 
 
@@ -4423,9 +4443,10 @@ def graphs_gptq_record(started, frames, account, report, grid, extra=None):
             "seconds": time.time() - started, **report, **(extra or {})}
 
 
-# The key of an answer written before GPTQ, the int4 recipes still to come (the host's
-# vla_litert.PENDING_INT4).
+# The keys of an answer written while the recipes are built: the int4 recipes by GPTQ and the
+# other recipes still to come (the host's vla_litert.PENDING_INT4 and PENDING_RECIPES).
 PENDING_INT4 = "pending_int4"
+PENDING_RECIPES = "pending_recipes"
 
 
 def write_answer(spec, answer):
@@ -4447,10 +4468,11 @@ def gptq_will_run(spec):
 
 
 def recipes_then_int4(spec, answer, one, make_gptq):
-    """Every recipe but int4 by GPTQ first, then the answer written with int4's names under
-    `PENDING_INT4`, then GPTQ and int4. A run that ends during GPTQ leaves the other recipes
-    answered for the host to publish. `one(entry, gptq)` builds one recipe;
-    `make_gptq()` runs GPTQ. No file is made for an int4 GPTQ did not finish."""
+    """Every recipe but int4 by GPTQ first, the answer written after each with the recipes still
+    to come under `PENDING_RECIPES` and int4's names under `PENDING_INT4`, then GPTQ and int4. A
+    run that ends during a recipe or during GPTQ leaves the recipes answered before it for the
+    host to publish. `one(entry, gptq)` builds one recipe; `make_gptq()` runs GPTQ. No file is
+    made for an int4 GPTQ did not finish."""
     import gc
 
     def run(entry, gptq):
@@ -4464,12 +4486,19 @@ def recipes_then_int4(spec, answer, one, make_gptq):
             gc.collect()
 
     later = [e for e in spec["recipes"] if e.get("gptq")]
-    for entry in spec["recipes"]:
-        if not entry.get("gptq"):
-            answer["recipes"][entry["name"]] = run(entry, None)
+    first = [e for e in spec["recipes"] if not e.get("gptq")]
+    if later:
+        answer[PENDING_INT4] = [e["name"] for e in later]
+    for i, entry in enumerate(first):
+        answer["recipes"][entry["name"]] = run(entry, None)
+        rest = [e["name"] for e in first[i + 1:]]
+        if rest:
+            answer[PENDING_RECIPES] = rest
+        else:
+            answer.pop(PENDING_RECIPES, None)
+        write_answer(spec, answer)
     if not later:
         return answer
-    answer[PENDING_INT4] = [e["name"] for e in later]
     write_answer(spec, answer)
     gptq = None
     if gptq_will_run(spec):

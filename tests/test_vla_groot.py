@@ -281,6 +281,9 @@ class FakeGrootRun:
     # How the script ends during GPTQ, if it does: "timeout", "crashed", or "before" it wrote an
     # answer (`_ended`).
     ends: str | None = None
+    # The recipe the script is killed while building ("gptq" for GPTQ itself), run through the
+    # script's own `recipes_then_int4` (`_killed`); None for none.
+    kill_in: str | None = None
     signatures: dict[str, Any] = field(default_factory=lambda: json.loads(json.dumps(SIGNATURES)))
 
     def __call__(self, args, timeout: int = 3600, env=None, **kwargs):
@@ -289,6 +292,8 @@ class FakeGrootRun:
         assert Path(args[1]).read_text(encoding="utf-8") == GROOT_EXPORT_SCRIPT
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         self.calls[-1]["spec"] = spec
+        if self.kill_in is not None:
+            return self._killed(args, spec)
         for entry in spec["recipes"]:
             out = Path(entry["out_dir"])
             out.mkdir(parents=True, exist_ok=True)
@@ -299,6 +304,36 @@ class FakeGrootRun:
             return self._ended(args, timeout, spec, answer)
         Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
+
+    def _killed(self, args, spec: dict[str, Any]):
+        """The script killed while it builds `kill_in`: its own `recipes_then_int4` over the
+        recipes, each writing its four graphs, the killed one writing them all before the kill,
+        so that only what the script answered can tell what was built."""
+        ns: dict[str, Any] = {"__name__": "killed_script"}
+        exec(compile(GROOT_EXPORT_SCRIPT, "export_script", "exec"), ns)  # noqa: S102
+        answer = self._answer(spec)
+        built = answer.pop("recipes")
+        answer["recipes"] = {}
+
+        def one(entry, gptq):
+            out = Path(entry["out_dir"])
+            out.mkdir(parents=True, exist_ok=True)
+            for g in GRAPHS:
+                (out / GRAPH_FILES[g]).write_bytes(f"TFL3 {g} {entry['name']}".encode())
+            if entry["name"] == self.kill_in:
+                raise KeyboardInterrupt  # the process ends here; the host reads what is on disk
+            return built[entry["name"]]
+
+        def make_gptq():
+            if self.kill_in == "gptq":
+                raise KeyboardInterrupt
+            return {"method": "gptq", "grid": {}}
+
+        try:
+            ns["write_answer"](spec, ns["recipes_then_int4"](spec, answer, one, make_gptq))
+        except KeyboardInterrupt:
+            return subprocess.CompletedProcess(args, -9, "", "")
+        raise AssertionError(f"nothing was killed in {self.kill_in}")
 
     def _ended(self, args, timeout, spec: dict[str, Any], answer: dict[str, Any]):
         """The script ending during GPTQ (`ends`): the answer it wrote before GPTQ, with int4
@@ -2127,3 +2162,41 @@ def test_a_script_that_ends_before_any_answer_publishes_nothing(tmp_path, run):
     result = export(tmp_path, recipes=("fp16", "int4"))
     assert checks(result)["vla litert export"] == "could_not_check"
     assert not (tmp_path / "out" / "fp16").exists()
+
+
+@pytest.mark.parametrize(("killed_in", "before"), [("fp16", ["fp32"]), ("int8", ["fp32", "fp16"])])
+def test_a_script_killed_during_a_recipe_publishes_only_the_recipes_answered_before_it(
+    tmp_path, run, killed_in, before
+):
+    # The killed recipe wrote every graph before the kill: only the answer says what was built.
+    run.kill_in = killed_in
+    names = ("fp32", "fp16", "int8", "int4")
+    result = export(tmp_path, recipes=names)
+    said = checks(result)
+    assert said["vla litert export"] == "passed"
+    for name in names:
+        published = said.get(f"vla litert publish {name}") == "passed"
+        assert published is (name in before), name
+        assert (tmp_path / "out" / name).is_dir() is (name in before), name
+    for name in ("fp16", "int8"):
+        if name not in before:
+            assert said[f"vla litert build {name}"] == "could_not_check"
+            assert "not built: the script ended" in detail(result, f"vla litert build {name}")
+    assert said["vla litert int4 weights int4"] == "could_not_check"
+    why = detail(result, "vla litert int4 weights int4")
+    assert "before GPTQ started" in why and "GPTQ did not end" not in why
+    (int4,) = [e for e in result.exports if e.recipe == "int4"]
+    assert int4.int4 is not None and int4.int4["method"] == "gptq_unfinished"
+
+
+def test_a_script_killed_during_gptq_publishes_every_other_recipe_as_before(tmp_path, run):
+    run.kill_in = "gptq"
+    names = ("fp32", "fp16", "int8", "int4")
+    result = export(tmp_path, recipes=names)
+    said = checks(result)
+    for name in ("fp32", "fp16", "int8"):
+        assert said[f"vla litert publish {name}"] == "passed"
+        assert (tmp_path / "out" / name).is_dir()
+    assert not (tmp_path / "out" / "int4").exists()
+    assert said["vla litert int4 weights int4"] == "could_not_check"
+    assert "GPTQ did not end" in detail(result, "vla litert int4 weights int4")

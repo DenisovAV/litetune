@@ -1145,12 +1145,11 @@ def _run_script(
         _add(result.checks, events, Check.unchecked(EXPORT_CHECK, detail))
 
     def ended(detail: str) -> dict[str, Any] | None:
-        # A script that ended during GPTQ leaves the answer it wrote before it: the other
-        # recipes are kept, int4 is GPTQ unfinished. One that ended after its final answer was
-        # in place leaves that answer (`vl.answer_before_gptq`). Either is checked as usual.
-        kept = vl.answer_before_gptq(
-            staging.answer, vl.gptq_did_not_end(detail), [e["name"] for e in spec["recipes"]]
-        )
+        # A script that ended during a recipe or during GPTQ leaves the answer it wrote after
+        # its last recipe: the recipes answered are kept, the others not built, int4 GPTQ
+        # unfinished. One that ended after its final answer was in place leaves that answer
+        # (`vl.answer_before_gptq`). Either is checked as usual.
+        kept = vl.answer_before_gptq(staging.answer, detail, [e["name"] for e in spec["recipes"]])
         if kept is None:
             unchecked(detail)
         else:

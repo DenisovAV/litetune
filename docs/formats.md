@@ -1823,9 +1823,10 @@ rule writes: blocks of 32, or one scale a row where 32 does not divide its input
 block of 32 would have a float16 scale of zero. The three graphs are exported again from those
 weights and quantized with the readback rules, the embed graph from its float file, and the
 check above holds the four files together. The run's other recipes are built before GPTQ
-starts: a run that ends during GPTQ, at `--timeout-s` or by a crash, writes them, and `int4` is
-not written, its check saying why. A run that ends so after its whole answer is written is
-checked and written as one that exits normally.
+starts, and its answer is written after each: a run that ends during one of them or during GPTQ,
+at `--timeout-s` or by a crash, writes the recipes it finished, and the recipe it was building,
+those after it and `int4` are not written, each check saying why. A run that ends so after its
+whole answer is written is checked and written as one that exits normally.
 
 `convert onnx --recipe int4` runs the same GPTQ over its own graphs, on the split `tune`
 recorded or, for a Hub policy, prepare's default split of the dataset its `train_config.json`
