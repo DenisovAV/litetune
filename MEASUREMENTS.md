@@ -3500,7 +3500,7 @@ passed; no `--max-conversion-cost` was set, so the cost gate was not applied.
 
 `google/gemma-3-270m-it` at `ac82b4e8`, trained to answer a question about a
 text with one of a fixed list of options and scored the way flutter_edge_ai's
-proposed `createDecider` is to use it: every option's log-probability through
+`createDecider` scores it: every option's log-probability through
 the runtime, with no generation ([docs/tasks.md](docs/tasks.md#decisions-a-model-that-chooses-among-options)). Four
 tasks, each one question over its own options. Every row of each dataset was
 used, split by `prepare` (seed 0) into the sizes of the dataset's own splits:

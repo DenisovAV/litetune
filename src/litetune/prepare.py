@@ -5403,6 +5403,10 @@ def _prepare(
     # as written, in whatever format it is in.
     if wire is None and any(isinstance(row.target, ToolCall) and row.rendered for row in rows):
         result.limitation(ASSUMED_WIRE_FORMAT)
+    if result.structured_output is not None and (
+        note := structured.schema_note(result.structured_output.schema)
+    ):
+        result.limitation(note)
     if request.declarations is not None and wire is None and any(not r.rendered for r in rows):
         result.limitation(
             f"the completions this file gives were read against {request.declarations} in "
