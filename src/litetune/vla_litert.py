@@ -5378,6 +5378,14 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                                      for c in reader["factors"].get(weight, ())):
             other.append({"tensor": reader["tensor"], "subgraph": g, "op": op_name,
                           "fold_not_read": True})
+    # And the other way: an op that read the weight as GPTQ wrote it in the float file reads no
+    # folded copy here, or it computes what the float file did not.
+    consumers = (factors or {}).get("consumers") or {}
+    for (g, op_name), at in sorted(op_reads.items()):
+        weight, factor = read_as_fold.get(at, (None, None))
+        if factor is not None and abs(factor - 1.0) > 1e-4 and (g, op_name) not in consumers:
+            other.append({"tensor": model.Subgraphs(at[0]).Tensors(at[1]).Name().decode(
+                "utf-8", "replace"), "subgraph": g, "op": op_name, "fold_read_unfolded": True})
     return {"shipped": shipped, "other": other, "differ": differ,
             "by_other_rules": by_other_rules, "rounded": rounded}
 

@@ -2121,6 +2121,64 @@ def test_a_file_holding_another_factor_than_the_recorded_fold_is_no_match(
     assert not int4_gptq.judge(got).passed
 
 
+def test_an_op_that_read_the_weight_unfolded_and_reads_the_fold_in_int4_is_refused(
+    monkeypatch, tmp_path
+):
+    # The float file: w0 reads GPTQ's weight as written, w1 reads -0.1 x it. The int4 file: both
+    # ops read the folded tensor, so w0 computes what the float file did not. The recorded
+    # consumer, w1, is as it should be; w0 is no consumer of the fold and must not read it.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    grid = {"model.action_out_proj": _folded_pair(np, core)["model.action_out_proj"]}
+    tuned = grid["model.action_out_proj"]
+    folded = (tuned * np.float32(-0.1)).astype(np.float32)
+    tensors = [
+        _T("x", F32, [1, 720], 0),
+        _T("plain", F32, [32, 720], 10),
+        _T("arith.constant2", F32, [32, 720], 11),
+        _T("w0;out", F32, [1, 32], 0),
+        _T("w1;out", F32, [1, 32], 0),
+    ]
+    buffers = {
+        10: _Buf(np.ascontiguousarray(tuned, np.float32).view(np.uint8).reshape(-1)),
+        11: _Buf(np.ascontiguousarray(folded, np.float32).view(np.uint8).reshape(-1)),
+    }
+    float_file = tmp_path / "gptq.tflite"
+    float_file.write_bytes(b"")
+    _fake_file(monkeypatch, tensors, [_Op(0, [0, 1], output=3), _Op(0, [0, 2], output=4)], buffers)
+    off = ns["off_grid_fully_connected"](np, core, str(float_file), grid, 32)
+    assert sorted(ns["multiples_of"](off)["consumers"]) == [(0, "w1;out")]
+    q, scales = core.minmax_rows(folded)
+    q_plain, scales_plain = core.minmax_rows(tuned)
+    int4 = [
+        _T("x", F32, [1, 720], 0),
+        _T("arith.constant2", I4, [32, 720], 10, _RowQuant(scales, 0)),
+        _T("w0;out", F32, [1, 32], 0),
+        _T("w1;out", F32, [1, 32], 0),
+        _T("plain", I4, [32, 720], 12, _RowQuant(scales_plain, 0)),
+    ]
+    graph = tmp_path / "model.tflite"
+    graph.write_bytes(b"")
+
+    def check(reads):
+        ops = [_Op(0, [0, i], output=2 + k) for k, i in enumerate(reads)]
+        _fake_file(monkeypatch, int4, ops, {10: _Buf(_pack(np, q)), 12: _Buf(_pack(np, q_plain))})
+        return ns["grid_check"](np, core, str(graph), grid, 32, (), ns["multiples_of"](off))
+
+    from litetune import int4_gptq
+
+    got = check([1, 1])
+    assert got["not_int4_block32"] == [
+        {"tensor": "arith.constant2", "subgraph": 0, "op": "w0;out", "fold_read_unfolded": True}
+    ]
+    assert not int4_gptq.judge(got).passed
+    # w0 on its own copy as GPTQ wrote it, w1 on the fold: the file the float one describes.
+    got = check([4, 1])
+    assert got["not_int4_block32"] == []
+    assert int4_gptq.judge(got).passed
+
+
 @pytest.mark.parametrize("repeated", ["float", "int4"])
 def test_a_channelwise_weight_whose_name_is_not_unique_is_not_matched(
     monkeypatch, tmp_path, repeated
