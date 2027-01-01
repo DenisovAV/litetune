@@ -40,13 +40,14 @@ the same noise. The parity inputs are `PARITY_INPUTS` seeded observations (rando
 state, an instruction of seeded words) through the policy's own preprocessor. Recipes are
 `vla_litert`'s (fp32, fp16, int8, int4 and any quantizer recipe by name), applied to each graph,
 with GR00T's int4 selection (`vla_groot.generated`): a fully connected weight whose input
-dimension a block of 32 does not divide is written int8 channelwise (SigLIP's MLP, 4304 wide), as
+dimension a block of 32 does not divide is written int4 channelwise (SigLIP's MLP, 4304 wide), as
 is one with a block whose int4 scale would be 0 in float16; each graph's flatbuffer is audited and
 the weights each generated rule chose are recorded in the build check and in convert.json.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -56,11 +57,11 @@ import shutil
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, NoReturn, TypeGuard
 
-from litetune import devices, envs, int4_gptq, recipes
+from litetune import devices, envs, int4_gptq, recipes, vla_int4_tune
 from litetune import vla_groot as vg
 from litetune import vla_litert as vl
 from litetune import vla_pi05_script as ps
@@ -709,6 +710,8 @@ class Pi05LitertExport:
     files: FolderDigest | None = None
     graphs: Mapping[str, Any] | None = None
     e2e: Mapping[str, Any] | None = None
+    # How the int4 recipe's weights were made (`vl.int4_record`); None for any other recipe.
+    int4: dict[str, Any] | None = None
 
     @property
     def recipe_name(self) -> str:
@@ -729,6 +732,7 @@ class Pi05LitertExport:
             "files": self.files.as_dict() if self.files is not None else None,
             "graphs": dict(self.graphs) if self.graphs is not None else None,
             "e2e": dict(self.e2e) if self.e2e is not None else None,
+            "int4_weights": self.int4,
             "checks": self.checks.as_dict(),
             "verified": False,
         }
@@ -751,6 +755,8 @@ class Pi05LitertExportResult:
     float_bytes: dict[str, Any] | None = None
     peak_rss_bytes: int | None = None
     policy: str = POLICY_TYPE
+    # The split GPTQ calibrates the int4 recipe on, or why there is none (`vl.calibration_for`).
+    calibration: vl.Calibration | None = None
 
     @property
     def outcome(self) -> Outcome:
@@ -777,6 +783,7 @@ class Pi05LitertExportResult:
             "parity_threads": self.threads.as_dict() if self.threads is not None else None,
             "float_bytes": self.float_bytes,
             "peak_rss_bytes": self.peak_rss_bytes,
+            "calibration": self.calibration.as_dict() if self.calibration is not None else None,
             "exports": [e.as_dict() for e in self.exports],
             "not_attempted": list(self.not_attempted),
             "request": {
@@ -825,6 +832,10 @@ class _Staging:
         return self.root / FLOAT_DIR
 
     @property
+    def gptq_float_dir(self) -> Path:
+        return self.root / vl.GPTQ_FLOAT_DIR
+
+    @property
     def script(self) -> Path:
         return self.root / SCRIPT_NAME
 
@@ -838,12 +849,27 @@ class _Staging:
 
 
 def script_spec(
-    request: vl.VlaLitertExportRequest, source: PolicySource, staging: _Staging, threads: int
+    request: vl.VlaLitertExportRequest,
+    source: PolicySource,
+    staging: _Staging,
+    threads: int,
+    calibration: vl.Calibration | None = None,
 ) -> dict[str, Any]:
-    """What the script is told: the policy, each recipe's rules and folder, the parity draw."""
+    """What the script is told: the policy, each recipe's rules and folder, the parity draw.
+    With a split to calibrate on, the int4 recipe also names the readback rules its GPTQ graphs
+    are quantized with, and the script writes those graphs into `gptq_float_dir`; without one
+    int4 is the rules alone, rounded to nearest."""
+    cal = (
+        vl.calibration_spec(calibration, source.policy_dir, request.timeout_s)
+        if calibration is not None
+        else None
+    )
+    readback = recipes.readback_recipe(vl.LLM_INT4)
     return {
         "policy": str(source.policy_dir.absolute()),
         "float_dir": str(staging.float_dir),
+        "gptq_float_dir": str(staging.gptq_float_dir),
+        "calibration": cal,
         "recipes": [
             {
                 "name": recipe,
@@ -852,12 +878,22 @@ def script_spec(
                 "generated": vg.generated(recipe),
                 "out_dir": str(staging.out(recipe)),
                 "weight_block": vl.INT4_BLOCK,
+                "gptq": (
+                    {"readback": str(readback), "off_grid_rule": vl.off_grid_rule()}
+                    if vl.gptq_applies(recipe) and cal is not None and readback is not None
+                    else None
+                ),
             }
             for recipe in request.recipes
         ],
         "probe_inputs": PARITY_INPUTS,
         "seed": PARITY_SEED,
         "threads": threads,
+        # GPTQ and its calibration on request.threads, which convert leaves unset: every core
+        # (`with_gptq_threads`);
+        # `threads` is the LiteRT parity runs', one on an SME2 host
+        # (`devices.runtime_cpu_threads`).
+        "gptq_threads": request.threads or os.cpu_count() or 1,
         "answer": str(staging.answer),
     }
 
@@ -882,19 +918,32 @@ def run_pi05_litert_export(
         refusal = env.refusal()
         if refusal:
             return _stopped(result, events, Check.unchecked(REQUEST_CHECK, refusal))
-    if request.calibration_data is not None:
+    source, refused = resolve_policy(Path(request.model), COMMAND, RESERVED)
+    if refused or source is None:
+        return _stopped(result, events, Check.unchecked(REQUEST_CHECK, refused or "not π0.5"))
+    if any(vl.gptq_applies(r) for r in request.recipes):
+        try:
+            vla_int4_tune.tuning_spec(request.timeout_s)
+        except devices.DeviceSettingError as exc:
+            return _stopped(result, events, Check.unchecked(REQUEST_CHECK, str(exc)))
+        try:
+            result.calibration = vl.calibration_for(request)
+        except VlaError as exc:
+            return _stopped(
+                result,
+                events,
+                Check.unchecked(REQUEST_CHECK, f"{vl.FROM_FLAG} is not a VLA split: {exc}"),
+            )
+    elif request.calibration_data is not None:
         return _stopped(
             result,
             events,
             Check.unchecked(
                 REQUEST_CHECK,
-                "--calibration-data is GPTQ's for SmolVLA's int4; π0.5's int4 is the "
-                "quantizer's rounding, which reads no frames",
+                f"{vl.FROM_FLAG} is read by the int4 recipe, whose weights GPTQ computes; none "
+                f"of {', '.join(request.recipes)} is int4",
             ),
         )
-    source, refused = resolve_policy(Path(request.model), COMMAND, RESERVED)
-    if refused or source is None:
-        return _stopped(result, events, Check.unchecked(REQUEST_CHECK, refused or "not π0.5"))
     for recipe in request.recipes:
         target = request.dir_for(recipe)
         if target.exists() or target.is_symlink():
@@ -947,6 +996,24 @@ def run_pi05_litert_export(
             Check.unchecked(ENV_CHECK, f"environment {env.name!r} {env.unready_detail}"),
         )
     _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
+    int4_stop: Check | None = None
+    dropped: tuple[str, ...] = ()
+    if result.calibration is not None:
+        result.calibration = vl.training_calibration(
+            result.calibration,
+            source.policy_dir,
+            request.output_dir,
+            events,
+            request.auto_provision,
+        )
+        int4_stop = vl.int4_refusal(result.calibration, flag=True)
+        if int4_stop is not None:
+            # int4 alone is dropped: the run's other recipes are converted as usual.
+            kept = vl.without_int4(request.recipes, int4_stop)
+            if not kept:
+                return _stopped(result, events, int4_stop)
+            dropped = tuple(r for r in request.recipes if r not in kept)
+            request = dataclasses.replace(request, recipes=kept)
     result.threads = devices.runtime_cpu_threads(request.threads or os.cpu_count() or 1)
     said = result.threads.limitation("the parity runs")
     if said:
@@ -982,6 +1049,13 @@ def run_pi05_litert_export(
                 result.limitations.append(
                     f"the staging folder {staging.root} was not removed: {exc}"
                 )
+    for recipe in dropped:
+        export = Pi05LitertExport(
+            recipe=recipe, checks=CheckSet(name=f"convert:litertlm:vla:pi05:{recipe}")
+        )
+        assert int4_stop is not None
+        _add(export.checks, events, int4_stop)
+        result.exports.append(export)
     events.stage_finished(result.outcome.value, attempted=len(result.exports))
     return result
 
@@ -996,41 +1070,59 @@ def _run_script(
     assert result.threads is not None
     env = stage_env(request)
     staging.script.write_text(PI05_EXPORT_SCRIPT, encoding="utf-8")
-    spec = script_spec(request, source, staging, result.threads.used or 1)
+    # The GPTQ arithmetic, imported by the script from beside it (`int4_gptq.CORE_FILE`).
+    shutil.copyfile(int4_gptq.CORE_FILE, staging.root / int4_gptq.CORE_FILE.name)
+    spec = script_spec(request, source, staging, result.threads.used or 1, result.calibration)
     staging.spec.write_text(json.dumps(spec), encoding="utf-8")
     events.note(
         f"exporting {', '.join(request.recipes)} to LiteRT (four graphs) in {env.name}",
         recipes=list(request.recipes),
     )
     started = time.monotonic()
+    said = "no stderr"
 
     def unchecked(detail: str) -> None:
         _add(result.checks, events, Check.unchecked(EXPORT_CHECK, detail))
+
+    def ended(detail: str) -> dict[str, Any] | None:
+        # A script that ended during GPTQ leaves the answer it wrote before it: the other
+        # recipes are kept, int4 is GPTQ unfinished. One that ended after its final answer was
+        # in place leaves that answer (`vl.answer_before_gptq`). Either is checked as usual.
+        kept = vl.answer_before_gptq(
+            staging.answer, vl.gptq_did_not_end(detail), [e["name"] for e in spec["recipes"]]
+        )
+        if kept is None:
+            unchecked(detail)
+        else:
+            events.note(f"the export script did not end normally ({detail}); its answer is checked")
+        return kept
 
     try:
         proc = env.run(
             ["python", str(staging.script), str(staging.spec)], timeout=request.timeout_s
         )
     except subprocess.TimeoutExpired:
-        unchecked(f"no result within {request.timeout_s}s")
-        return None
+        result.seconds["script"] = round(time.monotonic() - started, 3)
+        answer = ended(f"no result within {request.timeout_s}s")
     except OSError as exc:
         logger.exception("the export script could not be started")
         unchecked(f"the export script could not be started: {type(exc).__name__}: {exc}")
         return None
-    result.seconds["script"] = round(time.monotonic() - started, 3)
-    said = (proc.stderr or "").strip()[-600:] or "no stderr"
-    reading = read_returncode(proc.returncode)
-    if not reading.conclusive:
-        unchecked(f"{reading.describe('the export script')}: {said}")
-        return None
-    if proc.returncode != 0:
-        unchecked(f"the export script exited {proc.returncode}: {said}")
-        return None
-    try:
-        answer = json.loads(staging.answer.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        unchecked(f"the export script exited 0 with no readable answer ({exc}): {said}")
+    else:
+        result.seconds["script"] = round(time.monotonic() - started, 3)
+        said = (proc.stderr or "").strip()[-600:] or "no stderr"
+        reading = read_returncode(proc.returncode)
+        if not reading.conclusive:
+            answer = ended(f"{reading.describe('the export script')}: {said}")
+        elif proc.returncode != 0:
+            answer = ended(f"the export script exited {proc.returncode}: {said}")
+        else:
+            try:
+                answer = json.loads(staging.answer.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                unchecked(f"the export script exited 0 with no readable answer ({exc}): {said}")
+                return None
+    if answer is None:
         return None
     if not isinstance(answer, dict):
         unchecked(f"the export script's answer is not an object: {said}")
@@ -1095,6 +1187,17 @@ def _finish_one(
 ) -> None:
     recipe = export.recipe
     try:
+        unbuilt = (
+            vl.unbuilt_int4(recipe, answer, result.calibration) if vl.gptq_applies(recipe) else None
+        )
+        if unbuilt is not None:
+            # No file for an int4 GPTQ did not finish: its reason is the recipe's check.
+            export.int4 = unbuilt
+            _stop(
+                export.checks,
+                events,
+                vl.int4_verdict(recipe, unbuilt, ", ".join(GRAPH_FILES.values())),
+            )
         out, got = _built(export, answer, staging, events)
         graphs = got.get("graphs")
         if not isinstance(graphs, dict):
@@ -1105,6 +1208,12 @@ def _finish_one(
             )
         export.graphs = graphs
         export.e2e = got.get("e2e") if isinstance(got.get("e2e"), dict) else None
+        if vl.gptq_applies(recipe):
+            export.int4 = vl.int4_record(got, result.calibration)
+            held = vl.int4_verdict(recipe, export.int4, ", ".join(GRAPH_FILES.values()))
+            if held.outcome is not Outcome.PASSED:
+                _stop(export.checks, events, held)
+            _add(export.checks, events, held)
         assert result.interface is not None
         listed = answer.get("embed_ops")
         embed_ops: list[str] = [str(op) for op in listed] if isinstance(listed, list) else []
@@ -1121,7 +1230,13 @@ def _finish_one(
             _add(export.checks, events, check)
         for name in source.processor_files:
             copy_exclusive(source.policy_dir / name, out / name)
-        needles = local_paths(request.model, source.policy_dir, staging.root, request.output_dir)
+        needles = local_paths(
+            request.model,
+            source.policy_dir,
+            staging.root,
+            request.output_dir,
+            *(result.calibration.local() if result.calibration is not None else ()),
+        )
         files, leaks = folder_digests(out, needles)
         if leaks:
             _stop(
@@ -1195,14 +1310,10 @@ def _built(
     ]
     if chosen:
         how += f"; weights chosen by the generated rules: {', '.join(chosen)}"
-    # π0.5's int4 is the quantizer's rounding: GPTQ is not wired for its four graphs. A pass with
-    # that said, never a plain one (`Check.caveat`).
-    caveat = (
-        int4_gptq.rounded_caveat(f"GPTQ is not implemented for {LABEL}'s graphs")
-        if resolved == vl.VLA_INT4 or recipes.readback_recipe(resolved) is not None
-        else None
-    )
-    _add(export.checks, events, replace(Check.passed(name, how), caveat=caveat))
+    # How the VLA int4's weights were made is `vl.int4_verdict`'s check; another block-32 int4
+    # asked for by name is rounded to nearest, and its pass says so.
+    caveat = vl.named_int4_caveat(resolved)
+    _add(export.checks, events, dataclasses.replace(Check.passed(name, how), caveat=caveat))
     return out, got
 
 
@@ -1227,6 +1338,12 @@ def folder_report(
         tokenizer_limitation(result.interface or {}),
         *shareable,
     ]
+    by_gptq = export.int4 is not None and export.int4.get("method") == int4_gptq.GPTQ
+    if export.int4 is not None and not by_gptq:
+        limitations.append(
+            "int4 weights were rounded to nearest, not computed by GPTQ: "
+            + str(vl._no_local(export.int4.get("reason"), needles))
+        )
     if len(shareable) < len(result.limitations):
         limitations.append(vl.PATH_LEFT_OUT)
     checks = [*result.checks.checks, *export.checks.checks]
@@ -1237,6 +1354,8 @@ def folder_report(
     if _number(got.get("seconds")):
         seconds["recipe"] = float(got["seconds"])
     env = stage_env(request)
+    said = (export.int4 or {}).get("off_grid")
+    off_grid: dict[str, Any] = said if by_gptq and isinstance(said, dict) else {}
     return {
         "schema": SCHEMA,
         "direction": DIRECTION,
@@ -1247,13 +1366,21 @@ def folder_report(
         "recipe_name": export.recipe_name,
         "recipe_source": vl.source_of(export.recipe),
         "recipe_rules": {
-            g: vl.recipe_rules(export.recipe, (graphs.get(g) or {}).get("generated"))
+            g: vl.recipe_rules(
+                export.recipe,
+                (graphs.get(g) or {}).get("generated"),
+                readback=by_gptq and g in off_grid,
+                off_grid=off_grid.get(g),
+            )
             for g in GRAPHS
         },
         "verified": False,
         "outcome": so_far.outcome.value,
         "checks": [
-            c.as_dict() if not local(c.detail) else {**c.as_dict(), "detail": vl.PATH_LEFT_OUT}
+            {
+                k: vl.PATH_LEFT_OUT if k in ("detail", "caveat") and local(v) else v
+                for k, v in c.as_dict().items()
+            }
             for c in checks
         ],
         "checks_note": vl.PUBLISH_WHERE,
@@ -1284,6 +1411,7 @@ def folder_report(
         "rank2_fully_connected": {
             g: (graphs.get(g) or {}).get("rank2_fully_connected") for g in GRAPHS
         },
+        "int4_weights": vl._no_local(export.int4, needles) if export.int4 is not None else None,
         "files": files.as_dict(),
         "shipped_bytes": files.total_bytes,
         "versions": result.versions,
@@ -1718,39 +1846,43 @@ def empty_camera_effect(torch, np, module, records, lay):
     return summary(np, per)
 
 
-def recipe_answer(spec, entry, np, torch, inputs, records, lay, post, vanishing):
+def recipe_answer(spec, entry, np, torch, inputs, records, lay, post, vanishing, gptq=None):
     """One recipe: each graph quantized from its float file, audited and compared, then the four
-    chained. `vanishing` caches `vanishing_weights` per graph and block across recipes."""
+    chained. `vanishing` caches `vanishing_weights` per graph file and block across recipes.
+    int4 with GPTQ's weights (`gptq`) is quantized from the GPTQ graphs instead
+    (`int4_from_gptq`); an int4 GPTQ did not finish never gets here (`recipes_then_int4`)."""
     from pathlib import Path
 
     def vanishing_of(g, src, block):
-        if (g, block) not in vanishing:
-            vanishing[(g, block)] = vanishing_weights(str(src), block)
-        return vanishing[(g, block)]
+        if (str(src), block) not in vanishing:
+            vanishing[(str(src), block)] = vanishing_weights(str(src), block)
+        return vanishing[(str(src), block)]
 
     started = time.time()
     out_dir = Path(entry["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    graphs_answer = {}
+    graphs_answer = {g: {"generated": None, "quantize_seconds": None} for g in GRAPHS}
+    int4 = None
+    if entry.get("gptq") and gptq is not None:
+        int4 = {k: v for k, v in gptq.items() if k != "grid"}
+        if gptq["method"] == "gptq":
+            int4 = int4_from_gptq(spec, entry, np, gptq, graphs_answer, out_dir, vanishing_of)
+        if int4["method"] != "gptq":
+            # The quantizer refused GPTQ's weights: no int4 rounded to nearest in their place.
+            return gptq_not_finished(int4)
     for g in GRAPHS:
         src = Path(spec["float_dir"]) / f"{g}.tflite"
         dst = out_dir / f"{g}.tflite"
-        block = {"generated": None, "quantize_seconds": None}
-        if entry["quantizer"] is None:
+        block = graphs_answer[g]
+        if int4 is not None and int4["method"] == "gptq":
+            # Built by `int4_from_gptq`, from the file the audit reads its selection off.
+            if g in gptq["graphs"]:
+                src = Path(spec["gptq_float_dir"]) / f"{g}.tflite"
+        elif entry["quantizer"] is None:
             phase("quantize", lambda: link_or_copy(src, dst))
         else:
-            recipe = phase("recipe", lambda: quantizer_recipe(entry["quantizer"]))
-            if entry.get("generated"):
-                block["generated"] = []
-                for extra in entry["generated"]:
-                    gone = phase("recipe", lambda: vanishing_of(g, src, extra["block"]))
-                    one = phase("recipe", lambda: generated_rule(
-                        str(src), extra["select"], extra["block"], gone))
-                    recipe = phase("recipe", lambda: with_generated(recipe, one, extra["rule"]))
-                    block["generated"].append(one)
-            began = time.time()
-            phase("quantize", lambda: quantize(src, dst, recipe))
-            block["quantize_seconds"] = time.time() - began
+            block["generated"] = build_graph(entry, src, dst, entry["quantizer"], g, vanishing_of,
+                                             block)
         # `RANK2_FC_SOURCE`: a quantized file's fully connected ops LiteRT#12496 stops. A recipe
         # with no quantizer has no quantized weights, and its file (7.5 GB for fp32's prefix) is
         # not read into memory to find that out.
@@ -1775,8 +1907,118 @@ def recipe_answer(spec, entry, np, torch, inputs, records, lay, post, vanishing)
     block = phase("parity", lambda: e2e(torch, np, graphs, records, lay, post))
     del graphs
     gc.collect()
-    return {"ok": True, "graphs": graphs_answer, "e2e": block, "threads": spec["threads"],
-            "seconds": time.time() - started}
+    answer = {"ok": True, "graphs": graphs_answer, "e2e": block, "threads": spec["threads"],
+              "seconds": time.time() - started}
+    if int4 is not None:
+        answer["int4_weights"] = int4
+    return answer
+
+
+def noise_shape(policy):
+    cfg = policy.config
+    return (1, int(cfg.chunk_size), int(cfg.max_action_dim))
+
+
+# What a calibration record keeps of `record`'s: the graphs' inputs, not LeRobot's intermediates.
+CALIBRATION_KEEPS = ("images", "img_masks", "tokens", "masks", "lang", "pad", "noise")
+
+
+def calibration_record(torch, policy):
+    """One calibration frame (already preprocessed) through `record`, kept light: the inputs
+    the graphs are fed, and the prefix length and image masks `fits` checks."""
+    def one(batch, noise):
+        r = record(torch, policy, lambda b: b, [batch], [noise])[0]
+        kept = {k: r[k] for k in CALIBRATION_KEEPS}
+        kept["prefix_length"] = int(r["prefix_embs"].shape[1])
+        return kept
+    return one
+
+
+def fits_layout(lay):
+    """Whether a calibration record is one the graphs were cut for (`layout`): the prompt width,
+    the cameras and which are empty, the prefix length."""
+    masks = [k in lay["cameras"] for k in lay["camera_order"]]
+
+    def fits(r):
+        return (int(r["tokens"].shape[0]) == 1 and int(r["tokens"].shape[1]) == lay["width"]
+                and [bool(m.reshape(-1)[0]) for m in r["img_masks"]] == masks
+                and r["prefix_length"] == lay["prefix_length"])
+    return fits
+
+
+def pi05_stages(torch, np, modules, records, lay, store, heads=None):
+    """GPTQ's stages for π0.5 (`graphs_gptq`): the vision graph on each present camera's image,
+    the prefix graph on the prefix the host builds from the vision graph's tokens (`prefix_of`,
+    as `chain` does), the head on the prefix graph's keys and values with the frame's noise. The
+    keys and values are kept in `store`. `heads(items, cache)` gives the head's stages in the head
+    graph's place, from `items()`, which stores every frame's keys and values once the prefix is
+    quantized, and `cache(i)`, frame i's (keys, values, pad mask, offset) as tensors."""
+    held = {}
+
+    def vision_items():
+        return [(i, c) for i, r in enumerate(records)
+                for c, keep in enumerate(camera_feeds(r)[1]) if keep]
+
+    def vision_run(item):
+        i, c = item
+        return modules["vision"](records[i]["images"][c].float())
+
+    def prefix_items():
+        for i, r in enumerate(records):
+            images, masks = camera_feeds(r)
+            with torch.no_grad():
+                embs = [modules["vision"](torch.from_numpy(img)).numpy() if keep else None
+                        for img, keep in zip(images, masks)]
+            held[i] = prefix_of(np, embs, masks, r["lang"].numpy(), r["masks"].numpy(),
+                                lay["tokens_per_image"], lay["hidden"])
+        return list(range(len(records)))
+
+    def prefix_run(i):
+        embs, pad, pos, _ = held[i]
+        return modules["prefix"](torch.from_numpy(embs), torch.from_numpy(pad),
+                                 torch.from_numpy(pos))
+
+    def head_items():
+        for i in range(len(records)):
+            with torch.no_grad():
+                keys, values = prefix_run(i)
+            store.put(i, keys.numpy(), values.numpy())
+            _, pad, _, offset = held[i]
+            held[i] = (None, pad, None, offset)
+        return list(range(len(records)))
+
+    def cache(i):
+        keys, values = store.get(i, 2)
+        _, pad, _, offset = held[i]
+        return tuple(torch.from_numpy(a) for a in (keys, values, pad, offset))
+
+    def head_run(i):
+        return modules["head"](*cache(i), records[i]["noise"])
+
+    head = ([{"name": "head", "modules": [modules["head"]], "items": head_items,
+              "run": head_run}] if heads is None else heads(head_items, cache))
+    return [{"name": "vision", "modules": [modules["vision"]], "items": vision_items,
+             "run": vision_run},
+            {"name": "prefix", "modules": [modules["prefix"]], "items": prefix_items,
+             "run": prefix_run},
+            *head]
+
+
+def pi05_calibration_guard(pre):
+    """`pi05_refuse_truncation` on the preprocessor the calibration frames are read with, as
+    the export's own carries it: a frame whose prompt the tokenizer would cut is left out
+    (`calibration_frames`), not calibrated on cut. Returns the exception that says so."""
+    pi05_refuse_truncation(pre)
+    return Pi05Truncated
+
+
+def int4_by_gptq(spec, torch, np, litert_torch, policy, modules, inputs, lay):
+    """`graphs_int4_by_gptq` over π0.5's vision, prefix and head graphs (`pi05_stages`)."""
+    return graphs_int4_by_gptq(
+        spec, torch, np, litert_torch, policy, modules, inputs, calibration_record(torch, policy),
+        fits_layout(lay), lambda records, store: pi05_stages(torch, np, modules, records, lay,
+                                                             store),
+        ("vision", "prefix", "head"), guard=pi05_calibration_guard)
 
 
 def main(spec, answer):
@@ -1851,18 +2093,20 @@ def main(spec, answer):
         str(float_dir / f"{g}.tflite"))) for g in GRAPHS}
     answer["embed_ops"] = sorted(phase("export", lambda: audit(str(float_dir / "embed.tflite")))
                                  ["ops"])
-    del modules, policy, model, pwe, lm
-    gc.collect()
     vanishing = {}
-    for entry in spec["recipes"]:
-        try:
-            answer["recipes"][entry["name"]] = recipe_answer(spec, entry, np, torch, inputs,
-                                                             records, lay, post, vanishing)
-        except Stopped as exc:
-            answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
-                                                "reason": str(exc)}
+
+    def one(entry, gptq):
+        return recipe_answer(spec, entry, np, torch, inputs, records, lay, post, vanishing, gptq)
+
+    def make_gptq():
+        # After the float graphs and the other recipes: they never see GPTQ's weights.
+        return int4_by_gptq(spec, torch, np, litert_torch, policy, modules, inputs, lay)
+
+    if not gptq_will_run(spec):
+        # Nothing reads the policy again: freed before the recipes, as 0.13.3 did.
+        del modules, policy, model, pwe, lm
         gc.collect()
-    return answer
+    return recipes_then_int4(spec, answer, one, make_gptq)
 
 
 if __name__ == "__main__":
@@ -1873,8 +2117,7 @@ if __name__ == "__main__":
     except Stopped as exc:
         answer.update({"ok": False, "phase": exc.phase, "reason": str(exc)})
     answer["peak_rss_bytes"] = peak_rss()
-    with open(spec["answer"], "w", encoding="utf-8") as f:
-        json.dump(answer, f)
+    write_answer(spec, answer)
 '''
 
 PI05_EXPORT_SCRIPT: Final = (
@@ -1884,5 +2127,6 @@ PI05_EXPORT_SCRIPT: Final = (
     + ps.LOADER_SOURCE
     + ps.GRAPHS_SOURCE
     + RANK2_FC_SOURCE
+    + vl.graphs_int4_sources()
     + _LITERT_BODY
 )

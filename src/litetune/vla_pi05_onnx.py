@@ -24,12 +24,15 @@ Recipes are GR00T's (`vla_groot_onnx.RECIPE_RULES`): fp32; fp16 weights read thr
 int8 and int4 as MatMulNBits in blocks of 32 (ONNX Runtime 1.32.0's quantizer pads an input
 dimension a block does not divide, SigLIP's 4304 included: `matmul_nbits_quantizer.py`, the
 `k_blocks` padding) with the embedding table 8-bit, one scale per hidden column (`TABLE_WHAT`;
-GR00T's one scale for the whole table moves this table too far). The export runs in
+GR00T's one scale for the whole table moves this table too far). int4's integers are GPTQ's, as
+GR00T's (`vla_groot_onnx.ONNX_INT4_SOURCE`), over the vision, prefix and step graphs
+(`pi05_onnx_stages`), the step graph at every step of the host's Euler loop. The export runs in
 `envs.VLA_PI05`.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -42,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, NoReturn, TypeGuard
 
-from litetune import devices, envs
+from litetune import devices, envs, int4_gptq
 from litetune import vla_groot_onnx as vgo
 from litetune import vla_litert as vl
 from litetune import vla_pi05 as vp
@@ -274,6 +277,9 @@ class Pi05OnnxExport:
     graphs: Mapping[str, Any] | None = None
     head: Mapping[str, Any] | None = None
     e2e: Mapping[str, Any] | None = None
+    # How the int4 recipe's weights were made (`vl.int4_record`); None for any other recipe.
+    int4: dict[str, Any] | None = None
+    limitations: list[str] = field(default_factory=list)
 
     @property
     def published(self) -> bool:
@@ -291,7 +297,9 @@ class Pi05OnnxExport:
             "graphs": dict(self.graphs) if self.graphs is not None else None,
             "head": dict(self.head) if self.head is not None else None,
             "e2e": dict(self.e2e) if self.e2e is not None else None,
+            "int4_weights": self.int4,
             "checks": self.checks.as_dict(),
+            "limitations": list(self.limitations),
             "verified": False,
         }
 
@@ -313,6 +321,8 @@ class Pi05OnnxExportResult:
     float_bytes: dict[str, Any] | None = None
     peak_rss_bytes: int | None = None
     policy: str = POLICY_TYPE
+    # The split GPTQ calibrates the int4 recipe on, or why there is none (`vgo.int4_calibration`).
+    calibration: vl.Calibration | None = None
 
     @property
     def outcome(self) -> Outcome:
@@ -338,6 +348,7 @@ class Pi05OnnxExportResult:
             "parity_threads": self.threads.as_dict() if self.threads is not None else None,
             "float_bytes": self.float_bytes,
             "peak_rss_bytes": self.peak_rss_bytes,
+            "calibration": self.calibration.as_dict() if self.calibration is not None else None,
             "exports": [e.as_dict() for e in self.exports],
             "not_attempted": list(self.not_attempted),
             "request": self.request.as_dict(),
@@ -471,6 +482,10 @@ def _stopped(
 class _Staging:
     root: Path
 
+    @property
+    def gptq_dir(self) -> Path:
+        return self.root / vgo.GPTQ_DIR
+
     def out(self, recipe: str) -> Path:
         return self.root / recipe
 
@@ -492,11 +507,17 @@ class _Staging:
 
 
 def script_spec(
-    request: Pi05OnnxExportRequest, source: PolicySource, staging: _Staging, threads: int
+    request: Pi05OnnxExportRequest,
+    source: PolicySource,
+    staging: _Staging,
+    threads: int,
+    calibration: vl.Calibration | None = None,
 ) -> dict[str, Any]:
     return {
         "policy": str(source.policy_dir.absolute()),
         "float_dir": str(staging.float_dir),
+        "gptq_dir": str(staging.gptq_dir),
+        **vgo.calibration_block(calibration, source.policy_dir, request.timeout_s),
         "recipes": [
             {"name": recipe, "out_dir": str(staging.out(recipe))} for recipe in request.recipes
         ],
@@ -530,6 +551,11 @@ def run_pi05_onnx_export(
     source, refused = resolve_policy(Path(request.model), COMMAND, RESERVED)
     if refused or source is None:
         return _stopped(result, events, Check.unchecked(REQUEST_CHECK, refused or "not π0.5"))
+    result.calibration, refused = vgo.int4_calibration(
+        request.model, request.recipes, request.timeout_s
+    )
+    if refused:
+        return _stopped(result, events, Check.unchecked(REQUEST_CHECK, refused))
     for recipe in request.recipes:
         target = request.dir_for(recipe)
         if target.exists() or target.is_symlink():
@@ -575,6 +601,24 @@ def run_pi05_onnx_export(
             Check.unchecked(ENV_CHECK, f"environment {env.name!r} {env.unready_detail}"),
         )
     _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
+    int4_stop: Check | None = None
+    dropped: tuple[str, ...] = ()
+    if result.calibration is not None:
+        result.calibration = vl.training_calibration(
+            result.calibration,
+            source.policy_dir,
+            request.output_dir,
+            events,
+            request.auto_provision,
+        )
+        int4_stop = vl.int4_refusal(result.calibration, flag=False)
+        if int4_stop is not None:
+            # int4 alone is dropped: the run's other recipes are converted as usual.
+            kept = vl.without_int4(request.recipes, int4_stop)
+            if not kept:
+                return _stopped(result, events, int4_stop)
+            dropped = tuple(r for r in request.recipes if r not in kept)
+            request = dataclasses.replace(request, recipes=kept)
     # ONNX Runtime has no SME2 rule (that is LiteRT's): the count asked for, or every CPU.
     count = request.threads or os.cpu_count() or 1
     result.threads = devices.CpuThreads(used=count, requested=count)
@@ -609,6 +653,13 @@ def run_pi05_onnx_export(
                 result.limitations.append(
                     f"the staging folder {staging.root} was not removed: {exc}"
                 )
+    for recipe in dropped:
+        export = Pi05OnnxExport(
+            recipe=recipe, checks=CheckSet(name=f"convert:onnx:vla:pi05:{recipe}")
+        )
+        assert int4_stop is not None
+        _add(export.checks, events, int4_stop)
+        result.exports.append(export)
     events.stage_finished(result.outcome.value, attempted=len(result.exports))
     return result
 
@@ -623,7 +674,9 @@ def _run_script(
     assert result.threads is not None
     env = request.stage_env
     staging.script.write_text(PI05_ONNX_EXPORT_SCRIPT, encoding="utf-8")
-    spec = script_spec(request, source, staging, result.threads.used or 1)
+    # The GPTQ arithmetic, imported by the script from beside it (`int4_gptq.CORE_FILE`).
+    shutil.copyfile(int4_gptq.CORE_FILE, staging.root / int4_gptq.CORE_FILE.name)
+    spec = script_spec(request, source, staging, result.threads.used or 1, result.calibration)
     staging.spec.write_text(json.dumps(spec), encoding="utf-8")
     events.note(
         f"exporting {', '.join(request.recipes)} to ONNX (four graphs) in {env.name}",
@@ -734,6 +787,15 @@ def _finish_one(
         export.graphs = graphs
         export.head = got.get("head") if isinstance(got.get("head"), dict) else None
         export.e2e = got.get("e2e") if isinstance(got.get("e2e"), dict) else None
+        if recipe == "int4":
+            export.int4, held, said = vgo.int4_outcome(
+                recipe, got, result.calibration, list(GRAPH_FILES.values())
+            )
+            if held.outcome is not Outcome.PASSED:
+                _stop(export.checks, events, held)
+            _add(export.checks, events, held)
+            if said:
+                export.limitations.append(said)
         assert result.interface is not None
         verdicts = []
         for g in GRAPHS:
@@ -774,7 +836,13 @@ def _finish_one(
             _add(export.checks, events, check)
         for name in source.processor_files:
             copy_exclusive(source.policy_dir / name, out / name)
-        needles = local_paths(request.model, source.policy_dir, staging.root, request.output_dir)
+        needles = local_paths(
+            request.model,
+            source.policy_dir,
+            staging.root,
+            request.output_dir,
+            *(result.calibration.local() if result.calibration is not None else ()),
+        )
         files, leaks = folder_digests(out, needles)
         if leaks:
             _stop(
@@ -855,6 +923,7 @@ def folder_report(
         CPU_ONLY,
         RANDOM_INPUTS,
         vp.tokenizer_limitation(result.interface or {}),
+        *vl._no_local(export.limitations, needles),
         *shareable,
     ]
     if len(shareable) < len(result.limitations):
@@ -878,8 +947,14 @@ def folder_report(
         "recipe_what": RECIPE_RULES[export.recipe]["what"],
         "verified": False,
         "outcome": so_far.outcome.value,
+        # A rounded int4's caveat carries its reason, which can name a local path.
         "checks": [
-            c.as_dict() if not local(c.detail) else {**c.as_dict(), "detail": vl.PATH_LEFT_OUT}
+            {
+                k: vl.PATH_LEFT_OUT
+                if k in ("detail", "caveat") and isinstance(v, str) and local(v)
+                else v
+                for k, v in c.as_dict().items()
+            }
             for c in checks
         ],
         "checks_note": vl.PUBLISH_WHERE,
@@ -887,9 +962,7 @@ def folder_report(
         "source": result.source,
         "exporter": {
             "torch_onnx_export": {"dynamo": True, "opset": OPSET, "external_data": True},
-            "quantizer": None
-            if export.recipe == "fp32"
-            else {"package": "onnxruntime", "recipe": RECIPE_RULES[export.recipe]["name"]},
+            "quantizer": vgo.quantizer_of(export.recipe, RECIPE_RULES),
         },
         "patches": result.patches,
         "parity": {
@@ -904,6 +977,12 @@ def folder_report(
             "CPU float32; step against its torch module",
         },
         "dtype_audit": {g: (graphs.get(g) or {}).get("dtype_audit") for g in GRAPHS},
+        "int4_weights": vl._no_local(export.int4, needles) if export.int4 is not None else None,
+        "calibration": (
+            vl._no_local(result.calibration.as_dict(), needles)
+            if result.calibration is not None and export.recipe == "int4"
+            else None
+        ),
         "files": files.as_dict(),
         "shipped_bytes": files.total_bytes,
         "versions": result.versions,
@@ -1117,6 +1196,8 @@ VERSIONED = ("lerobot", "torch", "transformers", "onnx", "onnxruntime", "onnxscr
 ONNX_GRAPHS = ("embed", "vision", "prefix", "step")
 # GR00T's LiteRT helpers in this script read it; none of them runs here.
 SIGNATURE = "serving_default"
+# So does the LiteRT int4 writer the GPTQ sources carry (`int4_from_gptq`), which never runs here.
+GRAPHS = ONNX_GRAPHS
 
 
 def table_columns_int8(np, table):
@@ -1380,7 +1461,79 @@ def onnx_e2e(torch, np, graphs, records, lay, post):
     return block
 
 
-def onnx_recipe(spec, entry, np, torch, inputs, records, lay, post):
+def pi05_onnx_stages(torch, np, modules, records, lay, embed, store):
+    """GPTQ's stages for π0.5's ONNX graphs (`graphs_gptq`): the prefix fed the quantized embed
+    graph's rows (`embed`), vision and prefix as `pi05_stages` has them, then the step at every
+    step of the host's Euler loop (`integrate`) on the quantized prefix's keys and values, each
+    step's chunk computed by the step graph before it is quantized. The keys and values are kept
+    in `store`, read back once a frame."""
+    step = modules["step"]
+    steps = lay["num_inference_steps"]
+    for r in records:
+        r["lang"] = embed(r["tokens"].numpy())
+
+    def heads(items, cache):
+        def step_items():
+            out = []
+            for i in items():
+                fixed = [a.numpy() for a in cache(i)]
+                seen = []
+
+                def before(x, t, fixed=fixed):
+                    with torch.no_grad():
+                        return step(torch.from_numpy(x), torch.from_numpy(t),
+                                    *[torch.from_numpy(a) for a in fixed]).numpy()
+
+                integrate(np, before, records[i]["noise"].numpy(), steps, seen)
+                out += [(i, x, t) for x, t in seen]
+            return out
+
+        held = {}
+
+        def step_run(item):
+            i, x, t = item
+            if held.get("frame") != i:
+                held.clear()
+                held.update(frame=i, fixed=cache(i))
+            return step(torch.from_numpy(x), torch.from_numpy(t), *held["fixed"])
+
+        return [{"name": "step", "modules": [step], "items": step_items, "run": step_run}]
+
+    return pi05_stages(torch, np, {"vision": modules["vision"], "prefix": modules["prefix"]},
+                       records, lay, store, heads=heads)
+
+
+def pi05_calibration_guard(pre):
+    """`pi05_refuse_truncation` on the preprocessor the calibration frames are read with, as
+    the export's own carries it: a frame whose prompt the tokenizer would cut is left out
+    (`calibration_frames`), not calibrated on cut. Returns the exception that says so."""
+    pi05_refuse_truncation(pre)
+    return Pi05Truncated
+
+
+def pi05_int4_by_gptq(spec, torch, np, policy, modules, lay):
+    """`onnx_int4_by_gptq` over π0.5's graphs (`pi05_onnx_stages`), the prefix fed by the int4
+    recipe's own embed graph."""
+    from pathlib import Path
+
+    work = Path(spec["gptq_dir"])
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        embed = quantized_embed(np, torch, lambda src, dst: table_int8(np, src, dst),
+                                Path(spec["float_dir"]) / "embed.onnx", work / "embed.onnx",
+                                spec["threads"])
+    except Exception as exc:  # noqa: BLE001 -- as any GPTQ step: GPTQ unfinished, said
+        return {"method": "gptq_unfinished", "reason": gptq_failed(exc)}
+    return onnx_int4_by_gptq(
+        spec, torch, np, policy, modules, calibration_record(torch, policy), fits_layout(lay),
+        lambda records, store: pi05_onnx_stages(torch, np, modules, records, lay, embed, store),
+        guard=pi05_calibration_guard)
+
+
+def onnx_recipe(spec, entry, np, torch, inputs, records, lay, post, gptq=None):
+    """One recipe's four graphs, audited and compared, then chained. int4 writes each graph but
+    embed with `int4_onnx` from GPTQ's account `gptq` (or rounded to nearest, its reason in
+    `gptq`), and answers the account over the graphs (`int4_account`)."""
     from pathlib import Path
 
     started = time.time()
@@ -1388,6 +1541,7 @@ def onnx_recipe(spec, entry, np, torch, inputs, records, lay, post):
     out_dir.mkdir(parents=True, exist_ok=True)
     recipe = entry["name"]
     answer = {}
+    parts = {}
     for g in ONNX_GRAPHS:
         src = Path(spec["float_dir"]) / f"{g}.onnx"
         dst = out_dir / f"{g}.onnx"
@@ -1396,10 +1550,14 @@ def onnx_recipe(spec, entry, np, torch, inputs, records, lay, post):
         def compare_fold(path, g=g, src=src):
             return fold_parity(np, src, path, inputs[g], spec["threads"])
 
-        fold = phase("quantize", lambda: pi05_build(np, recipe, g, src, dst,
-                                                     spec["int4_block"],
-                                                     spec["accuracy_levels"].get(recipe),
-                                                     compare_fold))
+        if recipe == "int4" and g != "embed":
+            fold, parts[g] = phase("quantize", lambda: int4_onnx(
+                np, g, src, dst, gptq, spec["int4_block"], compare_fold))
+        else:
+            fold = phase("quantize", lambda: pi05_build(np, recipe, g, src, dst,
+                                                         spec["int4_block"],
+                                                         spec["accuracy_levels"].get(recipe),
+                                                         compare_fold))
         block = {"quantize_seconds": time.time() - began, "fold": fold}
         block["dtype_audit"] = phase("audit", lambda: audit(src, dst, recipe, g))
         if g == "embed" and recipe in NBITS:
@@ -1418,8 +1576,11 @@ def onnx_recipe(spec, entry, np, torch, inputs, records, lay, post):
     e2e = phase("parity", lambda: onnx_e2e(torch, np, graphs, records, lay, post))
     del graphs
     gc.collect()
-    return {"ok": True, "graphs": answer, "head": head, "e2e": e2e, "threads": spec["threads"],
+    done = {"ok": True, "graphs": answer, "head": head, "e2e": e2e, "threads": spec["threads"],
             "seconds": time.time() - started}
+    if recipe == "int4":
+        done["int4_weights"] = int4_account(gptq, parts)
+    return done
 
 
 def main(spec, answer):
@@ -1493,12 +1654,19 @@ def main(spec, answer):
         signatures[g] = {"inputs": ins, "outputs": outs}
         del graph
     answer["signatures"] = signatures
+    gptq = None
+    if any(e["name"] == "int4" for e in spec["recipes"]):
+        # After the float graphs: the other recipes never see GPTQ's weights.
+        gptq = ({"method": "round_to_nearest",
+                 "reason": spec.get("calibration_reason") or "no split to calibrate on"}
+                if not spec.get("calibration")
+                else pi05_int4_by_gptq(spec, torch, np, policy, modules, lay))
     del modules, policy, model, pwe, lm
     gc.collect()
     for entry in spec["recipes"]:
         try:
             answer["recipes"][entry["name"]] = onnx_recipe(spec, entry, np, torch, inputs,
-                                                           records, lay, post)
+                                                           records, lay, post, gptq)
         except Stopped as exc:
             answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
                                                 "reason": str(exc)}
@@ -1518,6 +1686,13 @@ if __name__ == "__main__":
         json.dump(answer, f)
 '''
 
+# From π0.5's LiteRT script: GPTQ's calibration record of a frame, the frames the graphs were cut
+# for, and its stages (`pi05_stages`), whose head the ONNX script replaces by its step.
+LITERT_GPTQ: Final = ps.script_functions(
+    vp._LITERT_BODY,
+    ("noise_shape", "CALIBRATION_KEEPS", "calibration_record", "fits_layout", "pi05_stages"),
+)
+
 PI05_ONNX_EXPORT_SCRIPT: Final = (
     ps.SCRIPT_HEAD
     + vl.SCRIPT_TOOLS
@@ -1525,5 +1700,8 @@ PI05_ONNX_EXPORT_SCRIPT: Final = (
     + ps.LOADER_SOURCE
     + ps.GRAPHS_SOURCE
     + ONNX_HELPERS
+    + vl.graphs_int4_sources()
+    + LITERT_GPTQ
+    + vgo.ONNX_INT4_SOURCE
     + _ONNX_BODY
 )

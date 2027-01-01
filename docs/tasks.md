@@ -838,7 +838,7 @@ litetune tune --model lerobot/smolvla_base --data split/split.json --output-dir 
 
 # 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4), or with `convert onnx` one
 #    ONNX graph per recipe. SmolVLA's int4 is computed on frames of the training episodes: tuned
-#    on a GPU where there is one, with some layers at int8 where there is not. With
+#    on a GPU where there is one, and every linear layer is four bits either way. With
 #    `--npu QCS8275`, a SmolVLA policy is compiled in float16 for that robot board's
 #    NPU.
 litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe int8
