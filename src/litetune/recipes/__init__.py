@@ -91,9 +91,9 @@ NO_QUANTIZATION = "none"
 # on the CPU and the GPU (agreement 1.000); `weight_only_wf16_afp32` above.
 # `int4` is block-32 int4 for every fully connected weight, its embedding lookup and output
 # projection int8 per channel (`dynamic_wi4b32_emb8_afp32`; under `convert litertlm` the fully
-# connected weights by GPTQ, `int4_gptq`, the projection rounded by the quantizer). The layout
-# int4 files are shipped in elsewhere (owner, 2026-12-30): every linear layer int4, the table
-# and the head int8, convolutions, position tables and norms as they are. On LiquidAI/LFM2.5-350M
+# connected weights by GPTQ, `int4_gptq`, the projection rounded by the quantizer): every
+# linear layer int4, the table and the head int8, convolutions, position tables and norms as
+# they are. On LiquidAI/LFM2.5-350M
 # (2027-01-01, 1000 emotion rows, LiteRT-LM 0.21.0 on a 4 vCPU Xeon, GPTQ calibrated on general
 # text, `int4_gptq.GENERAL_TEXT`; MEASUREMENTS.md, int4 with an int8 table and head), this layout
 # cost +0.0230 [+0.0117, +0.0362] on the CPU, and tuned (`int4-tuned`) +0.0240 [+0.0115, +0.0382].
