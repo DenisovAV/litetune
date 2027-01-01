@@ -1075,6 +1075,16 @@ def test_neighbouring_credentials_are_each_masked():
     assert leaks == [], f"{len(leaks)} leak, e.g. {leaks[:3]}"
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["password=s3cr3tVALUEtoken:abc", "password=hunter2-token=X9secret", "secret=ab_token:cd"],
+)
+def test_a_credential_name_inside_a_value_does_not_cut_it(text):
+    # No delimiter before the name: it is part of the value, and the whole word is masked.
+    said = envs._masked_values(text)
+    assert said == text.split("=", 1)[0] + "=***", said
+
+
 def test_a_towers_warning_masks_neighbouring_credentials():
     said = envs.masked_tail("password=abc,api_key= s3cr3tVALUE9xyzQ", 400)
     assert "s3cr3tVALUE9xyzQ" not in said and "abc" not in said, said

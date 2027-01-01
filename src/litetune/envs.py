@@ -210,9 +210,10 @@ _TOKEN_NAME = re.compile(r"""(?i)tokens?["']?[ \t]*(?:[:=]>?)?[ \t]*$""")
 
 
 _NON_SPACE = re.compile(r"\S+")
-# Another credential's name inside an unquoted value (`password=abc,api_key=X`): the value ends
-# where that name starts, and the pass goes on from there, so the second value is read too.
-_NAME_IN_VALUE = re.compile(rf"(?i){_CREDENTIAL_NAME}[ \t]*[:=]")
+# Another credential's name inside an unquoted value, after a delimiter (`password=abc,api_key=X`):
+# the value ends at that name, and the pass goes on from there, so the second value is read too.
+# Without a delimiter the name is part of the value (`password=s3cr3tVALUEtoken:abc`), masked whole.
+_NAME_IN_VALUE = re.compile(rf"(?i)(?<=[,;&|?]){_CREDENTIAL_NAME}[ \t]*[:=]")
 
 
 def _values_masked(text: str) -> str:
