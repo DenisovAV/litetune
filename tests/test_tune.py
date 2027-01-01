@@ -8916,6 +8916,39 @@ def _schema_rows(tmp_path):
     return path, structured.schema_digest(_SCHEMA)
 
 
+@pytest.mark.parametrize("kind", ["string", ["string", "null"]])
+def test_tune_says_once_before_training_what_type_an_app_takes(
+    trainer, request_for, tmp_path, kind
+):
+    schema = {"type": "object", "properties": {"name": {"type": kind}}}
+    path = tmp_path / "schema.jsonl"
+    rows = [
+        {"prompt": f"p{i}", "schema": schema, "target": {"name": f"N{i}"}}
+        | {"completion": json.dumps({"name": f"N{i}"})}
+        for i in range(8)
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    # Each note, with how many trainings had started when it was said.
+    seen: list[tuple[str, int]] = []
+    events = EventStream(echo_json=False)
+    events.subscribe(
+        lambda e: seen.append((e.data["message"], len(trainer.configs)))
+        if e.kind == "note"
+        else None
+    )
+    run_tune(
+        request_for(
+            model="google/gemma-3-270m-it", data=path, prompt_mode=PromptMode.RUNTIME_RENDERED
+        ),
+        events=events,
+    )
+
+    assert len(trainer.configs) == 1, "LiteRT-LM takes the schema, so the run goes on"
+    said = [(m, started) for m, started in seen if "jsonSchema takes one name" in m]
+    assert len(said) == (0 if kind == "string" else 1)
+    assert all("'type' at $.properties.name" in m and started == 0 for m, started in said)
+
+
 def test_a_structured_split_records_its_schema_digest(trainer, request_for, tmp_path):
     """`verify` compares the held-out rows' schema with this record."""
     data, digest = _schema_rows(tmp_path)
