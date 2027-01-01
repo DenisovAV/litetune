@@ -2475,3 +2475,26 @@ def test_the_docs_give_the_qat_step_cap_the_code_has():
         f"after {stt_litert.QAT['max_steps']} steps, or after {stt_litert.QAT['epochs']} passes"
         in text
     )
+
+
+def test_a_whisper_onnx_folder_s_error_is_masked_where_it_is_quoted(toolchain, tmp_path):
+    # A folder's rewrite or probe that raised is quoted in its check and in the result: the
+    # credential the error carries is masked, as the report's own messages are.
+    answer = built()
+    said = "OSError: fetch failed: Authorization: Bearer abcdef123456"
+
+    def broken(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        got = answer(script, spec)
+        if got is not None:
+            got["graphs"]["cpu-int8"] = {"error": said}
+            got["probe"]["folders"]["cpu-fp32"] = {"error": said}
+        return got
+
+    toolchain.answer = broken
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onnx")
+    )
+    shown = json.dumps(result.as_dict())
+    assert "fetch failed" in shown and "abcdef123456" not in shown
+    quoted = [c.detail for c in result.checks.checks if "fetch failed" in c.detail]
+    assert len(quoted) == 2 and not any("abcdef123456" in d for d in quoted), quoted

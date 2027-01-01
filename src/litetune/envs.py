@@ -241,7 +241,7 @@ def _values_masked(text: str) -> str:
 # The fields of a child's report litetune prints as the child's own words: masked where the
 # report is read (`masked_messages`), and nothing else in it, since the rest is data litetune
 # reads on (paths, file names, keys).
-MESSAGE_FIELDS = ("reason", "refused", "failed", "training_refused")
+MESSAGE_FIELDS = ("reason", "refused", "failed", "training_refused", "error")
 
 
 def masked_messages(report: dict[str, Any]) -> dict[str, Any]:
