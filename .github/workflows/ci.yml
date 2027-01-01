@@ -129,8 +129,8 @@ jobs:
   # GPTQ by graph and its calibration frames (π0.5, GR00T N1.7), the ONNX int4 graphs, the
   # script's reading of the int4 files, SmolVLA's int4 and its tuning, GR00T's ONNX graphs. Every
   # test in these files runs, and a skip fails the job. One GR00T ONNX test is left out: the head
-  # split test needs diffusers, which the π0.5 pins do not install.
-  # The head split test runs in no CI job (the check job skips it): only locally, with envs.VLA_GROOT.
+  # split test needs diffusers, which the π0.5 pins do not install; groot-export-on-its-libraries
+  # runs it.
   pi05-export-on-its-libraries:
     runs-on: ubuntu-latest
     steps:
@@ -151,6 +151,29 @@ jobs:
             tests/test_vla_int4_tune.py tests/test_vla_litert.py tests/test_vla_groot_onnx.py \
             --deselect tests/test_vla_groot_onnx.py::test_the_head_split_is_lerobots_action_head \
             | tee /tmp/out.txt
+          ! grep -q "SKIPPED" /tmp/out.txt
+
+  # GR00T N1.7's tests on the libraries its scripts run on (`envs.VLA_GROOT`'s pins, LeRobot's
+  # `groot` extra with diffusers among them): the ONNX head split against LeRobot's own
+  # `get_action`, which needs diffusers for the action head and so runs in no job above, GR00T's
+  # ONNX graphs, its GPTQ by graph and its calibration frames, and the host's LiteRT export on its
+  # fakes. Every test in these files runs, and a skip fails the job.
+  groot-export-on-its-libraries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get install -y -qq ffmpeg
+      - run: pip install -e ".[dev]"
+      - run: python -c "from litetune import envs; print('\n'.join(envs.VLA_GROOT.requirements))" > /tmp/groot.txt
+      - run: pip install --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/groot.txt
+      # `shell: bash` sets pipefail, so a failing pytest is not hidden by tee.
+      - shell: bash
+        run: |
+          pytest -q -rs tests/test_vla_groot_onnx.py tests/test_vla_groot_gptq.py \
+            tests/test_vla_groot.py tests/test_vla_graphs_gptq.py | tee /tmp/out.txt
           ! grep -q "SKIPPED" /tmp/out.txt
 
   # Stage environments are virtualenvs of whatever interpreter litetune runs

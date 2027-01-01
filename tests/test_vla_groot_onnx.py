@@ -799,9 +799,11 @@ def test_the_host_loop_is_lerobots_euler_loop():
 def test_the_head_split_is_lerobots_action_head():
     """head_prefix and head_step, with the host loop, against LeRobot's get_action on a random
     N1.7 head (4 DiT blocks): needs lerobot's groot extra, which the test environment has only
-    where `envs.VLA_GROOT` is installed in it."""
+    where `envs.VLA_GROOT` is installed in it. The head module imports without diffusers, its
+    action head does not (`require_package("diffusers", extra="groot")`)."""
     torch = pytest.importorskip("torch")
     groot_n1_7 = pytest.importorskip("lerobot.policies.groot.groot_n1_7")
+    pytest.importorskip("diffusers")
     BatchFeature = pytest.importorskip("transformers.feature_extraction_utils").BatchFeature
 
     # The whole script: head_split keeps the embodiment's weights as `matmul_layer`s.
