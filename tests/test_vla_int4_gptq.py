@@ -2441,6 +2441,30 @@ def test_a_marked_op_name_is_marked_in_every_graph_as_the_rule_selects_it(monkey
     assert rows == [["FULLY_CONNECTED", "FLOAT32", False, False, False, False, False, True, 2]]
 
 
+def test_a_rounded_op_is_recorded_in_the_graph_the_float_file_has_it_in(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    a = _on_grid(np, core, 1)
+    rough = np.random.default_rng(7).normal(size=(4, 64)).astype(np.float32)
+    tensors = [
+        _T("x", F32, [1, 64], 0),
+        _T("gptq", F32, [4, 64], 20),
+        _T("rough", F32, [4, 64], 21),
+        _T("out", F32, [1, 4], 0),
+    ]
+    buffers = {
+        b: _Buf(np.ascontiguousarray(v, np.float32).view(np.uint8).reshape(-1))
+        for b, v in {20: a[2], 21: rough}.items()
+    }
+    (tmp_path / "g").write_bytes(b"")
+    graphs = [[_Op(0, [0, 1], 3)], [_Op(0, [0, 2], 3)]]
+    _fake_file(monkeypatch, tensors, [], buffers, graphs=graphs)
+    off = ns["off_grid_fully_connected"](np, core, str(tmp_path / "g"), {"m.a": a[2]}, 32)
+    # The rule's regex selects the name in every graph; the check rounds graph 1's op only.
+    assert off["rounded"] == [[1, "out"]] and off["ops"] == ["out"]
+
+
 def test_a_rounded_op_given_by_its_name_alone_is_refused():
     # A bare name would count an op of that name in every graph as rounded.
     ns = _script()
