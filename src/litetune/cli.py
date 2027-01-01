@@ -4076,6 +4076,7 @@ def _bundle_lora(args: argparse.Namespace) -> int:
         events=_stream(),
     )
     lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in result.checks.checks]
+    lines += [f"  note: {text}" for text in result.record.get("limitations", ())]
     _report({"checks": result.checks.as_dict(), "adapter": result.record}, lambda: lines, args.json)
     if result.artifact is None:
         # Nothing was bundled: the exit code is the check's.
@@ -4237,6 +4238,10 @@ def _bundle(args: argparse.Namespace) -> int:
         structured_output = structured.bundle_section(manifest)
     except structured.SchemaError as exc:
         raise BundleInputError(f"{args.verify_manifest}: {exc}") from exc
+    schema_note = None
+    if structured_output is not None:
+        schema_note = structured.schema_note(structured_output["schema"])
+        structured_output = structured.with_app_schema(structured_output)
     if structured_output is not None and args.declarations is not None:
         raise BundleInputError(
             "--verify-manifest measured a structured-output model, which answers with a JSON "
@@ -4308,6 +4313,7 @@ def _bundle(args: argparse.Namespace) -> int:
         attribution=manifest.get("attribution") or {},
         limitations=tuple(manifest.get("limitations") or ())
         + runtime_notes
+        + ((schema_note,) if schema_note is not None else ())
         + tuple(models.limitations_for(args.base_model))
         # Only when there are declarations to order. A model called without
         # tools cannot be affected by this, and a limitation that does not

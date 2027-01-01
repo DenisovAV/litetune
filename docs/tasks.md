@@ -75,8 +75,8 @@ well have a field called `name`. Every row gives the same schema: a split is one
 contract, and `prepare` refuses rows that give two. The prompt is yours, as
 for any text task: litetune does not put the schema into it.
 
-- **`prepare`** takes the keywords of a design flutter_edge_ai proposes for
-  structured output (not implemented): `type`, `properties`, `required`,
+- **`prepare`** takes the keywords of flutter_edge_ai's
+  `ResponseFormat.jsonSchema`: `type`, `properties`, `required`,
   `additionalProperties: false`, `items`, `enum`, `const`,
   `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
   annotations `title`, `description` and `examples`, and, litetune's own
@@ -89,6 +89,12 @@ for any text task: litetune does not put the schema into it.
   `properties` lists them, so every row is spelled one way. `tune` records the
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
   give another schema.
+  `ResponseFormat.jsonSchema` takes them in a narrower form:
+  one name as a `type`, given at the root, up to 32 nested subschemas, and integers below
+  2^53. Where litetune can spell a row's schema that way, `bundle` writes it beside the schema
+  (`app_schema`, below). For any other, such as one with the `type` list `["string", "null"]`
+  or a root with no `type`, `prepare` and `tune` say before training which key it is, where,
+  and what the package takes there, and train on the schema as it is.
 - **`verify`** scores the rows with `json-schema`, chosen by the rows; a text
   `--scorer` is refused for them. An answer is the generation with its turn markers off, and it has
   to be one JSON value: a code fence or a sentence around it is not one.
@@ -124,7 +130,12 @@ for any text task: litetune does not put the schema into it.
   and the manifest records the constrained run as not applicable, with why.
 - **`bundle`** and `bundle --lora-file` write the schema, its digest, the scorer
   and what the constrained run measured into `structured_output` in the
-  contract (or the LoRA file's `generation`), and refuse `--declarations`.
+  contract (or the LoRA file's `generation`), and refuse `--declarations`. `schema` is the
+  text the model was trained and measured with. Where flutter_edge_ai's
+  `ResponseFormat.jsonSchema` takes it in another form, without `$schema` and `$comment` for
+  one, the contract and the LoRA file have that form too, as `app_schema`: pass it there.
+  A LoRA file's metadata holds 1 MiB. Where a second copy of a long schema does not fit, the
+  file carries `schema` alone, and the report of `bundle --lora-file` says so.
 
 ## Tool calling through the runtime
 

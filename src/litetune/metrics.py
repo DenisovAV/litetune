@@ -1966,8 +1966,9 @@ def read_json_output(text: str) -> tuple[bool, Any]:
 
     The generation with its trailing turn markers off (`_strip_terminators`, as
     `exact-text` forgives them) must be exactly one JSON value: no code fence,
-    no prose before or after it. `structured.parse_json` forgives JSON whitespace
-    around the value and nothing else.
+    no prose before or after it. flutter_edge_ai 2.9.6 reads a reply the same
+    way (lib/src/structured/reply_validation.dart): the whole text decoded, no
+    fence or prose unwrapped, `NonConformingStructuredOutputException` otherwise.
     """
     core, _ = _strip_terminators(text)
     return structured.parse_json(core)
