@@ -800,6 +800,23 @@ def test_a_robot_int4_with_a_quantized_convolution_kernel_fails_the_audit(op):
     assert audit_verdict("fp32", fp32).outcome is Outcome.FAILED
 
 
+@pytest.mark.parametrize("op", ["CONV_2D", "DEPTHWISE_CONV_2D", "CONV_3D", "TRANSPOSE_CONV"])
+def test_a_robot_int4_whose_convolution_kernel_is_computed_from_constants_fails_the_audit(op):
+    # A kernel `weight_audit` cannot read back to one constant (computed by an op that does more
+    # than move one): its dtype is not known, so the int4 layout's float kernel is not shown.
+    row = [op, "UNRESOLVED_CONSTANT", False, False, False, False, False, 1]
+    audit = _audit("int4")
+    audit["weights"] = [*audit["weights"], row]
+    check = audit_verdict("int4", audit)
+    assert check.outcome is Outcome.FAILED, check.detail
+    assert f"1 {op} weight(s) are UNRESOLVED_CONSTANT, not FLOAT32" in check.detail
+    # The other precisions do not hold their kernels to a dtype here.
+    for recipe in ("fp32", "fp16", "int8"):
+        other = _audit(recipe)
+        other["weights"] = [*other["weights"], row]
+        assert audit_verdict(recipe, other).outcome is Outcome.PASSED
+
+
 def test_a_vla_recipe_without_its_weights_is_could_not_check():
     for recipe in ("fp32", "fp16", "int8", "int4"):
         assert audit_verdict(recipe, {**_audit(recipe), "weights": None}).outcome is (
@@ -1589,6 +1606,13 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
         _WTensor(i8, [768, 16, 16, 3], 11, _WQuant(scales=768)),  # 12 an int8 conv kernel
         _WTensor(f32, [1, 32, 32, 3], 0),  # 13 a picture
         _WTensor(f32, [1, 3, 3, 64], 12),  # 14 a float32 depthwise kernel
+        _WTensor(i8, [3, 3, 64], 13, _WQuant(scales=64)),  # 15 an int8 kernel stored 3-D
+        _WTensor(i8, [1, 3, 3, 64], 0),  # 16 EXPAND_DIMS of it
+        _WTensor(f32, [1, 3, 3, 64], 0),  # 17 DEQUANTIZE of that, the kernel a conv reads
+        _WTensor(f32, [1, 3, 3, 64], 14),  # 18 a float32 constant
+        _WTensor(f32, [1, 3, 3, 64], 15),  # 19 another
+        _WTensor(f32, [1, 3, 3, 64], 0),  # 20 their product: computed from constants alone
+        _WTensor(f32, [1, 3, 3, 64], 0),  # 21 the picture times 18: an activation
     ]
     tensors[1].name = "first/fc"
     tensors[9].name = "second/fc"
@@ -1603,8 +1627,15 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
         _FbOp(3, [11, 7], 9),  # GATHER of an activation
         _FbOp(4, [13, 12], 9),  # CONV_2D: its kernel, the second input
         _FbOp(5, [13, 14], 9),  # DEPTHWISE_CONV_2D
+        _FbOp(6, [15], 16),  # EXPAND_DIMS 15 -> 16
+        _FbOp(2, [16], 17),  # DEQUANTIZE 16 -> 17
+        _FbOp(5, [13, 17], 9),  # DEPTHWISE_CONV_2D of the int8 kernel behind both
+        _FbOp(7, [18, 19], 20),  # MUL of two constants
+        _FbOp(4, [13, 20], 9),  # CONV_2D whose kernel is that product
+        _FbOp(7, [13, 18], 21),  # MUL of the picture and a constant
+        _FbOp(4, [13, 21], 9),  # CONV_2D whose kernel is an activation: not a weight
     ]
-    codes = [fc, emb, deq, gather, 3, 4]
+    codes = [fc, emb, deq, gather, 3, 4, 70, 18]
 
     class Code:
         def __init__(self, builtin: int) -> None:
@@ -1660,6 +1691,8 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
             "BATCH_MATMUL": 126,
             "TRANSPOSE": 39,
             "RESHAPE": 22,
+            "EXPAND_DIMS": 70,
+            "SQUEEZE": 43,
             "CONV_2D": 3,
             "DEPTHWISE_CONV_2D": 4,
             "CONV_3D": 113,
@@ -1687,6 +1720,8 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
             ["GATHER", "FLOAT32", False, False, False, False, False, 1],
             ["CONV_2D", "INT8", True, False, False, False, False, 1],
             ["DEPTHWISE_CONV_2D", "FLOAT32", False, False, False, False, False, 1],
+            ["DEPTHWISE_CONV_2D", "INT8", True, False, False, False, False, 1],
+            ["CONV_2D", "UNRESOLVED_CONSTANT", False, False, False, False, False, 1],
         ],
         key=str,
     )

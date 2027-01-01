@@ -1399,6 +1399,9 @@ def _counts(value: Any) -> dict[str, int] | None:
 # float linear weight, or a quantized convolution kernel, fails its audit. The other recipes'
 # convolution kernels are not held here (`weight_problems` skips them).
 CONVOLUTIONS: Final = frozenset({"CONV_2D", "DEPTHWISE_CONV_2D", "CONV_3D", "TRANSPOSE_CONV"})
+# `weight_audit`'s dtype for a convolution kernel computed from constants by an op that is not
+# only a move of one: held to FLOAT32 under VLA_INT4 like any kernel, so it fails there.
+UNRESOLVED_KERNEL: Final = "UNRESOLVED_CONSTANT"
 
 
 def expected_weight(
@@ -1445,7 +1448,9 @@ def weight_problems(resolved: str, weights: Any) -> list[str] | None:
         wanted = expected_weight(
             resolved, op, bool(unaligned), bool(single_block), bool(flattening)
         )
-        if wanted is None and op in CONVOLUTIONS:
+        if op in CONVOLUTIONS and (
+            wanted is None or (dtype == UNRESOLVED_KERNEL and resolved != VLA_INT4)
+        ):
             continue
         if wanted is None:
             return None
@@ -2508,13 +2513,26 @@ def weight_audit(path, block, marked=None):
         for g in range(model.SubgraphsLength()):
             sub = model.Subgraphs(g)
             source = constant_source(schema, model, sub, codes)
+            computed = from_constants(model, sub)
             for o in range(sub.OperatorsLength()):
                 op = sub.Operators(o)
                 kind, slot = read_by.get(codes[op.OpcodeIndex()], (None, None))
                 if kind is None or op.InputsLength() < 2:
                     continue
                 slots = (0, 1) if kind == "BATCH_MATMUL" else (slot,)
-                for index in (source(op.Inputs(i)) for i in slots if op.Inputs(i) >= 0):
+                for i in slots:
+                    if op.Inputs(i) < 0:
+                        continue
+                    index = source(op.Inputs(i))
+                    if index is None and kind in CONVOLUTION_KINDS and computed(
+                            op.Inputs(i)):
+                        # A kernel computed from constants by an op that is not only a move of
+                        # one: its dtype is not read, so no rule can pass it.
+                        key = (g, op.Inputs(i), kind)
+                        found.setdefault(key, [kind, UNRESOLVED_KERNEL, False, False, False,
+                                               False, False,
+                                               *(() if marked is None else (False,))])
+                        continue
                     if index is None:
                         # Attention's products read two activations: no constant.
                         continue
@@ -2531,13 +2549,48 @@ def weight_audit(path, block, marked=None):
     return [[*k, n] for k, n in sorted(counts.items(), key=str)]
 
 
+# A convolution kernel computed from constants by an op that is not only a move of one
+# (`constant_source`): `weight_audit`'s dtype for it (the host's vla_litert.UNRESOLVED_KERNEL).
+UNRESOLVED_KERNEL = "UNRESOLVED_CONSTANT"
+CONVOLUTION_KINDS = ("CONV_2D", "DEPTHWISE_CONV_2D", "CONV_3D", "TRANSPOSE_CONV")
+
+
+def from_constants(model, sub):
+    """A function from a tensor index of `sub` to whether it is computed from constants alone:
+    a constant, or the output of an op every input of which is (a graph's input, or an op's
+    output from one, is not)."""
+    made_by = {}
+    for o in range(sub.OperatorsLength()):
+        op = sub.Operators(o)
+        made_by[op.Outputs(0)] = [op.Inputs(i) for i in range(op.InputsLength())]
+    known = {}
+
+    def constant(index, seen=()):
+        if index in known:
+            return known[index]
+        tensor = sub.Tensors(index)
+        data = model.Buffers(tensor.Buffer()) if tensor.Buffer() > 0 else None
+        if data is not None and (data.DataLength() > 0 or data.Offset() > 1):
+            got = True
+        elif index not in made_by or index in seen:
+            got = False
+        else:
+            got = all(constant(i, (*seen, index)) for i in made_by[index] if i >= 0)
+        known[index] = got
+        return got
+
+    return constant
+
+
 def constant_source(schema, model, sub, codes):
     """A function from a tensor index of `sub` to the constant it is (one whose buffer holds
-    data), through the DEQUANTIZE, TRANSPOSE and RESHAPE ops that only move a constant's values,
-    or None for an activation. Given a list `moved`, it appends the TRANSPOSE or RESHAPE codes
-    passed. The dtype audit and the grid check both resolve constants with it."""
+    data), through the DEQUANTIZE, TRANSPOSE, RESHAPE, EXPAND_DIMS and SQUEEZE ops that only move
+    a constant's values, or None for an activation. Given a list `moved`, it appends the codes
+    passed other than DEQUANTIZE. The dtype audit and the grid check both resolve constants with
+    it."""
     through = {schema.BuiltinOperator.DEQUANTIZE, schema.BuiltinOperator.TRANSPOSE,
-               schema.BuiltinOperator.RESHAPE}
+               schema.BuiltinOperator.RESHAPE, schema.BuiltinOperator.EXPAND_DIMS,
+               schema.BuiltinOperator.SQUEEZE}
     made_by = {}
     for o in range(sub.OperatorsLength()):
         op = sub.Operators(o)

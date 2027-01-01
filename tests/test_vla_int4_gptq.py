@@ -606,6 +606,8 @@ def _fake_file(
             "EMBEDDING_LOOKUP": LOOKUP,
             "TRANSPOSE": TRANSPOSE,
             "RESHAPE": RESHAPE,
+            "EXPAND_DIMS": 70,
+            "SQUEEZE": 43,
             "CONV_2D": CONV,
             "DEPTHWISE_CONV_2D": DEPTHWISE,
             "CONV_3D": CONV3D,
