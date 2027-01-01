@@ -2936,3 +2936,19 @@ def test_gptq_takes_the_longest_stack_without_a_decoder_to_ask(gptq_script_modul
     first, second = _stack(24), _stack(24)
     assert gptq_script_module.decoder_layers(_Module(first, second), _FAKE_TORCH) is first
     assert gptq_script_module.decoder_layers(_Module(_Linear()), _FAKE_TORCH) is None
+
+
+@pytest.mark.parametrize(
+    ("entry", "named"),
+    [
+        ({"tensor": "t3", "block": 64}, "first: t3)"),
+        ({"subgraph": 1, "op": "w;out", "op_name_not_unique": True}, "first: op w;out (graph 1))"),
+    ],
+)
+def test_the_verdict_names_what_the_first_entry_not_in_blocks_of_32_is_about(entry, named):
+    # An entry about an op (an output name two fully connected ops share) carries no tensor:
+    # the op is named instead.
+    a = np.arange(64, dtype=np.float32).reshape(2, 32)
+    report = gptq_core.match_exact([("t0", a)], {"x.weight": a})
+    verdict = int4_gptq.judge(report | {"not_int4_block32": [entry]})
+    assert not verdict.passed and named in verdict.detail

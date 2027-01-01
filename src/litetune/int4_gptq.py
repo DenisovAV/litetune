@@ -1616,6 +1616,16 @@ class BundleCheck:
     observed: dict[str, Any] = field(default_factory=dict)
 
 
+def _first_named(entry: Mapping[str, Any]) -> str:
+    """What a `not_int4_block32` entry is about: its tensor, or the op an entry about an op
+    (an output name two ops share, "op_name_not_unique") names instead."""
+    if entry.get("tensor") is not None:
+        return str(entry["tensor"])
+    if entry.get("op") is not None:
+        return f"op {entry['op']} (graph {entry.get('subgraph', 0)})"
+    return "an entry that names no tensor"
+
+
 def judge(report: dict[str, Any], writer: str = "the GPTQ step") -> BundleCheck:
     """The verdict on `COMPARE_SCRIPT`'s report.
 
@@ -1638,7 +1648,7 @@ def judge(report: dict[str, Any], writer: str = "the GPTQ step") -> BundleCheck:
         return BundleCheck(
             False,
             f"{len(other)} fully connected weights in the bundle are not int4 in blocks of 32 "
-            f"(first: {other[0].get('tensor')}), where GPTQ put every one on that grid",
+            f"(first: {_first_named(other[0])}), where GPTQ put every one on that grid",
             summary,
         )
     if unmatched:
