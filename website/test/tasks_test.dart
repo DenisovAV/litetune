@@ -36,6 +36,7 @@ void main() {
     // The tasks the row names, each a section of the file.
     expect(tasks, contains('Text in, text out'));
     expect(tasks, contains('Robot actions: a VLA policy'));
+    expect(tasks, contains('Speech to text: a Whisper'));
     expect(tasks, contains('Tool calling through the runtime'));
     expect(tasks, contains('Structured output: JSON by a schema'));
     expect(
@@ -55,6 +56,7 @@ void main() {
         'Audio clips',
         'Robot policies: SmolVLA',
         'Robot policies: GR00T N1.7',
+        'Speech to text: Whisper',
       ]),
     );
   });
@@ -79,8 +81,9 @@ void main() {
   });
 
   test('carries no score', () {
-    // A version inside a model's name (`LFM2.5`) is a name, not a score.
-    final name = RegExp(r'[A-Za-z]+\d+\.\d+');
+    // A version inside a model's name (`LFM2.5`, `π0.5`, `Nemotron 3.5`) is a
+    // name, not a score.
+    final name = RegExp(r'\p{L}+\d+\.\d+|Nemotron \d+\.\d+', unicode: true);
     for (final text in [Tasks.heading, Tasks.tasks, Tasks.inputs]) {
       expect(
         text.replaceAll(name, ''),

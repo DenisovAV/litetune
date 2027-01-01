@@ -106,6 +106,7 @@ from typing import Any, Final, Literal
 
 from litetune import devices, envs, int4_gptq, recipes
 from litetune.checks import Check, CheckSet, Outcome
+from litetune.decisions import state_problem
 from litetune.embedding_export import (
     EMBEDDING_CONVERT_SCHEMA,
     EXPORT_KIND,
@@ -369,7 +370,11 @@ def calibration_texts(model: Path) -> tuple[list[str], Path]:
 
 
 def _row_texts(path: Path, model: Path, limit: int | None) -> tuple[list[str], Path]:
-    """The texts of the rows `tune` wrote at `path`, the first `limit` (all for None)."""
+    """The texts of the rows `tune` wrote at `path`, the first `limit` (all for None).
+
+    Each text is a decision state, checked as `prepare` checks one: a file
+    written by hand or by another release reaches here without `tune`.
+    """
     if not path.is_file():
         raise EncoderExportError(
             f"there is no {path.name} beside {model}: convert reads the rows `tune` wrote into "
@@ -386,6 +391,9 @@ def _row_texts(path: Path, model: Path, limit: int | None) -> tuple[list[str], P
                 text = row.get("text") if isinstance(row, dict) else None
                 if not isinstance(text, str):
                     raise EncoderExportError(f"{path}:{lineno} has no 'text'")
+                problem = state_problem(text)
+                if problem is not None:
+                    raise EncoderExportError(f"{path}:{lineno}: {problem}")
                 texts.append(text)
                 if len(texts) == limit:
                     break

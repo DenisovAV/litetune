@@ -20,6 +20,7 @@ import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:litetune_website/measurements/measurements_page.dart';
 import 'package:test/test.dart';
 
@@ -28,6 +29,7 @@ const allCards = [
   ...LlmModels.measured,
   ...EmbeddingModels.measured,
   ...RobotModels.measured,
+  ...SpeechModels.measured,
 ];
 
 /// The page's own spelling, not a second copy of it. There used to be one
@@ -326,9 +328,15 @@ void main() {
     // InternVL3, each in its own subsection, and *MiniCPM5, Granite 4.1,
     // FunctionGemma and the tool path as ONNX folders* those three and Qwen3-0.6B,
     // and *bge-small-en-v1.5: a decider fine-tuned and exported* its ONNX graph,
-    // and each robot policy's own section its ONNX graphs in ONNX Runtime;
-    // docs/formats.md says the other sizes `convert onnx` takes were not
-    // measured on that path, so no other card may claim it.
+    // each robot policy's own section its ONNX graphs in ONNX Runtime, and
+    // *Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips* four
+    // Gemma 4 and Bolt checkpoints, each in its own subsection, and *Speech
+    // to text: Whisper on FLEURS Swahili* three Whispers; docs/formats.md
+    // says the other sizes `convert onnx` takes were not
+    // measured on that path, so no other card may claim it. The robot
+    // policies' ONNX graphs ran in ONNX Runtime on a CPU in their own
+    // sections, which the cards link (SmolVLA's *ONNX: fp16*, *GR00T N1.7 as
+    // ONNX*, π0.5's LIBERO run of its ONNX int8).
     final withOnnx = [
       for (final model in allCards)
         if (model.runtimes.any((run) => run.target == RunTarget.onnxCpu))
@@ -348,12 +356,20 @@ void main() {
       'LiquidAI/LFM2.5-230M',
       'LiquidAI/LFM2-700M',
       'LiquidAI/LFM2.5-2.6B',
+      'google/gemma-4-E2B-it',
+      'google/gemma-4-E4B-it',
+      'nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16',
+      'nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16',
       'LiquidAI/LFM2.5-VL-450M',
       'HuggingFaceTB/SmolVLM2-500M-Video-Instruct',
       'OpenGVLab/InternVL3-1B-hf',
       'BAAI/bge-small-en-v1.5',
       'lerobot/smolvla_libero',
       'nvidia/gr00t17-lerobot-libero_spatial-640',
+      'lerobot/pi05_libero_finetuned_v044',
+      'openai/whisper-tiny',
+      'openai/whisper-base',
+      'openai/whisper-small',
     ]);
     expect(
       LlmModels.onnxFolders,
@@ -389,14 +405,34 @@ void main() {
             'OpenGVLab/InternVL3-1B-hf' => anchorFor(
               'InternVL3-1B on beans pictures',
             ),
-            'BAAI/bge-small-en-v1.5' => anchorFor(
-              'bge-small-en-v1.5: a decider fine-tuned and exported',
-            ),
             'lerobot/smolvla_libero' => anchorFor(
               'A robot policy: SmolVLA in LIBERO',
             ),
             'nvidia/gr00t17-lerobot-libero_spatial-640' => anchorFor(
               'A robot policy: GR00T N1.7 in LIBERO',
+            ),
+            'openai/whisper-tiny' ||
+            'openai/whisper-base' ||
+            'openai/whisper-small' => anchorFor(
+              'Whisper conversion cost on the CPU',
+            ),
+            'lerobot/pi05_libero_finetuned_v044' => anchorFor(
+              'A robot policy: π0.5 in LIBERO',
+            ),
+            'BAAI/bge-small-en-v1.5' => anchorFor(
+              'bge-small-en-v1.5: a decider fine-tuned and exported',
+            ),
+            'google/gemma-4-E2B-it' => anchorFor(
+              'Gemma 4 E2B on beans and Speech Commands',
+            ),
+            'google/gemma-4-E4B-it' => anchorFor(
+              'Gemma 4 E4B on beans and Speech Commands',
+            ),
+            'nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16' => anchorFor(
+              'Nemotron 3.5 Bolt E2B on beans and Speech Commands',
+            ),
+            'nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16' => anchorFor(
+              'Nemotron 3.5 Bolt E4B on beans and Speech Commands',
             ),
             _ => LlmModels.onnxFolders,
           });
@@ -428,7 +464,13 @@ void main() {
               '${model.name}: ${run.target.label} links to #${run.anchor}, '
               'which never names ${model.hubId}',
         );
-        for (final word in _runtimeWords[run.target]!) {
+        // A robot policy's ONNX graphs run in ONNX Runtime itself, not GenAI.
+        // Whisper has a LiteRT format too, and its ONNX runs in GenAI.
+        final policy = RobotModels.measured.contains(model);
+        final words = policy && run.target == RunTarget.onnxCpu
+            ? const ['ONNX Runtime', 'CPU']
+            : _runtimeWords[run.target]!;
+        for (final word in words) {
           expect(
             word.split('|').any(section.contains),
             isTrue,

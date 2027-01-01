@@ -8,7 +8,8 @@
 | ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout, and its bundled runtime is CPU-only; no folder has been run in it | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
 | bge-small-en-v1.5's `.litertlm` or ONNX graph (`model.onnx`) ([bge-small-en-v1.5](models.md#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint)) | LiteRT-LM's `EmbeddingEngine` for the `.litertlm`; ONNX Runtime for `model.onnx`, one graph rather than an onnxruntime-genai folder | `flutter_edge_ai`'s `EmbeddingModel.createDecider`, which the decider is trained for; the graph's output is the name `flutter_edge_ai_onnx`'s embedding backend reads. No file has been run in either | `.litertlm`: CPU, GPU; `model.onnx`: CPU, WebGPU. Measured on a Mac only |
 | `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | Google's prebuilt builds apply the file: LiteRT-LM 0.20.0's and 0.21.0's PyPI wheels and the C API library in LiteRT-LM's v0.20.1 release; so do litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport). A build from the public v0.20.0, v0.20.1 or v0.21.0 source refuses it ("Lora is not supported.", `resource_manager.cc`) | through litertlm_dart 0.20.1, measured in a Flutter app on one phone with q, k, v, o files on bases with attention slots only | CPU, and that phone's GPU, for those files; a Mac's CPU and GPU through the v0.20.1 C API library; `verify --lora-file` measures the CPU only |
-| a robot policy's LiteRT files (`model.tflite`; GR00T N1.7's four graphs) or ONNX graphs (`model.onnx`; GR00T N1.7's five) ([a VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)) | [LiteRT](https://github.com/google-ai-edge/LiteRT)'s CompiledModel for `model.tflite`; ONNX Runtime for `model.onnx`. The app does what LeRobot's processors do around the graph, as the folder's `convert.json` says | none has been run in one; litetune has run the files through ai-edge-litert and ONNX Runtime in Python | `model.tflite`: CPU, and a Mac's Metal GPU, int8 and int4 with constant tensor sharing on; `model.onnx`: CPU |
+| a Whisper's `.litertlm` (`<precision>/model.litertlm`, the graph, its speech-to-text metadata and the tokenizer, with the tokenizer and processor files beside it), that graph as a bare `<precision>/model.tflite` (`convert tflite`), or ONNX folder ([a Whisper](formats.md#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx)) | [LiteRT](https://github.com/google-ai-edge/LiteRT)'s CompiledModel for the graph the app copies out of the `.litertlm`, or for the bare `model.tflite`; onnxruntime-genai for the ONNX folder | [`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech)'s Whisper profile calls the graph's two signatures, `encode` and `decode` | `.litertlm`: CPU; the same graph as a bare `model.tflite`: CPU and a Mac's Metal GPU, all four precisions ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-whisper-files-on-a-mac-metal-gpu)); ONNX: CPU, CUDA, WebGPU |
+| a robot policy's LiteRT files (`model.tflite`; GR00T N1.7's and π0.5's four graphs) or ONNX graphs (`model.onnx`; GR00T N1.7's five, π0.5's four) ([a VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)) | [LiteRT](https://github.com/google-ai-edge/LiteRT)'s CompiledModel for `model.tflite`; ONNX Runtime for `model.onnx`. The app does what LeRobot's processors do around the graph, as the folder's `convert.json` says | litetune runs the files through ai-edge-litert and ONNX Runtime in Python, as an app would through the runtime named | `model.tflite`: CPU, and a Mac's Metal GPU, int8 and int4 with constant tensor sharing on; `model.onnx`: CPU; π0.5's, all four recipes: LiteRT on the CPU, a Mac's Metal GPU and an NVIDIA L4, ONNX on the CPU, WebGPU on a Mac and CUDA |
 
 To try a `.litertlm` on a phone without writing an app, Google's
 [AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads the file.
@@ -131,8 +132,11 @@ android:required="false"/>` (plus the `-pixel`/`-car` names the loader also
 tries) or the runtime reports "Can not find OpenCL library on this device":
 in that case it is the missing declaration, not the device — though the
 same string covers devices with no public OpenCL at all. Set an output cap
-and a `maxNumTokens`: a bundle's KV cache is 4096 (a base with LoRA slots 2048 by
-default, an LLM bundle compiled for an NPU 1024 by default) and a run that does not stop fills it (13 of 20 GPU rows ran to 3,500 `<pad>` tokens and 53 s each
+and a `maxNumTokens`: a bundle's KV cache is 4096 (a SmolVLM2-500M bundle's 8192, which the
+`maxNumTokens` the app passes replaces on every backend, so pass at least 8192 for a video,
+and which the GPU outside Apple platforms does not take from the bundle when the app passes
+none; flutter_edge_ai passes its `maxTokens` as it, 1024 unless set; a base with
+LoRA slots 2048 by default, an LLM bundle compiled for an NPU 1024 by default) and a run that does not stop fills it (13 of 20 GPU rows ran to 3,500 `<pad>` tokens and 53 s each
 before the fp32 fix; capping at 1024 cut that to 6 s by cutting the garbage,
 not by fixing it). And give `EngineConfig.cacheDir` a writable directory.
 
@@ -191,16 +195,22 @@ folder or an NPU file gets none.
 
 ## Decision models and prompt modes
 
-A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, which
-is a proposal ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an
-embedding model's file, EmbeddingGemma 2's or bge-small-en-v1.5's, for its `EmbeddingModel.createDecider`
+A decision model carries its question, options and calibration inside the `.litertlm`
+([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an
+embedding model's file, EmbeddingGemma 2's or bge-small-en-v1.5's, is for flutter_edge_ai's
+`EmbeddingModel.createDecider`
 ([Decisions on an embedding model](tasks.md#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 The section's `method` says how its options were scored: `rewind`, one session
 rewound to the prompt after each option, or `fresh_engine`, each option on an Engine
-and session of its own, never rewound. A decider has to score them that way;
-Qwen 3.5's, LFM2's and LFM2.5's sections say `fresh_engine`, because a rewound session
-keeps their recurrent and short-convolution state
+and session of its own, never rewound. Qwen 3.5's, LFM2's and LFM2.5's sections say
+`fresh_engine`, because a rewound session keeps their recurrent and short-convolution state
 ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
+
+- **`rewind`**: flutter_edge_ai's `InferenceModel.createDecider` (2.9.6, experimental)
+  scores the options from the section and applies its calibration.
+- **`fresh_engine`**: use the call `bundle` prints, in `contract.json` as `decision.dart`.
+  It sends the same prompt and the model writes the option's id, without a probability, so
+  the abstain threshold is not applied.
 
 A model trained on prompts the app renders (`prerendered`) has to be called that way, and a tool-calling model
 measured through the runtime's tool path has to be served the way it was measured:

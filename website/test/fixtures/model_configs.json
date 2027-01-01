@@ -1,5 +1,5 @@
 {
-  "_comment": "Read 2026-12-24 from each card's config.json on the Hugging Face Hub at the card's revision: whether vision_config and audio_config are set (non-null). What the model takes, not what litetune trains it on. model_inputs_test.dart checks every card's inputs against this.",
+  "_comment": "Read 2026-12-24 from each card's config.json on the Hugging Face Hub at the card's revision: whether vision_config and audio_config are set (non-null). video and video_evidence read 2026-12-27 at the same revisions, for a checkpoint with a vision tower, from its config.json, preprocessor_config.json, processor_config.json, video_preprocessor_config.json and chat template by litetune's inputs.video_evidence: video is true where any of them says the checkpoint takes video, and false for a checkpoint with no vision tower. What the model takes, not what litetune trains it on. model_inputs_test.dart checks every card's inputs against this.",
   "models": {
     "google/functiongemma-270m-it": {
       "revision": "main (2026-12-24; the card pins none)",
@@ -7,7 +7,9 @@
         "Gemma3ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "google/gemma-3-270m-it": {
       "revision": "ac82b4e8",
@@ -15,7 +17,9 @@
         "Gemma3ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "google/gemma-3-1b-it": {
       "revision": "dcc83ea8",
@@ -23,7 +27,9 @@
         "Gemma3ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "Qwen/Qwen3-0.6B": {
       "revision": "c1899de2",
@@ -31,7 +37,9 @@
         "Qwen3ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "Qwen/Qwen3-1.7B": {
       "revision": "70d244cc",
@@ -39,7 +47,9 @@
         "Qwen3ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "Qwen/Qwen3-8B": {
       "revision": "b968826d",
@@ -47,7 +57,9 @@
         "Qwen3ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "Qwen/Qwen2.5-0.5B-Instruct": {
       "revision": "7ae55760",
@@ -55,7 +67,9 @@
         "Qwen2ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "Qwen/Qwen2.5-1.5B-Instruct": {
       "revision": "989aa798",
@@ -63,7 +77,9 @@
         "Qwen2ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "Qwen/Qwen3.5-0.8B": {
       "revision": "2fc06364",
@@ -71,7 +87,13 @@
         "Qwen3_5ForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": false
+      "audio_config": false,
+      "video": true,
+      "video_evidence": [
+        "config.json video_token_id",
+        "video_preprocessor_config.json",
+        "chat template video branch"
+      ]
     },
     "Qwen/Qwen3.5-2B": {
       "revision": "15852e8c",
@@ -79,7 +101,13 @@
         "Qwen3_5ForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": false
+      "audio_config": false,
+      "video": true,
+      "video_evidence": [
+        "config.json video_token_id",
+        "video_preprocessor_config.json",
+        "chat template video branch"
+      ]
     },
     "Qwen/Qwen3.5-4B": {
       "revision": "851bf6e8",
@@ -87,7 +115,13 @@
         "Qwen3_5ForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": false
+      "audio_config": false,
+      "video": true,
+      "video_evidence": [
+        "config.json video_token_id",
+        "video_preprocessor_config.json",
+        "chat template video branch"
+      ]
     },
     "openbmb/MiniCPM5-1B": {
       "revision": "87179e5c",
@@ -95,7 +129,9 @@
         "LlamaForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "ibm-granite/granite-4.1-3b": {
       "revision": "c0650403",
@@ -103,7 +139,9 @@
         "GraniteForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "LiquidAI/LFM2.5-350M": {
       "revision": "9921cd4d",
@@ -111,7 +149,9 @@
         "Lfm2ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "LiquidAI/LFM2.5-230M": {
       "revision": "40cb2ad3",
@@ -119,7 +159,9 @@
         "Lfm2ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "LiquidAI/LFM2-700M": {
       "revision": "86f49fc9",
@@ -127,7 +169,9 @@
         "Lfm2ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "LiquidAI/LFM2.5-2.6B": {
       "revision": "7141b56c",
@@ -135,7 +179,9 @@
         "Lfm2ForCausalLM"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "google/gemma-4-E2B-it": {
       "revision": "3e22461f",
@@ -143,7 +189,13 @@
         "Gemma4ForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": true
+      "audio_config": true,
+      "video": true,
+      "video_evidence": [
+        "config.json video_token_id",
+        "processor_config.json video_processor",
+        "chat template video branch"
+      ]
     },
     "google/gemma-4-E4B-it": {
       "revision": "4ecc2ba6",
@@ -151,7 +203,13 @@
         "Gemma4ForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": true
+      "audio_config": true,
+      "video": true,
+      "video_evidence": [
+        "config.json video_token_id",
+        "processor_config.json video_processor",
+        "chat template video branch"
+      ]
     },
     "google/gemma-4-31B-it": {
       "revision": "842da379",
@@ -159,7 +217,13 @@
         "Gemma4ForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": false
+      "audio_config": false,
+      "video": true,
+      "video_evidence": [
+        "config.json video_token_id",
+        "processor_config.json video_processor",
+        "chat template video branch"
+      ]
     },
     "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16": {
       "revision": "a72c56a6",
@@ -167,7 +231,13 @@
         "Gemma4ForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": true
+      "audio_config": true,
+      "video": true,
+      "video_evidence": [
+        "config.json video_token_id",
+        "processor_config.json video_processor",
+        "chat template video branch"
+      ]
     },
     "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16": {
       "revision": "45cdd367",
@@ -175,7 +245,13 @@
         "Gemma4ForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": true
+      "audio_config": true,
+      "video": true,
+      "video_evidence": [
+        "config.json video_token_id",
+        "processor_config.json video_processor",
+        "chat template video branch"
+      ]
     },
     "LiquidAI/LFM2.5-VL-450M": {
       "revision": "fc6221ca",
@@ -183,7 +259,9 @@
         "Lfm2VlForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     },
     "HuggingFaceTB/SmolVLM2-500M-Video-Instruct": {
       "revision": "4cde9d20",
@@ -191,7 +269,11 @@
         "SmolVLMForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": false
+      "audio_config": false,
+      "video": true,
+      "video_evidence": [
+        "preprocessor_config.json video_sampling"
+      ]
     },
     "OpenGVLab/InternVL3-1B-hf": {
       "revision": "014c0583",
@@ -199,7 +281,11 @@
         "InternVLForConditionalGeneration"
       ],
       "vision_config": true,
-      "audio_config": false
+      "audio_config": false,
+      "video": true,
+      "video_evidence": [
+        "chat template video branch"
+      ]
     },
     "google/embeddinggemma-2": {
       "revision": "914f7f89",
@@ -207,7 +293,13 @@
         "EmbeddingGemma2Model"
       ],
       "vision_config": true,
-      "audio_config": true
+      "audio_config": true,
+      "video": true,
+      "video_evidence": [
+        "config.json video_token_id",
+        "processor_config.json video_processor",
+        "chat template video branch"
+      ]
     },
     "BAAI/bge-small-en-v1.5": {
       "revision": "5c38ec7c",
@@ -215,7 +307,9 @@
         "BertModel"
       ],
       "vision_config": false,
-      "audio_config": false
+      "audio_config": false,
+      "video": false,
+      "video_evidence": []
     }
   }
 }

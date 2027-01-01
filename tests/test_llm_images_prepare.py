@@ -19,10 +19,11 @@ from litetune.checks import Outcome
 from litetune.images import PillowImageInspector
 from litetune.llm_images import IMAGE_MODEL, split_images
 from litetune.prepare import (
-    IMAGES_IGNORED,
+    IMAGES_NOT_READ,
     LENGTH_CHECK,
     LLM_IMAGE_LENGTHS,
     LLM_IMAGES_READ,
+    LLM_IMAGES_READ_SINCE,
     PrepareError,
     PrepareRequest,
     prepare,
@@ -170,15 +171,37 @@ def test_prerendered_prompts_with_pictures_are_refused(tmp_path):
         prepare(_request(tmp_path, rows))
 
 
-def test_another_family_ignores_an_image_and_says_so(tmp_path):
+# One id of each LLM family litetune tunes that does not read pictures.
+NO_PICTURES = (
+    "google/functiongemma-270m-it",
+    "google/gemma-3-270m-it",
+    "google/gemma-4-26B-A4B-it",
+    "Qwen/Qwen3-0.6B",
+    "Qwen/Qwen3.5-4B",
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    "ibm-granite/granite-4.1-3b",
+    "openbmb/MiniCPM5-1B",
+    "LiquidAI/LFM2-700M",
+    "LiquidAI/LFM2.5-350M",
+    "LiquidAI/LFM2.5-2.6B",
+)
+
+
+@pytest.mark.parametrize("model", NO_PICTURES)
+def test_a_model_litetune_reads_no_pictures_for_refuses_rows_with_one(tmp_path, model):
+    # Trained as their text alone, the rows would teach answers to pictures the model never sees.
     rows = [{"prompt": f"q{i}", "completion": "a", "image": "pics/x.png"} for i in range(40)]
-    result = prepare(_request(tmp_path, rows, base_model="Qwen/Qwen3-0.6B", images=None))
-    assert result.images is None
-    assert result.outcome is not Outcome.FAILED
-    said = IMAGES_IGNORED.format(count=40, model="Qwen/Qwen3-0.6B")
-    assert said in result.limitations
-    # The split is the text it always was: no picture, no digest.
-    assert all("image_sha256" not in r for r in _records(tmp_path / "split" / "train.jsonl"))
+    with pytest.raises(PrepareError, match=r"carry an 'image'") as refused:
+        prepare(_request(tmp_path, rows, base_model=model, images=None))
+    assert model in str(refused.value)
+    assert not (tmp_path / "split" / "train.jsonl").exists()
+
+
+def test_the_picture_refusal_names_the_models_that_take_pictures(tmp_path):
+    rows = [{"prompt": f"q{i}", "completion": "a", "image": "pics/x.png"} for i in range(40)]
+    with pytest.raises(PrepareError) as refused:
+        prepare(_request(tmp_path, rows, base_model="Qwen/Qwen3-0.6B", images=None))
+    assert str(refused.value) == IMAGES_NOT_READ.format(count=40, model="Qwen/Qwen3-0.6B")
 
 
 def test_no_model_with_pictures_is_refused(tmp_path):
@@ -192,14 +215,48 @@ def test_no_model_with_pictures_is_refused(tmp_path):
     [
         "google/gemma-4-E2B",
         "someone/gemma-4-e2b-it-mirror",
-        # Post-trained from it: refused by name, not trained as its text.
-        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
     ],
 )
 def test_another_id_of_the_image_family_is_refused_naming_the_one(tmp_path, model):
     rows = _rows(tmp_path)
     with pytest.raises(PrepareError, match=r"pass --base-model google/gemma-4-E2B-it"):
         prepare(_request(tmp_path, rows, base_model=model, images=None))
+
+
+@pytest.mark.parametrize(
+    ("model", "named"),
+    [
+        ("google/gemma-4-E4B", "google/gemma-4-E4B-it"),
+        ("someone/gemma-4-e4b-it-mirror", "google/gemma-4-E4B-it"),
+        ("google/gemma-4-31B", "google/gemma-4-31B-it"),
+    ],
+)
+def test_another_id_of_a_new_gemma_4_family_is_refused_naming_its_own(tmp_path, model, named):
+    rows = _rows(tmp_path)
+    with pytest.raises(PrepareError, match=rf"pass --base-model {named}"):
+        prepare(_request(tmp_path, rows, base_model=model, images=None))
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/gemma-4-E4B-it",
+        "google/gemma-4-31B-it",
+        # Post-trained from Gemma 4 E2B, and a model of its own now: its rows are read.
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+    ],
+)
+def test_the_other_gemma_4_models_read_their_pictures(tmp_path, model):
+    result = prepare(_request(tmp_path, base_model=model))
+    assert result.outcome is not Outcome.FAILED
+    assert result.images is not None
+    records = [*_records(tmp_path / "split" / "train.jsonl")]
+    assert records and all(r["image"] == f"images/{r['image_sha256']}.jpg" for r in records)
+    said = LLM_IMAGES_READ_SINCE[model]
+    assert said in result.limitations
+    assert model in said
+    assert LLM_IMAGES_READ not in result.limitations
 
 
 def test_a_text_split_for_gemma_4_is_unchanged(tmp_path):

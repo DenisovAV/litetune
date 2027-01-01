@@ -354,6 +354,13 @@ def linux_x86_64(host: Host) -> bool:
     return any("linux" in tag.platform and tag.platform.endswith("x86_64") for tag in host.tags)
 
 
+def linux_x86_64_or_aarch64(host: Host) -> bool:
+    """Whether `host` accepts a Linux x86-64 or a Linux aarch64 wheel."""
+    return linux_x86_64(host) or any(
+        "linux" in tag.platform and tag.platform.endswith("aarch64") for tag in host.tags
+    )
+
+
 _RELEASES = (
     # `envs.EXPORT`'s, read 2026-12-20.
     Release(
@@ -2311,7 +2318,7 @@ _RELEASES = (
         "bddl==1.0.1",
         "https://pypi.org/pypi/bddl/1.0.1/json",
         files=("bddl-1.0.1.tar.gz",),
-        source_build_on=linux_x86_64,
+        source_build_on=linux_x86_64_or_aarch64,
         source_build=(
             "it is published as a source distribution only, and hf-libero 0.1.6 requires "
             "exactly this version"
@@ -2840,7 +2847,35 @@ _RELEASES = (
             "colorama-0.4.6.tar.gz",
         ),
     ),
+    # `envs.ONNX_MOBIUS`'s, read 2026-12-24; neither names an `==` requirement.
+    Release(
+        "onnx-shape-inference==0.4.6",
+        "https://pypi.org/pypi/onnx-shape-inference/0.4.6/json",
+        files=(
+            "onnx_shape_inference-0.4.6-py3-none-any.whl",
+            "onnx_shape_inference-0.4.6.tar.gz",
+        ),
+    ),
+    Release(
+        "rfc8785==0.1.4",
+        "https://pypi.org/pypi/rfc8785/0.1.4/json",
+        files=(
+            "rfc8785-0.1.4-py3-none-any.whl",
+            "rfc8785-0.1.4.tar.gz",
+        ),
+    ),
 )
+
+# Pins installed from an archive that is not on PyPI (`envs.StageEnv.install_as`), so this table
+# has no file list to read for them, and why. `gaps` does not judge them, as it does not judge
+# any requirement without a release on record; pip checks the archive's sha256.
+OFF_PYPI: Mapping[str, str] = {
+    "mobius-onnx==0.2.0": (
+        "mobius v0.2.0 is a git tag (commit fe7043a1); PyPI's mobius-onnx releases stop at 0.1.0 "
+        "(https://pypi.org/pypi/mobius-onnx/json, read 2026-12-24). It is pure Python, built from "
+        "its commit archive (`envs.MOBIUS_ARCHIVE_URL`)"
+    ),
+}
 
 
 def _index(releases: Iterable[Release]) -> dict[str, Release]:

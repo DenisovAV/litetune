@@ -25,8 +25,9 @@ import pytest
 from conftest import run_compose_script
 from test_embedding_export import _convert
 
-from litetune import cli, envs, export, llm_npu, wheels
+from litetune import cli, envs, export, inputs, llm_npu, wheels
 from litetune.checks import Check, Outcome
+from litetune.decisions import decision_from
 from litetune.events import EventStream
 from litetune.llm_npu import (
     BLOCKED,
@@ -1560,11 +1561,18 @@ def test_every_output_is_checked_before_anything_runs(monkeypatch, tmp_path, rea
     assert "already exists" in result.checks.checks[0].detail
 
 
+# A decision as `tune` records it beside the checkpoint, with its own digest.
+NPU_DECISION = decision_from({"question": "Which one?", "options": [{"id": "a"}, {"id": "b"}]}, "t")
+
+
 @pytest.mark.parametrize(
     "record, said",
     [
-        ({"decision": {"options": ["a", "b"]}}, "rolling back one token"),
-        ({"decision": ["a"]}, "cannot be read"),
+        (
+            {"decision": NPU_DECISION.as_dict(), "decision_sha256": NPU_DECISION.digest()},
+            "rolling back one token",
+        ),
+        ({"decision": ["a"]}, "expected an object with a 'question'"),
         ({"declarations_sha256": "ab" * 32}, "tool declarations"),
     ],
 )
@@ -2262,3 +2270,59 @@ def test_the_device_run_separates_the_label_only_run():
     text = llm_npu.DEVICE_RUNS["SM8750"]
     assert "Qwen2.5-0.5B-Instruct on 100 intent labels only" in text
     assert "replies of up to 128 tokens; a banking77 fine-tune" in text
+
+
+def test_a_checkpoint_with_a_picture_tower_is_refused_before_anything_runs(
+    monkeypatch, tmp_path, ready_env
+):
+    model = _checkpoint(tmp_path)
+    config = json.loads((model / "config.json").read_text())
+    (model / "config.json").write_text(json.dumps({**config, "vision_config": {"x": 1}}))
+    fake = FakeRun()
+    result = _run(tmp_path, model, fake=fake, monkeypatch=monkeypatch)
+    check = _check(result, llm_npu.NPU_REQUEST_CHECK)
+    assert check.outcome is Outcome.UNCHECKED, check
+    assert "takes images as well as text" in check.detail
+    assert fake.specs == []
+
+
+def test_a_checkpoint_whose_config_names_no_architecture_cannot_be_checked(
+    monkeypatch, tmp_path, ready_env
+):
+    model = _checkpoint(tmp_path)
+    (model / "config.json").write_text(json.dumps({"architectures": []}))
+    fake = FakeRun()
+    result = _run(tmp_path, model, fake=fake, monkeypatch=monkeypatch)
+    check = _check(result, llm_npu.NPU_REQUEST_CHECK)
+    assert check.outcome is Outcome.UNCHECKED, check
+    assert check.detail.startswith(f"{model}: ")
+    assert fake.specs == []
+
+
+def test_a_blocked_family_is_refused_for_what_it_is_before_its_towers():
+    said = llm_npu.request_problem(
+        ("SM8750",),
+        1024,
+        family="gemma-4-e2b",
+        identity="google/gemma-4-E2B-it",
+        decision=False,
+        takes=(inputs.TEXT, inputs.IMAGES, inputs.AUDIO),
+    )
+    assert said is not None and llm_npu.BLOCKED["gemma-4-e2b"] in said
+
+
+def test_calibration_rows_with_a_video_are_refused_not_read_as_text(
+    monkeypatch, tmp_path, ready_env
+):
+    data = _rows(tmp_path / "rows.jsonl", n=9)
+    lines = data.read_text(encoding="utf-8").splitlines()
+    lines[3] = json.dumps({**json.loads(lines[3]), "video": "clips/a.mp4"})
+    data.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    fake = FakeRun()
+    result = _run(tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch, data=data)
+    assert result.outcome is Outcome.FAILED
+    check = _check(result, llm_npu.NPU_DATA_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "1 of the rows carry a video" in check.detail
+    assert "would calibrate it on answers to videos the model never sees" in check.detail
+    assert not (tmp_path / "out").exists()

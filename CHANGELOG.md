@@ -5,11 +5,80 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - Prepare and tune again a json-schema model made with 0.13.2 or earlier if your app constrains replies: `prepare` now writes schema completions as compact JSON, with none of the spaces LiteRT-LM's constraint cannot write on a ByteLevel tokenizer, `tune` refuses a split with the old spelling, and `verify` ends `failed_gate` when the constraint costs exact match and an exact McNemar test puts the loss below p=0.05 (#236).
+- Convert a SmolVLA int4 again, from `convert litertlm` or `convert onnx`, if its `convert.json` records `int4_weights.method` `gptq` with `tuning.tuned` false: GPTQ now calibrates its vision encoder on every camera, where it took the first camera's rows only (#272).
+- The GPTQ of an untuned SmolVLA int4 reads each frame's own cameras, not as many as frame 0 holds, and a π0.5 or GR00T int4 stops when a frame calls a layer, or runs a layer list, more or fewer times than frame 0 (#272).
+- The int4 check of a robot policy fails a file in which an op that read a weight with a constant folded in, such as SmolVLA's Euler step, reads it without that constant (#272).
+- The dtype audit of a robot policy's int4 fails a file whose convolution kernel is quantized or is computed from constants it cannot read back to one float32 constant (#272).
+- Convert a SmolVLA, π0.5 or GR00T N1.7 int4 again for the layout vendors ship: every linear weight is int4 (one scale a row where 32 does not divide its input), the embedding table int8, convolutions and position tables float, and the dtype audit fails a file with an int8 or float linear weight (#268).
+- `convert litertlm --recipe int4` of a SmolVLA computes its channelwise int4 weights by GPTQ too, and `convert onnx` writes every MatMul of a SmolVLA int4 as 4-bit, by GPTQ (#268).
+- `convert litertlm` and `convert onnx --recipe int4` of a π0.5 or GR00T policy compute every linear weight by GPTQ, graph by graph in the order the chain runs them (#268).
+- A robot policy that is not a `tune` output calibrates its int4 on the default split of the dataset its `train_config.json` names, LeRobot's local copy or the Hub (#268).
+- `prepare --data org/name` reads the Hub dataset also beside a folder `org` in the working directory, such as a LeRobot home at `./lerobot`, says so before the download and in `prepare.json`, and names that folder when the Hub has no such dataset (#268).
+- A robot int4 with no split to calibrate on (a policy that names no dataset, a `tune` output whose split is gone or changed, a dataset `prepare` cannot split) is not written, the run's other recipes are, and the report says what to do (#268).
+- A robot int4 that GPTQ did not finish, whose tuned file fails its check, or that would hold a weight rounded to nearest, is not published, in `convert litertlm` and `convert onnx` (#268).
+- `convert litertlm` of a π0.5 or GR00T policy builds the other recipes before int4's GPTQ and writes them when the run ends during it, and every recipe when it ends after its answer is whole (#268).
+- GR00T's LiteRT int4 writes its state encoder as FULLY_CONNECTED; its fp32, fp16 and int8 keep it as before (#268).
+- The dtype audit of a robot LiteRT file reads a constant weight a BATCH_MATMUL holds on either side, also through a transpose or reshape, holds a weight two kinds of op read to both rules, and fails an embedding table without one scale a row (#268).
+- A block-32 int4 asked for by its own name on a robot policy passes saying it is rounded to nearest (#268).
+- `convert litertlm --help` says where each robot policy's int4 takes its split from (#268).
+- A robot `convert` report on Windows leaves out a whole local path also where a reason joins it with `/` or writes it JSON-escaped, where it kept the part below the home folder (#268).
+- Run `tune`, an int4 `convert` whose calibration rows carry pictures, and `verify` again on a split whose pictures carry an EXIF Orientation other than 1: all three now turn such a picture upright as LiteRT-LM does, where they read it as stored, and `verify` hands an ONNX folder an upright copy, as an onnxruntime-genai app should before `og.Images.open` (#265).
+- Convert a Whisper again for its `.litertlm`: `convert litertlm` now writes `<precision>/model.litertlm`, the two-signature LiteRT graph with its speech-to-text metadata and tokenizer, where it wrote a bare `model.tflite` (#264).
+- `convert tflite` writes a Whisper's graph as a bare `<precision>/model.tflite`, and `verify` measures that folder or file (#264).
+- Convert a Whisper's int4 again: every linear layer is int4 in blocks of 32, the embedding table and output projection one int8 per-channel tensor, the convolutions, position tables, norms and biases float, in `.litertlm`, `.tflite` and ONNX alike (#264).
+- A Whisper's int4 is trained through the grid the file stores, the encoder starting from GPTQ, then its scales tuned, on the device `tune` would take, `LITETUNE_DEVICE` included; a later convert of a local checkpoint with the same clips, settings and litetune version reads the trained weights from `LITETUNE_CACHE_DIR` (#264).
+- A Whisper's fp16 file keeps its embedding table float32, one buffer with the output projection, unless that makes it larger than the fp32 file (#264).
+- A Whisper's ONNX folders hold the token table once, read by the lookup and the output projection; their int8 encoders hold the attention weight at int8, and CPU int8 folders their other large float tensors at float16 (#264).
+- Convert a Whisper's ONNX folders again to gate them with `--max-conversion-cost`: `verify` checks every file of one against the sha256 `convert onnx` now records, and measures a Whisper folder litetune 0.13.3 wrote from its `model.tflite` (#264).
+- `verify` of an untuned Whisper such as `openai/whisper-small` decodes each row in its own language, where it decoded every row in English (#264).
+- Container steps and their image builds go to the Docker endpoint litetune checked as a local socket and its own builder, whatever DOCKER_CONTEXT, DOCKER_HOST or BUILDX_BUILDER say later (#266).
+- On a Mac, `verify` ends `unmeasured` with its offline result when Docker cannot run the closed loop's containers before the first episode (#266).
+- litetune installed from Homebrew runs its container steps from a copy of its package in the work folder Docker shares (#266).
+- A policy in the Hugging Face cache is mounted into a container as its own repository folder (#266).
+- A container step writes nothing into a folder it only reads (#266).
+- Where the docker command has no buildx plugin or DOCKER_BUILDKIT turns it off, a container image for another machine than Docker's (the NPU compile's linux/amd64 on an arm64 Mac) is refused before its build, naming the fix (#266).
+- `--no-provision` uses a container environment already built and builds no image (#266).
+- Credentials are masked in what a failed install and Docker print (#266).
+- Rewrite a decision state, question or option that holds a model family's control text (listed in `tests/fixtures/decision-control-text-v1.json`), then `prepare` and `tune` again: for every family, `prepare`, `tune`, `verify`, `convert` and `bundle` now refuse a decision that holds it, and each refuses a state that holds it among the rows that stage reads (#262).
+- An environment whose install leaves out a file it needs, as QAIRT when its download fails, names what the build printed, also from a container (#256).
+- On a Mac, container steps keep their work under `~/Library/Caches/litetune` where Docker sees that folder and not litetune's cache, as a cache moved to another disk (#256).
+- On a Mac where Docker runs, `convert litertlm --npu QCS8275` of a SmolVLA policy compiles in a Linux container, and `verify` runs its LIBERO closed loop there as a smoke run of one episode per suite and side, which adds that run's time to `verify` (#256).
+- `tune` takes `--epochs`, `--learning-rate`, `--batch-size`, `--seed` and `--max-seq-length` for an embedding model, and `--lora-dropout` for a Whisper, where it refused them; without them a run trains exactly as before (#259).
+- `tune` takes `--micro-batch-size` for a VLA policy and a Whisper, `--dtype` for GR00T and π0.5 (and `--dtype float32` for a Whisper), where it refused them, and says why it refuses `--max-seq-length` and `--lora-dropout` on a VLA split and `--max-seq-length` on a speech split (#259).
+- `tune` on an embedding model, a VLA split or a speech split refuses a flag it does not read when it is given as 0, such as `--lora-rank 0`, where it took the run without it (#259).
+- A structured-output contract, and a LoRA file's `generation`, gives `app_schema`, the form of its schema flutter_edge_ai's `ResponseFormat.jsonSchema` takes, where that differs (#271).
+- `bundle` prints a decision's Dart call as flutter_edge_ai 2.9.6 takes it, and for one scored on an Engine per option a call that has the model write the option's id; `contract.json` holds it as `decision.dart`, with `create_decider` only where the call is `createDecider` (#270).
+- A decision whose question, option id, description or `none_option` starts or ends with U+FEFF is refused, as Dart trims it off (#270).
+## 0.13.3 — 2026-12-29
+- π0.5 policies such as `lerobot/pi05_libero_finetuned_v044`: `tune` with LoRA; `convert litertlm` and `convert onnx` in fp32, fp16, int8 and int4; `verify` offline on the CPU and the GPU, and in LIBERO (#255).
+- Convert a `webgpu-fp16` or `webgpu-int8` folder again: `convert onnx` now has WebGPU add up their MatMuls in float32 (`enableMatmulFp32Accumulation`) (#253).
+- `prepare`, `tune`, `convert litertlm`, `convert onnx`, `verify` and `bundle` take rows with a video for SmolVLM2-500M, its frames as pictures with the checkpoint's own text between them; every SmolVLM2 bundle is now built for 8192 tokens, so convert an earlier one again to send it a video (#252).
+- `convert onnx` writes the vision graph of SmolVLM2 and InternVL3 folders with onnxruntime's MultiHeadAttention, which onnxruntime's CPU provider runs in fp32 without a score matrix where the CPU reports the size of its L2 cache and `ORT_DISABLE_FLASH_ATTENTION` is not set, and refuses one whose attention came out as Softmax; convert an earlier folder again for it (#252).
+- `tune --quantized-base auto` on pictures counts the towers it keeps out of the 4 bits as held in float32 when it decides whether the base fits the GPU, where it counted them as 4-bit (#251).
+- `convert litertlm --npu` refuses an LLM checkpoint that takes pictures or audio, since every bundle on that path is of a text model (#250).
+- The model matrix says refused for an NPU build of Gemma 4 E2B, E4B and Qwen 3.5, which `convert litertlm --npu` turns away as known to be broken, and no for an ONNX folder of Qwen3 8B, a size not built yet (#249).
+- `verify`'s float reference gets 30 s a prompt on top of its hour on a Mac's GPU and on CUDA too, as on the CPU, where a split of a few hundred prompts or more could run out of time (#248).
+- An ONNX `verify` whose decode of the generated ids runs out of time keeps the ids, and the next `verify` decodes them without generating again; the decode gets 1800 s plus 2 s a row, where it had one prompt's 300 s (#242).
+- `verify --backend npu` no longer fails the rendering check on every row of a thinking model such as Qwen3: the turn the runtime prefills after a reply's thought channel is not counted as the prompt's (#243).
+- Verify again a model that passed with `--max-conversion-cost` above 0: when the two sides rarely disagreed, the gate's interval was too narrow and could pass a model whose cost sat at the threshold; it now reads Tango's score interval, and an embedding model passes the default gate on 381 held-out rows, not 300 (#244).
+- Verify again a tool-call checkpoint on the tool path whose targets give a list or an object as an argument: a reply giving the list or object as a string, such as `"[1, 2]"`, was scored right; it is now scored wrong, and the text path, which reads no list, still compares it with the string `str()` writes (#241).
+- Verify again an embedding model whose text splits share a state between training and held-out, which neither `tune` nor `verify` caught: both now refuse such splits, and `tune` refuses `--data` naming the held-out split itself (#241).
+- A tool-call target whose `args` is `[]`, `0`, `false` or `""` is refused, where it read as a call with no arguments; a missing or null `args` still means none (#241).
+- `verify` of an embedding model refuses a label whose training vectors cancel out, where its centroid answered every held-out row, and takes a `--max-conversion-cost` below about 1e-308 without an OverflowError (#241).
 - Verify again an ONNX folder you measured with 0.13.2 or earlier against a `--reference` of its family at another size than it was built from: that cost compared two models, and `verify` now refuses the pair (#238).
 - `convert litertlm` keeps `int4.zero_scales` in the report of an int4 recipe whose GPTQ was skipped or fell back to rounding; the check's detail named the blocks all along (#238).
 - `convert litertlm --npu --timeout-s` bounds the chat template step too, which ran under its own 1800 s, and reads a calibration row holding U+2028, U+2029 or U+0085 whole, where it failed it as not JSON (#238).
 - `convert onnx` publishes a folder when `--output-dir`, the model or a local `--base-model` is a root folder named `cpu`, `cuda` or `webgpu`, which it refused as naming a local path (#238).
 - `verify` takes `--declarations` for a FunctionGemma ONNX folder converted with `--base-model` from a checkpoint whose config.json names only `gemma3_text`, which 0.13.2 refused (#238).
+- `prepare`, `tune`, `convert litertlm` and `verify` take pictures for Gemma 4 E4B and 31B and Nemotron 3.5 Bolt E2B and E4B, and audio clips for Gemma 4 E4B and Bolt E2B and E4B, as they do for Gemma 4 E2B (#239).
+- `convert onnx` takes Gemma 4 E2B, E4B and 31B and Nemotron 3.5 Bolt E2B and E4B, with their vision towers and, but for 31B, which has none, their audio towers, and `verify` checks their folders (#240).
+- int4 by GPTQ calibrates a Gemma 4 or Bolt checkpoint trained on pictures or audio clips on its rows with them (#239).
+- A Gemma 4 E2B checkpoint trained on audio clips converts to a `.litertlm` that carries the vision encoder too and takes pictures as well; one made with 0.13.2 or earlier takes clips alone (#239).
+- A `convert litertlm` or `convert onnx` with `int4` or `int4-tuned` run again with the same command and `--output-dir` reuses GPTQ's finished result and continues the tuning from its last check (#239).
+- `verify --dump-rows` writes the rows it ran when the run ends at the liveness check (#239).
+- `prepare`, `tune` and `verify` refuse a row with an audio clip for a model that takes none, and a row with a picture for one litetune reads none for; 0.13.2 used them as their text (#245).
+- Whisper tiny, base and small tune on speech rows and convert to LiteRT files in the two-signature layout flutter_edge_ai_speech's Whisper profile runs and to onnxruntime-genai folders, and `verify` scores their word error rate (#247).
+- `tune --method lora --quantized-base nf4` holds the base in 4 bits (QLoRA) on a Mac's GPU, on text rows (#246).
 
 ## 0.13.2 — 2026-12-26
 - Convert again any recipe that a `convert litertlm` of 0.12.3 to 0.13.1 reported as failed or not checked: when its export failed, timed out or wrote more than one `.litertlm`, what it wrote was moved into the recipe folder all the same, over the bundle an earlier run had left there or under the bundle's usual name, and recorded as convert's own (#237).

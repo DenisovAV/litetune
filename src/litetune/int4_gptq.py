@@ -47,7 +47,8 @@ not one of those: rounding to nearest in its place would ship a worse
 file than the same command makes on a machine that finishes. Such a step is `GPTQ_UNFINISHED`,
 and the recipe is not exported at all (`export.export_recipe`). By default the step has no time
 limit (`export.ExportRequest.gptq_timeout_s`); it reports each decoder layer as it finishes
-(`GptqProgressWatcher`), so a long one is seen to move.
+(`GptqProgressWatcher`), so a long one is seen to move. A step an earlier attempt of the same
+convert finished, with the same inputs, is not run again (`int4_resume`).
 """
 
 from __future__ import annotations
@@ -65,7 +66,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from litetune import envs, models
+from litetune import envs, int4_resume, models, owned
 from litetune.events import EventStream
 from litetune.progress import POLL_S, PROGRESS_FILE_NAME, ProgressWatcher, fresh_progress_file
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
@@ -300,8 +301,7 @@ def _picture_spec_of(model: str, base_model: str | None) -> PictureSpec | None:
 
 def _gptq_picture_spec(model: str, base_model: str | None) -> PictureSpec | None:
     """`_picture_spec_of`, where it is the spec of a model whose GPTQ calibrates on pictures
-    (`PictureSpec.gptq_pictures`); else None. Gemma 4 E2B's is not one: its GPTQ calibrates on
-    its rows' text."""
+    (`PictureSpec.gptq_pictures`); else None."""
     spec = _picture_spec_of(model, base_model)
     return spec if spec is not None and spec.gptq_pictures else None
 
@@ -372,6 +372,178 @@ def _may_be_of_pictures(model: str, base_model: str | None, *, kept: bool) -> bo
     return _gptq_picture_spec(model, base_model) is not None
 
 
+def _audio_run(model: str) -> bool:
+    """Whether the checkpoint at `model` records an `audio` run in its `litetune.json`
+    (`llm_audio.RECORD_KEY`, not null, and no `images`); False where the file is absent or
+    cannot be read."""
+    from litetune import llm_audio, llm_images
+
+    try:
+        read = models.read_training_record(model)
+    except (OSError, ValueError):
+        return False
+    # One that records pictures too is no audio run: `llm_audio.audio_record` refuses it.
+    return (
+        read is not None
+        and read[0].get(llm_audio.RECORD_KEY) is not None
+        and read[0].get(llm_images.RECORD_KEY) is None
+    )
+
+
+def checkpoint_audio(model: str, base_model: str | None = None) -> dict[str, Any] | None:
+    """The audio spec the checkpoint at `model` was trained with, for a model whose GPTQ
+    calibrates on its media (`llm_images.PictureSpec.gptq_pictures`, Gemma 4's audio models);
+    None for any other checkpoint, which calibrates on pictures (`checkpoint_pictures`) or text.
+
+    Read where `convert` reads it: the `litetune.json` `audio` record (`llm_audio.audio_record`,
+    held to its model's spec), whose template the rows are rendered with, and the settings
+    `tune` trained with (`tune.audio_script_spec`). A record that cannot be read is refused."""
+    from litetune import llm_audio
+    from litetune.tune import audio_script_spec
+
+    try:
+        record = llm_audio.audio_record(model)
+    except llm_audio.AudioRowError as exc:
+        raise PictureRecordError(
+            f"{model}: its audio record could not be read ({type(exc).__name__}: {exc})"
+        ) from exc
+    except (OSError, ValueError) as exc:
+        # Unreadable: whether it was trained on clips is unknown. A model of a family that takes
+        # them, or one that keeps the template `tune` writes for a run on clips or pictures, is
+        # refused rather than calibrated on its rows' text, which would fit GPTQ to inputs it may
+        # not have been trained on. A text checkpoint is calibrated on text, as it always was.
+        from litetune import llm_images
+
+        spec = _picture_spec_of(model, base_model)
+        kept = (Path(model) / llm_images.TEMPLATE_FILE).is_file()
+        if (spec is not None and spec.takes_audio) or (spec is None and kept):
+            said = (
+                f"of {spec.model}'s family, which takes clips"
+                if spec is not None
+                else f"of no family litetune can name, and it keeps {llm_images.TEMPLATE_FILE}"
+            )
+            raise PictureRecordError(
+                f"{model}: its litetune.json could not be read ({type(exc).__name__}: {exc}), "
+                "so whether it was trained on audio clips, and its GPTQ is to calibrate on "
+                f"them, is unknown; it is {said}"
+            ) from exc
+        return None
+    if record is None:
+        return None
+    read = models.read_training_record(model)
+    base = read[0].get("base_model") if read is not None else None
+    named = base_model or (base if isinstance(base, str) else None)
+    spec = llm_audio.audio_spec_for(named)
+    if spec is None:
+        # Trained on clips, of a model that cannot be named: calibrating it on its rows' text
+        # would leave GPTQ fitted to inputs it was not trained on, said nowhere.
+        raise PictureRecordError(
+            f"{model}: its litetune.json records an audio run, and neither its base_model nor "
+            f"--base-model ({named!r}) names a model litetune trains on audio clips, whose "
+            "settings its rows would be rendered with"
+        )
+    if not spec.gptq_pictures:
+        return None
+    built = audio_script_spec(spec.model)
+    if record.get("template_sha256") != built["template_sha256"]:
+        raise PictureRecordError(
+            f"{model}: its audio record gives template {record.get('template_sha256')!r}, and "
+            f"{spec.model}'s spec {built['template_sha256']}"
+        )
+    built["template_file"] = record.get("template_file") or built["template_file"]
+    return built
+
+
+def audio_rows_problem(model: str, source: CalibrationSource) -> str | None:
+    """Why the rows of `source` cannot calibrate the checkpoint at `model`, which `tune` trained
+    on audio clips (`checkpoint_audio`), or None: as `picture_rows_problem`, for clips."""
+    from litetune import llm_audio, llm_images
+
+    if source.path is None:
+        return (
+            f"{model} was trained on audio clips, and there are no rows with their clips to "
+            f"calibrate it on ({source.detail}); rows the model writes itself are text, which "
+            "it was not trained on. Pass the training split with --calibration-data"
+        )
+    try:
+        refs = llm_images.split_media(source.path, media=llm_audio.FAMILY_MEDIA)
+    except (OSError, ValueError) as exc:
+        return f"the calibration rows' audio clips were refused: {exc}"
+    if refs is None or not any(ref.kind == llm_audio.RECORD_KEY for ref in refs):
+        return (
+            f"{model} was trained on audio clips, and the calibration rows ({source.detail}) "
+            "carry none: calibrated on text, its int4 would be fitted to rows it was not "
+            "trained on. Pass rows with their clips, such as the training split `tune` recorded"
+        )
+    return None
+
+
+def unseen_video_problem(
+    model: str, source: CalibrationSource, base_model: str | None = None
+) -> str | None:
+    """Why the rows of `source` cannot calibrate the checkpoint at `model` where it was not
+    trained on pictures (`checkpoint_pictures` is None, so `picture_rows_problem` does not read
+    them): any of them carries a video, which a text or audio checkpoint's rows are rendered
+    without, so its int4 would be fitted to their text alone. None for rows the model writes
+    itself and for rows without one. `base_model` is `--base-model`."""
+    from litetune import llm_video
+
+    if source.path is None:
+        return None
+    try:
+        unseen = llm_video.video_rows_in(source.path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"the calibration rows ({source.detail}) could not be read for videos: {exc}"
+    if not unseen:
+        return None
+    return f"the calibration rows ({source.detail}): " + llm_video.unseen_videos(
+        base_model or model, unseen, "fit its int4 to"
+    )
+
+
+def decision_rows_problem(model: str, source: CalibrationSource) -> str | None:
+    """Why the rows of `source` cannot calibrate the decision checkpoint at `model`, or None.
+
+    A row whose prompt ends with the recorded decision's question and options is checked as
+    `tune` checks it (`decisions.rendered_state_problem`). The split `tune` recorded
+    (`FROM_TUNE`) is the one it trained the decision on, so there every row is checked; in
+    rows given by `--calibration-data` any other row is taken as it is, as is every row of a
+    checkpoint that records no decision."""
+    from litetune.decisions import DecisionError, decision_from, rendered_state_problem
+
+    if source.path is None or not source.path.is_file():
+        return None
+    try:
+        read = models.read_training_record(model)
+    except (OSError, ValueError):
+        return None
+    if read is None or read[0].get("decision") is None:
+        return None
+    try:
+        decision = decision_from(read[0]["decision"], str(read[1]))
+    except DecisionError as exc:
+        return str(exc)
+    suffix = decision.render("")
+    try:
+        lines = source.path.read_bytes().decode("utf-8").split("\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"the calibration rows ({source.detail}) could not be read: {exc}"
+    for lineno, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line) if line.strip() else None
+        except ValueError:
+            continue
+        prompt = row.get("prompt") if isinstance(row, dict) else None
+        if not isinstance(prompt, str):
+            continue
+        if source.origin != FROM_TUNE and not prompt.endswith(suffix):
+            continue
+        problem = rendered_state_problem(prompt, decision)
+        if problem is not None:
+            return f"the calibration rows ({source.detail}), line {lineno}: {problem}"
+    return None
+
+
 def picture_evidence(model: str, base_model: str | None = None) -> PictureEvidence:
     """`PictureEvidence` for the checkpoint at `model`; `base_model` is `--base-model`.
 
@@ -380,7 +552,10 @@ def picture_evidence(model: str, base_model: str | None = None) -> PictureEviden
     them, as before pictures were."""
     from litetune import llm_images
 
-    kept = llm_images.template_file(model).is_file()
+    # The bundle template an audio run keeps beside its checkpoint says nothing of pictures
+    # (`_audio_run`): Gemma 4's audio models calibrate on pictures too, and their audio
+    # checkpoints would otherwise read as picture runs that lost their record.
+    kept = llm_images.template_file(model).is_file() and not _audio_run(model)
     beside: tuple[tuple[Path, Any], ...] = ()
     if _may_be_of_pictures(model, base_model, kept=kept):
         records, _ = _tune_records(Path(model))
@@ -465,7 +640,7 @@ def checkpoint_pictures(model: str, base_model: str | None = None) -> dict[str, 
     read beside any evidence of pictures; with none, the checkpoint is calibrated on text, as
     before pictures were.
     """
-    from litetune import llm_images
+    from litetune import llm_images, llm_video
 
     unreadable: Exception | None = None
     try:
@@ -510,6 +685,22 @@ def checkpoint_pictures(model: str, base_model: str | None = None) -> dict[str, 
             }
         )
     )
+    # A run on rows with a video writes its `video` record beside `images`
+    # (`llm_video.video_record`, held to its model's video spec): its rows are rendered with the
+    # spec's recipe, as `tune` gave it (`TuneRequest.video_spec`).
+    try:
+        video = llm_video.video_record(model, base_model)
+    except (OSError, ValueError) as exc:
+        raise PictureRecordError(
+            f"{model}: its video record could not be read ({type(exc).__name__}: {exc})"
+        ) from exc
+    if video is not None:
+        video_spec = llm_video.video_spec_named(spec.model)
+        if video_spec is None:
+            raise PictureRecordError(
+                f"{model}: it records training on video, and {spec.model} has no video spec"
+            )
+        built["video"] = llm_video.script_spec(video_spec)
     for path, beside in evidence.beside:
         if not isinstance(beside, dict):
             continue
@@ -614,6 +805,13 @@ class Int4Weights:
     report_path: Path | None = None
     returncode: int | None = None
     stderr_tail: str = ""
+    # The store entry the step ran in or was taken from (`int4_resume`), and its key and
+    # completion record's sha256 where the result is recorded there; `reused`: taken from an
+    # earlier attempt, not run. `kept`: the entries a convert clears when it ends (`settle`).
+    resume_key: str | None = None
+    resume_record: str | None = None
+    reused: bool = False
+    kept: tuple[Path, ...] = ()
 
     @property
     def gptq(self) -> bool:
@@ -665,7 +863,21 @@ class Int4Weights:
             "tuning": report.get("tuning"),
             "returncode": self.returncode,
             "stderr_tail": self.stderr_tail or None,
+            # Where a rerun finds this result (`int4_resume`), and whether it came from an
+            # earlier attempt rather than this one.
+            "resume": (
+                {"key": self.resume_key, "reused": self.reused}
+                if self.resume_key is not None
+                else None
+            ),
         }
+
+
+def reused_said(weights: Int4Weights) -> str:
+    """What a passed check adds where GPTQ's result was taken from an earlier attempt."""
+    if not weights.reused or weights.resume_key is None:
+        return ""
+    return f"; GPTQ's result reused from an earlier attempt (key {weights.resume_key[:12]})"
 
 
 def rounded_limitation(reason: str) -> str:
@@ -708,6 +920,32 @@ def timed_out(timeout: int) -> str:
 
 def _last_line(text: str) -> str:
     return next((ln for ln in reversed(text.splitlines()) if ln.strip()), "no stderr")
+
+
+# A frame of a Python traceback: `  File "<path>", line <n>, in <function>`.
+_FRAME = re.compile(r'^\s+File "(?P<path>[^"]+)", line (?P<line>\d+), in (?P<function>.+)$')
+
+
+def failure_line(stderr: str) -> str:
+    """What a step that exited non-zero says of itself, in one line: its last traceback's
+    exception and the frame that raised it, named by file without its directory (this
+    machine's), line and function -- the exception alone does not find the line, and the
+    work directory the traceback was written in may be removed before anyone reads it. Without
+    a traceback, the last line of `stderr` (`_last_line`)."""
+    lines = stderr.splitlines()
+    last_frame = next((i for i in range(len(lines) - 1, -1, -1) if _FRAME.match(lines[i])), None)
+    if last_frame is None:
+        return _last_line(stderr)
+    frame = _FRAME.match(lines[last_frame])
+    assert frame is not None
+    # The exception follows the frame's source lines (indented) as the first line that is not.
+    raised = next(
+        (ln for ln in lines[last_frame + 1 :] if ln.strip() and not ln[0].isspace()), None
+    )
+    if raised is None:
+        return _last_line(stderr)
+    where = re.split(r"[\\/]", frame["path"])[-1]
+    return f"{raised} ({where} line {frame['line']}, in {frame['function']})"
 
 
 # What a process out of memory or disk says (lower case): Python's `MemoryError`, torch's CPU
@@ -764,8 +1002,14 @@ def exhausted(stderr: str) -> bool:
 
 def gptq_script() -> str:
     """`GPTQ_SCRIPT` with training's own rendering and tokenization pasted in ahead of it: text
-    rows (`EXAMPLES_SOURCE`) and rows with a picture (`PICTURE_EXAMPLES_SOURCE`)."""
-    from litetune.tune import EXAMPLES_SOURCE, PICTURE_EXAMPLES_SOURCE
+    rows (`EXAMPLES_SOURCE`), rows with a picture (`PICTURE_EXAMPLES_SOURCE`) and rows with an
+    audio clip (`AUDIO_EXAMPLES_SOURCE`, reading the clip as `tune` does)."""
+    from litetune.llm_audio import AUDIO_CLIP_SOURCE
+    from litetune.tune import (
+        AUDIO_EXAMPLES_SOURCE,
+        EXAMPLES_SOURCE,
+        PICTURE_EXAMPLES_SOURCE,
+    )
 
     return (
         GPTQ_HEADER
@@ -774,6 +1018,8 @@ def gptq_script() -> str:
         + RENDERING_SOURCE
         + EXAMPLES_SOURCE
         + PICTURE_EXAMPLES_SOURCE
+        + AUDIO_CLIP_SOURCE
+        + AUDIO_EXAMPLES_SOURCE
         + GPTQ_SCRIPT
         + GPTQ_MAIN
     )
@@ -783,7 +1029,7 @@ def run_gptq(
     env: envs.StageEnv,
     model: str,
     source: CalibrationSource,
-    work: Path,
+    work: Path | None,
     *,
     rendering: dict[str, Any],
     untie_head: bool,
@@ -797,8 +1043,14 @@ def run_gptq(
     dense: tuple[str, ...] = (),
     record_of: str | None = None,
     base_model: str | None = None,
+    store: int4_resume.Store | None = None,
 ) -> Int4Weights:
     """Run the GPTQ script in `env` on `model`; the checkpoint lands in `work/checkpoint`.
+
+    `store`: where a step that can be resumed (`model` a folder) runs instead of `work`, in
+    its entry (`int4_resume`); a step an earlier attempt finished there with the same inputs is
+    not run again, and its result says so (`Int4Weights.reused`). `work` None: a new folder of
+    the store's output folder (`owned.fresh_dir`) where the step cannot be resumed.
 
     `grid`: `LITERT_GRID`, the on-grid float checkpoint `convert litertlm` exports; or
     `ONNX_GRID`, the decoder layers' codes, scales and zero points in blocks of `block` (the
@@ -833,11 +1085,62 @@ def run_gptq(
         pictures = checkpoint_pictures(trained, base_model)
     except PictureRecordError as exc:
         return unfinished(str(exc), source)
+    audio = None
+    if pictures is None:
+        try:
+            audio = checkpoint_audio(trained, base_model)
+        except PictureRecordError as exc:
+            return unfinished(str(exc), source)
     if pictures is not None:
         problem = picture_rows_problem(trained, source)
         if problem is not None:
             return unfinished(problem, source)
         may_generate = False
+    if audio is not None:
+        problem = audio_rows_problem(trained, source)
+        if problem is not None:
+            return unfinished(problem, source)
+        may_generate = False
+    if pictures is None:
+        # A checkpoint trained on pictures has its rows' videos read by `picture_rows_problem`;
+        # any other renders a row's text alone, so a row with a video is refused, not
+        # calibrated on as its text.
+        problem = unseen_video_problem(trained, source, base_model)
+        if problem is not None:
+            return unfinished(problem, source)
+    problem = decision_rows_problem(trained, source)
+    if problem is not None:
+        return unfinished(problem, source)
+    fields: dict[str, Any] = {
+        "source": source,
+        "rendering": rendering,
+        "untie_head": untie_head,
+        "keep_tied_head": keep_tied_head,
+        "may_generate": may_generate,
+        "grid": grid,
+        "block": block,
+        "dense": dense,
+        "pictures": pictures,
+        "audio": audio,
+        "auto_model": loader_fields(trained, base_model),
+    }
+    key = None
+    try:
+        if store is not None and (folder := int4_resume.local_model(model)) is not None:
+            # A step that can be resumed runs in its entry of the store, keyed by everything
+            # that decides its result; one an earlier attempt finished is taken as it is. Only
+            # whole: a resume inside the layer loop would need every calibration row's hidden
+            # state after each layer, which each next layer is solved on.
+            key = gptq_key(fields, model=folder, rows=source.path, trained=trained, env=env)
+            if (record := int4_resume.completed(store, key)) is not None:
+                return _reused(store, key, record, source, events)
+            work = int4_resume.open_entry(store, key)
+        elif work is None:
+            if store is None:
+                raise ValueError("run_gptq needs a work folder or a store")
+            work = owned.fresh_dir(store.root, WORK_DIR_NAME, "run.")
+    except OSError as exc:  # owned.OwnedPathError among them: a link is refused, not followed
+        return unfinished(f"the GPTQ step could not be set up: {exc}", source)
     checkpoint = work / CHECKPOINT_DIR_NAME
     script = work / "litetune_gptq.py"
     spec = work / "gptq_spec.json"
@@ -850,19 +1153,10 @@ def run_gptq(
         _write_spec(
             spec,
             model=model,
-            source=source,
             work=work,
             checkpoint=checkpoint,
-            rendering=rendering,
-            untie_head=untie_head,
-            keep_tied_head=keep_tied_head,
             progress_out=progress_out,
-            may_generate=may_generate,
-            grid=grid,
-            block=block,
-            dense=dense,
-            pictures=pictures,
-            auto_model=loader_fields(trained, base_model),
+            **fields,
         )
     except OSError as exc:
         return unfinished(f"the GPTQ step could not be set up: {exc}", source)
@@ -881,10 +1175,118 @@ def run_gptq(
         )
         with watcher:
             weights = _run(env, script, spec, result, checkpoint, source, timeout, environ, grid)
+        if store is not None and key is not None:
+            weights.kept = (work,)
+            if weights.gptq:
+                weights = _published(store, key, work, weights)
     finally:
         if (weights is None or not weights.gptq) and checkpoint.exists():
             shutil.rmtree(checkpoint, ignore_errors=True)
     return weights
+
+
+def gptq_key(
+    fields: Mapping[str, Any],
+    *,
+    model: Path,
+    rows: Path | None,
+    trained: str,
+    env: envs.StageEnv | None = None,
+) -> str:
+    """The store key of a GPTQ step with `run_gptq`'s spec `fields` (`_spec_dict`): the spec as
+    the script reads it, but for the paths of its own folder (named relative to it) and of the
+    model (a repaired copy is a new folder each run), whose files' content is hashed instead;
+    the pictures and clips the rows name (`media_digests`); and the environment it runs in, by
+    name, requirements and the system packages it names (`env`)."""
+    spec = _spec_dict(
+        model="",
+        work=Path("."),
+        checkpoint=Path(CHECKPOINT_DIR_NAME),
+        progress_out=None,
+        **fields,
+    )
+    del spec["model"]
+    return int4_resume.gptq_key(
+        spec,
+        model=model,
+        rows=rows,
+        script=gptq_script(),
+        core=CORE_FILE,
+        trained=trained,
+        media=media_digests(rows),
+        environment=(
+            None
+            if env is None
+            else {
+                "name": env.name,
+                "requirements": list(getattr(env, "requirements", ())),
+                "system_requirements": list(getattr(env, "system_requirements", ())),
+            }
+        ),
+    )
+
+
+def media_digests(rows: Path | None) -> dict[str, str]:
+    """The sha256 of every picture and clip the rows name, by the path they name it by, as the
+    one reader of a split's media finds them (`llm_images.split_media`); empty for text rows.
+    Rows it refuses are keyed by what it said, which names the file and, for one that changed,
+    its digest."""
+    from litetune import llm_audio, llm_images, llm_video
+
+    if rows is None or not rows.is_file():
+        return {}
+    try:
+        refs = llm_images.split_media(rows, media=(*llm_audio.FAMILY_MEDIA, llm_video.RECORD_KEY))
+    except (llm_images.ImageRowError, OSError, UnicodeDecodeError) as exc:
+        return {"refused": str(exc)}
+    return {ref.relative: owned.sha256_of(ref.file) for ref in refs or ()}
+
+
+def _published(store: int4_resume.Store, key: str, work: Path, weights: Int4Weights) -> Int4Weights:
+    """`weights`, with the completion record of its entry written. One that cannot be written
+    leaves a result that is not resumed, said in the log: the step's answer stands."""
+    names = [CHECKPOINT_DIR_NAME, REPORT_NAME]
+    if (work / GENERATED_NAME).is_file():
+        names.append(GENERATED_NAME)
+    try:
+        weights.resume_record = int4_resume.publish(store, key, work, names)
+    except OSError:
+        logger.exception("GPTQ's result in %s was not recorded for a rerun to reuse", work)
+        return weights
+    weights.resume_key = key
+    return weights
+
+
+def _reused(
+    store: int4_resume.Store,
+    key: str,
+    record: str,
+    source: CalibrationSource,
+    events: EventStream | None,
+) -> Int4Weights:
+    """The result an earlier attempt's GPTQ step left in its entry for `key`."""
+    entry = store.entry(key)
+    result = entry / REPORT_NAME
+    try:
+        report = json.loads(result.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return unfinished(f"the GPTQ step's report {result} could not be read: {exc}", source)
+    if not isinstance(report, dict) or report.get("method") != GPTQ:
+        return unfinished(f"the GPTQ step's report {result} is not a GPTQ result", source)
+    if events is not None:
+        events.note(f"int4: GPTQ's result reused from an earlier attempt (key {key[:12]})")
+    return Int4Weights(
+        method=GPTQ,
+        calibration=source,
+        checkpoint=entry / CHECKPOINT_DIR_NAME,
+        report=report,
+        report_path=result,
+        returncode=0,
+        resume_key=key,
+        resume_record=record,
+        reused=True,
+        kept=(entry,),
+    )
 
 
 def _set_up(
@@ -908,7 +1310,7 @@ def picture_rows_problem(model: str, source: CalibrationSource) -> str | None:
     every picture a relative path inside the file's directory, there, and with its row's
     sha256). The file may be one `tune` never read (`--calibration-data`), and the script reads
     each row's picture under its directory."""
-    from litetune import llm_images
+    from litetune import llm_images, llm_video
 
     if source.path is None:
         return (
@@ -917,9 +1319,30 @@ def picture_rows_problem(model: str, source: CalibrationSource) -> str | None:
             "it was not trained on. Pass the training split with --calibration-data"
         )
     try:
-        refs = llm_images.split_media(source.path)
+        video = llm_video.video_record(model)
+    except (OSError, ValueError) as exc:
+        return f"{model}: its video record could not be read: {exc}"
+    try:
+        # A video row is read wherever it is given, so that one is refused by name for a
+        # checkpoint that was not trained on video rather than calibrated as its text.
+        refs = llm_images.split_media(source.path, media=llm_video.VIDEO_MEDIA)
     except (OSError, ValueError) as exc:  # ImageRowError, and a file that is not UTF-8
         return f"the calibration rows' pictures were refused: {exc}"
+    kinds = {ref.kind for ref in refs or ()}
+    if video is None and llm_video.RECORD_KEY in kinds:
+        return (
+            f"{model} was trained on pictures, and the calibration rows ({source.detail}) carry "
+            "videos: it records no video recipe (`llm_video.RECORD_KEY`), so their frames would "
+            "be rendered by none. Pass rows with their pictures, such as the training split "
+            "`tune` recorded"
+        )
+    if video is not None and llm_video.RECORD_KEY not in kinds:
+        return (
+            f"{model} was trained on rows with a video, and the calibration rows "
+            f"({source.detail}) carry none: calibrated on "
+            f"{'pictures' if kinds else 'text'}, its int4 would be fitted to rows it was not "
+            "trained on. Pass rows with their videos, such as the training split `tune` recorded"
+        )
     if refs is None:
         return (
             f"{model} was trained on pictures, and the calibration rows ({source.detail}) carry "
@@ -937,6 +1360,13 @@ def picture_fields(images: dict[str, Any] | None, data: Path | str | None) -> di
     if images is None or data is None:
         return {}
     return {"images": images, "data_dir": str(Path(data).parent)}
+
+
+def audio_fields(audio: dict[str, Any] | None, data: Path | str | None) -> dict[str, Any]:
+    """`picture_fields` for a checkpoint `tune` trained on audio clips (`checkpoint_audio`)."""
+    if audio is None or data is None:
+        return {}
+    return {"audio": audio, "data_dir": str(Path(data).parent)}
 
 
 def loader_fields(model: str, base_model: str | None = None) -> dict[str, Any]:
@@ -965,40 +1395,80 @@ def _write_spec(
     block: int = ONNX_BLOCK,
     dense: tuple[str, ...] = (),
     pictures: dict[str, Any] | None = None,
+    audio: dict[str, Any] | None = None,
     auto_model: dict[str, Any] | None = None,
 ) -> None:
     spec.write_text(
         json.dumps(
-            {
-                "model": str(model),
-                "data": str(source.path) if source.path is not None else None,
-                "generate": (
-                    GENERATE | {"out": str(work / GENERATED_NAME)}
-                    if source.origin == SELF_GENERATED or may_generate
-                    else None
-                ),
-                "out": str(checkpoint),
-                "rows": CALIBRATION_ROWS,
-                "min_rows": MIN_ROWS,
-                "seed": SEED,
-                "max_tokens": MAX_TOKENS,
-                "batch": BATCH,
-                "rendering": rendering,
-                # Rows with a picture: the spec they were trained with, and the directory their
-                # `image` paths are relative to (the split's, as `tune` reads it). Only for a
-                # checkpoint `tune` trained on pictures; a text one's spec is what it was.
-                **picture_fields(pictures, source.path),
-                "untie_head": untie_head,
-                "keep_tied_head": keep_tied_head,
-                "progress_out": str(progress_out) if progress_out is not None else None,
-                "grid": grid,
-                "block": block,
-                "dense": list(dense),
-                **(auto_model if auto_model is not None else loader_fields(str(model))),
-            }
+            _spec_dict(
+                model=model,
+                source=source,
+                work=work,
+                checkpoint=checkpoint,
+                rendering=rendering,
+                untie_head=untie_head,
+                keep_tied_head=keep_tied_head,
+                progress_out=progress_out,
+                may_generate=may_generate,
+                grid=grid,
+                block=block,
+                dense=dense,
+                pictures=pictures,
+                audio=audio,
+                auto_model=auto_model,
+            )
         ),
         encoding="utf-8",
     )
+
+
+def _spec_dict(
+    *,
+    model: str,
+    source: CalibrationSource,
+    work: Path,
+    checkpoint: Path,
+    rendering: dict[str, Any],
+    untie_head: bool,
+    keep_tied_head: bool,
+    progress_out: Path | None,
+    may_generate: bool = False,
+    grid: str = LITERT_GRID,
+    block: int = ONNX_BLOCK,
+    dense: tuple[str, ...] = (),
+    pictures: dict[str, Any] | None = None,
+    audio: dict[str, Any] | None = None,
+    auto_model: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "model": str(model),
+        "data": str(source.path) if source.path is not None else None,
+        "generate": (
+            GENERATE | {"out": str(work / GENERATED_NAME)}
+            if source.origin == SELF_GENERATED or may_generate
+            else None
+        ),
+        "out": str(checkpoint),
+        "rows": CALIBRATION_ROWS,
+        "min_rows": MIN_ROWS,
+        "seed": SEED,
+        "max_tokens": MAX_TOKENS,
+        "batch": BATCH,
+        "rendering": rendering,
+        # Rows with a picture: the spec they were trained with, and the directory their
+        # `image` paths are relative to (the split's, as `tune` reads it). Only for a
+        # checkpoint `tune` trained on pictures; a text one's spec is what it was.
+        **picture_fields(pictures, source.path),
+        # Rows with an audio clip, as for pictures (`checkpoint_audio`).
+        **audio_fields(audio, source.path),
+        "untie_head": untie_head,
+        "keep_tied_head": keep_tied_head,
+        "progress_out": str(progress_out) if progress_out is not None else None,
+        "grid": grid,
+        "block": block,
+        "dense": list(dense),
+        **(auto_model if auto_model is not None else loader_fields(str(model))),
+    }
 
 
 def _run(
@@ -1030,7 +1500,7 @@ def _run(
             if proc.returncode < 0
             else f"exited {proc.returncode}"
         )
-        weights = unfinished(f"the GPTQ step {how}: {_last_line(stderr)}", source)
+        weights = unfinished(f"the GPTQ step {how}: {failure_line(stderr)}", source)
         weights.returncode = proc.returncode
         weights.stderr_tail = stderr[-2000:]
         return weights
@@ -1537,9 +2007,13 @@ def picture_template(model_dir, images):
 
 def has_pictures(spec, rows):
     "Whether `rows` are calibrated with their pictures: rows of a checkpoint `tune` trained on "
-    "pictures (the spec names its `images`), at least one of them with a picture."
-    return bool(spec.get("images")) and rows is not None and any(
-        row.get("image") is not None for row in rows
+    "pictures (the spec names its `images`), at least one of them with a picture, or with a "
+    "video where the spec names the images' `video`, whose frames are pictures."
+    images = spec.get("images")
+    return bool(images) and rows is not None and any(
+        row.get("image") is not None
+        or (bool(images.get("video")) and row.get("video") is not None)
+        for row in rows
     )
 
 
@@ -1568,6 +2042,27 @@ def picture_examples(spec, tok, processor, rows):
     return examples, terminator, soft
 
 
+def has_clips(spec, rows):
+    "Whether `rows` are calibrated with their audio clips: rows of a checkpoint `tune` trained on "
+    "audio (the spec names its `audio`), at least one of them with a clip."
+    return bool(spec.get("audio")) and rows is not None and any(
+        row.get("audio") is not None for row in rows
+    )
+
+
+def audio_examples(spec, tok, processor, rows):
+    "Rows with an audio clip as `tune` trained on them (`build_audio_examples`): the prompt and "
+    "then the clip in one user turn of the bundle's template, expanded by the checkpoint's own "
+    "processor, the answer and the template's terminator after it; each row whole, as for a "
+    "picture. (examples, terminator, soft tokens a row)."
+    audio = spec["audio"]
+    examples, _, _, terminator, soft = build_audio_examples(
+        tok, processor, rows, spec["data_dir"], 1 << 30, picture_template(spec["model"], audio),
+        audio,
+    )
+    return examples, terminator, soft
+
+
 def picture_rows(model, torch, language_model, examples):
     "Each row with a picture as the language model is given it: `inputs_embeds`, the picture's "
     "soft tokens spliced in by the model's own vision tower and projector, taken on the way into "
@@ -1577,6 +2072,11 @@ def picture_rows(model, torch, language_model, examples):
 
     def take(mod, args, kwargs):
         grab["embeds"] = kwargs.get("inputs_embeds")
+        # Gemma 4's per-layer inputs, which its multimodal model computes from the token ids
+        # with the picture's placeholders as padding (`Gemma4Model.forward`, transformers
+        # 5.27.1) and hands the language model beside `inputs_embeds`: given `inputs_embeds`
+        # alone, it would recover the ids from them, which a spliced picture does not match.
+        grab["per_layer"] = kwargs.get("per_layer_inputs")
         raise Stop()
 
     rows = []
@@ -1600,7 +2100,10 @@ def picture_rows(model, torch, language_model, examples):
                     raise ValueError(
                         "the language model was not given inputs_embeds for a row with a picture"
                     )
-                rows.append({"ids": ids, "embeds": embeds.detach().float()})
+                row = {"ids": ids, "embeds": embeds.detach().float()}
+                if grab.get("per_layer") is not None:
+                    row["per_layer"] = grab["per_layer"].detach().float()
+                rows.append(row)
     finally:
         hook.remove()
     return rows
@@ -1623,7 +2126,15 @@ def model_inputs(torch, chunk, pad):
         for j, c in enumerate(chunk):
             embeds[j, : len(c["ids"])] = c["embeds"][0]
             mask[j, : len(c["ids"])] = 1
-        return {"inputs_embeds": embeds, "attention_mask": mask}, mask
+        inputs = {"inputs_embeds": embeds, "attention_mask": mask}
+        if "per_layer" in chunk[0]:
+            # Padded with zeros too, under the same mask (`picture_rows`).
+            shape = chunk[0]["per_layer"].shape[2:]
+            per_layer = torch.zeros((len(chunk), width, *shape), dtype=chunk[0]["per_layer"].dtype)
+            for j, c in enumerate(chunk):
+                per_layer[j, : len(c["ids"])] = c["per_layer"][0]
+            inputs["per_layer_inputs"] = per_layer
+        return inputs, mask
     ids = torch.full((len(chunk), width), pad, dtype=torch.long)
     for j, c in enumerate(chunk):
         ids[j, : len(c)] = torch.tensor(c)
@@ -1735,6 +2246,14 @@ def main(spec_path, result_path):
     # own processor and its tokenizer.
     images = spec.get("images")
     pictures = has_pictures(spec, rows)
+    # Rows with an audio clip, of a checkpoint `tune` trained on audio: the same, by
+    # `build_audio_examples` and the checkpoint's own processor as `tune` loaded it.
+    audio = spec.get("audio")
+    clips = has_clips(spec, rows)
+    if audio and not clips:
+        unfinished("the checkpoint was trained on audio clips, and its calibration rows carry "
+                   "none: calibrated on text, its int4 would be fitted to rows it was not trained "
+                   "on")
     if images and not pictures:
         # The parent holds the rows to this before the step runs (`picture_rows_problem`); here
         # for rows it did not see, such as none left to read.
@@ -1747,6 +2266,13 @@ def main(spec_path, result_path):
         except Exception as exc:  # noqa: BLE001 -- the picture path's own
             seam_failed("the checkpoint's processor could not be loaded and set as `tune` set "
                         "it", exc)
+    elif clips:
+        try:
+            from transformers import AutoProcessor
+
+            processor = AutoProcessor.from_pretrained(spec["model"])
+        except Exception as exc:  # noqa: BLE001 -- the audio path's own
+            seam_failed("the checkpoint's processor could not be loaded as `tune` loaded it", exc)
     try:
         tok = processor.tokenizer if processor is not None else (
             AutoTokenizer.from_pretrained(spec["model"])
@@ -1793,6 +2319,14 @@ def main(spec_path, result_path):
                         "them", exc)
         rendering["source"] = "bundle template (rows with a picture)"
         rendering["runtime_rendered"] = True
+    elif clips:
+        try:
+            examples, terminator, soft = audio_examples(spec, tok, processor, rows)
+        except Exception as exc:  # noqa: BLE001 -- the audio path's own
+            seam_failed("the rows with an audio clip could not be rendered as training renders "
+                        "them", exc)
+        rendering["source"] = "bundle template (rows with an audio clip)"
+        rendering["runtime_rendered"] = True
     else:
         try:
             # Training's own: prompt rendered and tokenized, completion tokenized on its own and
@@ -1825,13 +2359,16 @@ def main(spec_path, result_path):
         [n for n, _ in every], owner, next((n for n, m in every if m is head), None)
     )
     linears = {n: m for n, m in every if n in kept}
-    if pictures:
+    if pictures or clips:
+        # A clip's soft tokens are spliced in by the model's own audio tower and projector, as a
+        # picture's are by its vision tower: the same seam, `inputs_embeds` taken on the way in.
         try:
             calib = picture_rows(model, torch, model.get_submodule(owner), examples)
-        except Exception as exc:  # noqa: BLE001 -- the picture path's own
-            seam_failed("the rows with a picture could not be run through the model", exc)
+        except Exception as exc:  # noqa: BLE001 -- the media path's own
+            seam_failed("the rows with a %s could not be run through the model"
+                        % ("picture" if pictures else "audio clip"), exc)
         examples = None
-        mark = timed("pictures", mark)
+        mark = timed("pictures" if pictures else "audio", mark)
     calib = sorted(calib, key=row_length)
     tokens = sum(row_length(c) for c in calib)
     narrow = [n for n, m in linears.items() if m.in_features % core.GROUP]
@@ -1877,11 +2414,23 @@ def main(spec_path, result_path):
             "inputs": "inputs_embeds from the model's own vision tower and projector, in float",
             "cut": "none: rows with a picture are taken whole",
         }
+    if clips:
+        report["audio"] = {
+            "rows": len(calib),
+            "soft_tokens": [min(soft), max(soft)],
+            "template": audio.get("template_file"),
+            "template_sha256": audio["template_sha256"],
+            "inputs": "inputs_embeds from the model's own audio tower and projector, in float",
+            "cut": "none: rows with an audio clip are taken whole",
+        }
     grid = {}  # module name -> digest of the on-grid weight
     onnx_grid = spec.get("grid", "litert") == "onnx"
     codes = {}  # ONNX_GRID: module name -> (codes, scales, zero points)
     if onnx_grid:
         report["grid"] = {"name": "onnx", "block": spec["block"], "zero_points": True}
+        # The endings of what the exporter keeps as the float model's, norms among them: the
+        # tuning leaves those norms as they are too.
+        report["dense_endings"] = list(spec.get("dense", ()))
         narrow = [n for n, m in linears.items() if m.in_features % spec["block"]]
         if narrow:
             rounded(f"{len(narrow)} fully connected weights have an input width that is not a "
@@ -2136,8 +2685,11 @@ def main(spec_path, result_path):
 
     for name in [n for n in linears if n not in in_layers and n != head_name]:
         if onnx_grid:
-            # The builder quantizes what is not a decoder layer's itself, as its int4 does.
-            report["linears_outside_it"] = list(report["linears_outside_it"]) + [name]
+            # The builder quantizes what is not a decoder layer's itself, as its int4 does
+            # (Gemma 4's `per_layer_model_projection`). Named under a key of their own:
+            # `linears_outside_it` is the count of the encoders' weights beside the language
+            # model (`core.language_model_weights`), an int.
+            report.setdefault("left_to_the_exporter", []).append(name)
             continue
         quantise_group([name], None)
     mark = timed("layers", mark)

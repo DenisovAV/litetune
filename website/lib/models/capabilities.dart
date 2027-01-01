@@ -113,6 +113,7 @@ bool _yes(String cell) => !RegExp(r'^(no|refused)\b').hasMatch(cell);
 
 /// [run]'s block. [readme] is README.md as written.
 Capabilities capabilitiesOf(MeasuredRun run, String readme) {
+  if (run.inputs case [ModelInput.audio]) return _speech(run);
   if (run.formats.contains(ModelFormat.litert)) return _policy(run);
   if (run.output == ModelOutput.vector) return _embedding(run);
   final name = kReadmeRowOf[run.slug] ?? run.name;
@@ -128,22 +129,30 @@ Capabilities capabilitiesOf(MeasuredRun run, String readme) {
   final npu = row['NPU (Qualcomm)']!;
   final images = _yes(row['images']!);
   final audio = _yes(row['audio']!);
-  // `prepare` refuses a row with a picture or a clip that carries
-  // declarations or reads as a decision (`prepare.py`, the `llm_images` and
-  // `llm_audio` refusals), so on such a model both work on text rows.
-  final onText = images || audio ? ', on text rows' : '';
-  // `tune` refuses a picture or a clip under any `--method` but lora
-  // (`tune.py`, the picture and audio checks).
-  final media = [if (images) 'images', if (audio) 'audio'].join(' or ');
+  final video = _yes(row['video']!);
+  // `prepare` refuses a row with a picture, a clip or a video that carries
+  // declarations or reads as a decision (`prepare.py`, the `llm_images`,
+  // `llm_audio` and `llm_video` refusals), so on such a model they work on
+  // text rows.
+  final onText = images || audio || video ? ', on text rows' : '';
+  // `tune` refuses a picture, a clip or a video under any `--method` but
+  // lora (`tune.py`, the picture and audio checks; a video's frames train
+  // as pictures).
+  final media = [
+    if (images) 'images',
+    if (audio) 'audio',
+    if (video) 'video',
+  ].join(' or ');
   return (
     rows: [
       (
         label: 'How it tunes',
         value:
             '${media.isEmpty ? 'a full fine-tune (the default)' : 'on text rows a full fine-tune (the default)'}'
-            ', LoRA (`--method lora`), and on text rows on CUDA a LoRA on a '
-            '4-bit base (QLoRA, `--quantized-base`), chosen for you when the '
-            'bfloat16 base does not fit the GPU'
+            ', LoRA (`--method lora`), and a LoRA on a 4-bit base (QLoRA, '
+            '`--quantized-base`) on text rows'
+            '${images ? ' and rows with images' : ''} on CUDA, and on text rows on a '
+            'Mac GPU, chosen for you when the bfloat16 base does not fit the GPU'
             '${media.isEmpty ? '' : '; rows with $media train with LoRA only (`--method lora`, merged)'}',
         link: _howToTune,
       ),
@@ -179,7 +188,12 @@ Capabilities capabilitiesOf(MeasuredRun run, String readme) {
       ),
       (
         label: 'Tunes on',
-        value: ['Text', if (images) 'Images', if (audio) 'Audio'].join(', '),
+        value: [
+          'Text',
+          if (images) 'Images',
+          if (audio) 'Audio',
+          if (video) 'Video',
+        ].join(', '),
         link: _models,
       ),
       (
@@ -235,8 +249,9 @@ Capabilities _embeddingGemma2(MeasuredRun run) => (
     (
       label: 'How it tunes',
       value:
-          'a fixed recipe of its own, for decisions among your options; '
-          '`--method` is refused',
+          'a measured recipe of its own, for decisions among your options; '
+          '`--epochs`, `--learning-rate`, `--batch-size`, `--seed` and, on '
+          'text rows, `--max-seq-length` set its values, `--method` is refused',
       link: _embeddingTunes,
     ),
     (
@@ -287,8 +302,9 @@ Capabilities _bgeSmall(MeasuredRun run) => (
     (
       label: 'How it tunes',
       value:
-          "EmbeddingGemma 2's fixed recipe, for decisions among your "
-          'options; `--method` is refused',
+          "EmbeddingGemma 2's measured recipe, for decisions among your "
+          'options; `--epochs`, `--learning-rate`, `--batch-size`, `--seed` and '
+          '`--max-seq-length` set its values, `--method` is refused',
       link: _embeddingTunes,
     ),
     (
@@ -332,6 +348,106 @@ Capabilities _bgeSmall(MeasuredRun run) => (
       'precisions.',
 );
 
+const _speechTask = '/docs/tasks#speech-to-text-a-whisper';
+const _speechFiles =
+    '/docs/formats#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx';
+
+/// A Whisper's block, from `docs/tasks.md`'s *Speech to text: a Whisper*
+/// and `docs/formats.md`'s *A Whisper*. `tune` refuses `--quantized-base`
+/// and `--delivery` on a Whisper (`stt_tune.OTHER_FLAGS`), so there is no
+/// QLoRA and no LoRA file here; `docs/verify.md` says an NPU does not apply.
+Capabilities _speech(MeasuredRun run) => (
+  rows: [
+    (
+      label: 'How it tunes',
+      value:
+          'LoRA on the encoder and the decoder, merged (the default), or a '
+          'full fine-tune (`--method full`)',
+      link: _speechTask,
+    ),
+    (
+      label: 'LoRA file on a shared base',
+      value: 'not for this model',
+      link: _speechTask,
+    ),
+    (
+      label: 'Converts to',
+      value:
+          "a .litertlm holding a two-signature LiteRT graph (`encode`, "
+          '`decode`) with its speech-to-text metadata and tokenizer, that '
+          'graph as a bare model.tflite, and '
+          'onnxruntime-genai folders for the CPU, CUDA and WebGPU',
+      link: _speechFiles,
+    ),
+    (
+      label: 'Precisions',
+      value: 'fp32 · fp16 · int8 · int4',
+      link: _speechFiles,
+    ),
+    (label: 'Qualcomm NPU', value: 'not for this model', link: _speechTask),
+    (label: 'Tunes on', value: 'Audio', link: _speechTask),
+    (
+      label: 'Checked',
+      value:
+          'word error rate against the tuned checkpoint on held-out clips; '
+          'a LiteRT file on the CPU or the GPU, an ONNX folder on the '
+          'provider it was built for',
+      link: _speechTask,
+    ),
+  ],
+  commands:
+      'litetune prepare --data rows.jsonl --base-model ${run.hubId} \\\n'
+      '    --output-dir split\n'
+      'litetune tune --model ${run.hubId} --data split/split.json \\\n'
+      '    --output-dir tuned\n'
+      'litetune convert litertlm --model tuned --output-dir conv\n'
+      'litetune convert onnx --model tuned --output-dir onnx\n'
+      'litetune verify --model conv/int8 --reference tuned \\\n'
+      '    --data split/split.json',
+  commandsNote:
+      'On your own clips (16 kHz mono WAV, at most 30 s) and their '
+      'transcripts, as `docs/tasks.md` writes it; each `convert` writes all '
+      'four precisions.',
+);
+
+/// Where `verify` runs each robot policy's files, by card slug: a LiteRT
+/// folder on the accelerators `vla_verify.ACCELERATORS` names, π0.5's on the
+/// CPU and the GPU (`vla_pi05.pi05_graphs`); an ONNX folder on ONNX
+/// Runtime's CPU, π0.5's also on a GPU provider (`vla_verify.run_vla_verify`,
+/// `groot_onnx_graphs`, `pi05_onnx_graphs`). A Mac's Metal GPU is where the
+/// LiteRT files were measured on a GPU, and WebGPU on a Mac where π0.5's ONNX
+/// graphs were, and CUDA on Linux (MEASUREMENTS.md, each one's *in LIBERO*
+/// section and π0.5's GPU sections); SmolVLA
+/// alone compiles for a robot board's NPU (`docs/models.md`, *Robot policies:
+/// SmolVLA*).
+const Map<String, String> kPolicyRunsOn = {
+  'smolvla':
+      "LiteRT's CPU and GPU (measured on a Mac's Metal GPU), ONNX Runtime's "
+      'CPU; `convert litertlm --npu QCS8275` compiles one fp16 file for that '
+      "robot board's NPU",
+  'gr00t-n1-7':
+      "LiteRT's CPU and GPU (measured on a Mac's Metal GPU), ONNX Runtime's "
+      'CPU',
+  'pi05':
+      "LiteRT's CPU and GPU (measured on a Mac's Metal GPU and an NVIDIA L4), "
+      "ONNX Runtime's CPU, WebGPU (measured on a Mac) and CUDA (measured on "
+      'Linux)',
+};
+
+/// What `<policy>` is in each robot policy's commands, as `docs/models.md`
+/// writes it: SmolVLA a LeRobot checkpoint, GR00T N1.7 and π0.5 a local
+/// directory.
+const Map<String, String> kPolicyGiven = {
+  'smolvla':
+      '`<policy>` is a LeRobot checkpoint such as `lerobot/smolvla_base`.',
+  'gr00t-n1-7':
+      '`<policy>` is a local directory, such as a download of '
+      '`nvidia/gr00t17-lerobot-libero_spatial-640`.',
+  'pi05':
+      '`<policy>` is a local directory, such as a download of '
+      '`lerobot/pi05_libero_finetuned_v044`.',
+};
+
 /// A robot policy's block, from `docs/models.md`'s section on it and
 /// `docs/tasks.md`'s *Robot actions*.
 Capabilities _policy(MeasuredRun run) => (
@@ -356,6 +472,16 @@ Capabilities _policy(MeasuredRun run) => (
       link: '/docs/formats#a-vla-policy-convert-litertlm-and-convert-onnx',
     ),
     (
+      label: 'Runs on',
+      value: kPolicyRunsOn[run.slug] ?? _noPolicy(run),
+      link: '/docs/formats#a-vla-policy-convert-litertlm-and-convert-onnx',
+    ),
+    (
+      label: 'Tunes on',
+      value: [for (final input in run.inputs) input.label].join(', '),
+      link: '/docs/tasks#robot-actions-a-vla-policy',
+    ),
+    (
       label: 'Checked',
       value:
           "offline against the float policy, then by the tasks it completes "
@@ -372,7 +498,11 @@ Capabilities _policy(MeasuredRun run) => (
       'litetune convert onnx --model tuned --output-dir onnx \\\n'
       '    --recipe fp32 --recipe int8',
   commandsNote:
-      'On a LeRobot dataset, as `docs/tasks.md` writes it. `<policy>` is a '
-      'LeRobot checkpoint such as `lerobot/smolvla_base`, or for GR00T N1.7 '
-      'a local directory.',
+      'On a LeRobot dataset, as `docs/tasks.md` writes it. '
+      '${kPolicyGiven[run.slug] ?? _noPolicy(run)}',
+);
+
+Never _noPolicy(MeasuredRun run) => throw StateError(
+  'no accelerators or checkpoint recorded for the robot policy ${run.slug}; '
+  'add it to kPolicyRunsOn and kPolicyGiven',
 );

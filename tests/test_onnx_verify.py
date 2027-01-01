@@ -12,18 +12,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
 import types
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import FakeBackend, buildable_here, mark_provisioned
 
-from litetune import cli, envs, onnx_convert, onnx_verify
+from litetune import cli, envs, llm_audio, onnx_convert, onnx_verify
 from litetune import verify as verify_module
 from litetune.evaluate import DARWIN_EVIDENCE, LINUX_VULKAN_PACKAGES, DecodeConfig, Generation
 from litetune.events import EventStream
@@ -39,9 +41,11 @@ GEMMA_SEARCH = {"do_sample": True, "top_k": 64, "top_p": 0.95, "repetition_penal
 # A user turn as both fakes render it, and the ids both encode it to.
 _RENDER = """
 def content_text(content):
-    # A turn with a picture: its placeholder, then the text.
+    # A turn with a picture: its placeholder, then the text; with a clip, the text and then its
+    # placeholder.
     if isinstance(content, list):
-        return " " + " ".join("<image>" if p["type"] == "image" else p["text"] for p in content)
+        names = {"image": "<image>", "audio": "<audio>"}
+        return " " + " ".join(names.get(p["type"]) or p["text"] for p in content)
     return content
 
 
@@ -50,8 +54,9 @@ def render_text(content):
 
 
 def encode_text(text):
-    # The placeholder alone is one id of its own, as a special token is.
-    return [396 if word == "<image>" else len(word) for word in text.split()]
+    # Each placeholder alone is one id of its own, as a special token is.
+    special = {"<image>": 396, "<audio>": 397}
+    return [special.get(word, len(word)) for word in text.split()]
 """
 
 _FAKE_OG = (
@@ -132,6 +137,16 @@ class Images:
         return list(paths)
 
 
+# A clip, likewise: `<audio>` (id 397) between `<|audio_start|>` and `<|audio_end|>` (ids 15
+# and 13); FAKE_OG_WRAP writes `<nl>` (id 4) on both sides of a clip or a picture, as
+# onnxruntime-genai's Gemma 4 processor writes "\n\n" (gemma4_multimodal_processor.cpp:219).
+class Audios:
+    @staticmethod
+    def open(*paths):
+        _log({"call": "Audios.open", "paths": list(paths)})
+        return list(paths)
+
+
 class _Tensor:
     def __init__(self, ids):
         self.ids = ids
@@ -143,10 +158,13 @@ class _Tensor:
 
 
 class _Processor:
-    def __call__(self, text, images=None):
+    def __call__(self, text, images=None, audios=None):
         n = int(os.environ.get("FAKE_OG_IMAGE_TOKENS", "4"))
-        picture = "<|image_start|> " + "<image> " * n + "<|image_end|>"
-        ids = encode_text(text.replace("<image>", picture))
+        wrap = "<nl> " if os.environ.get("FAKE_OG_WRAP") else ""
+        picture = wrap + "<|image_start|> " + "<image> " * n + "<|image_end|> " + wrap
+        clip = wrap + "<|audio_start|> " + "<audio> " * n + "<|audio_end|> " + wrap
+        _log({"call": "processor", "images": images is not None, "audios": audios is not None})
+        ids = encode_text(text.replace("<image>", picture).replace("<audio>", clip))
         if os.environ.get("FAKE_OG_PROCESSOR_BOS"):
             ids = [2] + ids
         return {"input_ids": _Tensor(ids)}
@@ -285,6 +303,11 @@ def runs(monkeypatch, tmp_path, shim) -> list[list[str]]:
     buildable_here(monkeypatch)
     calls: list[list[str]] = []
     log = tmp_path / "og.log"
+    no_pillow = tmp_path / "no-pillow"
+    (no_pillow / "PIL").mkdir(parents=True)
+    (no_pillow / "PIL" / "__init__.py").write_text(
+        "raise ModuleNotFoundError(\"No module named 'PIL'\")\n", encoding="utf-8"
+    )
 
     def provision(self, events=None, force: bool = False) -> Path:
         mark_provisioned(self)
@@ -293,12 +316,15 @@ def runs(monkeypatch, tmp_path, shim) -> list[list[str]]:
     def run(self, args, timeout: int = 3600, env=None) -> subprocess.CompletedProcess:
         calls.append([self.name, *args])
         assert args[0] == "python", args
+        # This interpreter has Pillow; an environment that pins none must not seem to.
+        pillow = any(r.startswith("pillow==") for r in self.requirements)
+        path = str(shim) if pillow else os.pathsep.join([str(no_pillow), str(shim)])
         return subprocess.run(
             [sys.executable, *args[1:]],
             capture_output=True,
             text=True,
             timeout=timeout,
-            env={**os.environ, "PYTHONPATH": str(shim), "FAKE_OG_LOG": str(log)},
+            env={**os.environ, "PYTHONPATH": path, "FAKE_OG_LOG": str(log)},
             check=False,
         )
 
@@ -344,10 +370,12 @@ def _folder(
     options: Any = None,
     processor: dict[str, Any] | None = None,
     identity: str | None = None,
+    checks: tuple[dict[str, Any], ...] = (),
 ) -> Path:
     """A folder as `convert onnx` publishes one; genai_config.json names `provider` as the
     builder's `-e` does (none for the CPU), or `options` verbatim. With `processor`, an
-    LFM2.5-VL folder's vision model and that processor_config.json."""
+    LFM2.5-VL folder's vision model and that processor_config.json. `checks`: the ones its
+    convert.json records."""
     folder = tmp_path / "onnx" / "fp32"
     folder.mkdir(parents=True)
     if options is None:
@@ -387,7 +415,7 @@ def _folder(
             identity=identity or FOLDER_IDENTITY.get(family, "gemma-3-270m-it"),
             prompt_mode="runtime_rendered",
             outcome="passed",
-            checks=(),
+            checks=checks,
             request={},
             environment={},
             toolchain=None,
@@ -624,11 +652,21 @@ def test_a_candidate_that_is_not_greedy_cannot_be_built():
         onnx_verify.OnnxTextBackend(folder=Path("f"), decode=DecodeConfig(temperature=0.7))
 
 
-def test_the_rendering_check_takes_no_audio():
-    with pytest.raises(ValueError, match="no audio"):
+def test_the_rendering_check_takes_audio_only_with_the_trained_template_and_tools_beside_it():
+    clip = ({"path": "a", "sha256": "b"},)
+    with pytest.raises(ValueError, match="template"):
+        onnx_verify.OnnxRenderingProbe(model=Path("f"), reference="r", audio=clip)
+    with pytest.raises(ValueError, match="pictures or audio clips, not both"):
         onnx_verify.OnnxRenderingProbe(
-            model=Path("f"), reference="r", audio=({"path": "a", "sha256": "b"},)
+            model=Path("f"),
+            reference="r",
+            audio=clip,
+            images=({"path": "p", "sha256": "s"},),
+            template="t",
         )
+    onnx_verify.OnnxRenderingProbe(model=Path("f"), reference="r", audio=clip, template="t")
+    # Declarations are rendered beside the one message (the tool path), as on a text folder.
+    onnx_verify.OnnxRenderingProbe(model=Path("f"), reference="r", declarations=[{}])
 
 
 def test_the_rendering_check_renders_pictures_only_with_the_trained_template():
@@ -1188,15 +1226,16 @@ def test_a_split_with_audio_clips_is_refused(tmp_path):
         + "\n",
         encoding="utf-8",
     )
-    # No ONNX folder is built from Gemma 4 (`convert onnx` takes Gemma 3, Qwen 3 and Qwen 2.5);
-    # one that said so would still be refused for the clips.
+    # A Gemma 4 E2B folder without the speech model mobius writes is refused for the clips.
     reference = _reference(tmp_path, base_model="google/gemma-4-E2B-it")
     folder = _folder(tmp_path, family="gemma-4-e2b")
     result = run_verify(
         _request(tmp_path, model=folder, data=data, reference=reference), EventStream()
     )
     assert result.status is Status.FAILED_HARNESS
-    assert _detail(result, "candidate") == verify_module.ONNX_AUDIO
+    assert _detail(result, "candidate") == onnx_verify.AUDIO_REFUSAL.format(
+        why="has no speech model (its genai_config.json names none)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2232,6 +2271,252 @@ def test_a_picture_that_is_not_the_splits_is_not_sent(runs, tmp_path):
     ]
 
 
+def _exif_pictures(tmp_path: Path, orientations: list[int | None]) -> list[dict[str, str]]:
+    """Real PNGs, 3 by 2, each carrying the EXIF Orientation given for it (None: no tag)."""
+    image = pytest.importorskip("PIL.Image")
+    out = []
+    for i, orientation in enumerate(orientations):
+        path = tmp_path / "pics" / f"{i}.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        exif = image.Exif()
+        if orientation is not None:
+            exif[0x0112] = orientation
+        image.new("RGB", (3, 2), (i, 0, 0)).save(path, format="PNG", exif=exif.tobytes())
+        out.append({"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    return out
+
+
+def _scripts(runs) -> list[tuple[str, str]]:
+    return [(c[0], Path(c[2]).name) for c in runs]
+
+
+def test_a_picture_its_exif_turns_is_opened_as_an_upright_copy(runs, tmp_path):
+    """onnxruntime-genai does not turn a picture by its EXIF Orientation, and the reference
+    does: the candidate opens an upright copy of a turned picture, and the split's own file
+    where nothing turns it. The copy's pixels: `test_picture_orientation`."""
+    pictures = _exif_pictures(tmp_path, [6, None, 1, 3])
+    backend = _picture_backend(_vl_folder(tmp_path), pictures)
+    out = backend.generate(["a", "b", "c", "d"])
+    assert [g.harness_error for g in out] == [None] * 4, out
+    opened = [c["paths"] for c in _calls(tmp_path) if c["call"] == "Images.open"]
+    assert [len(paths) for paths in opened] == [1] * 4
+    assert [opened[1], opened[2]] == [[pictures[1]["path"]], [pictures[2]["path"]]]
+    # The copies: under litetune's cache folder, in a folder of this run's that went with it.
+    root = envs.litetune_cache_root() / onnx_verify.UPRIGHT_COPIES
+    for index in (0, 3):
+        copy = Path(opened[index][0])
+        assert copy.name == f"{index}.png" and copy.parent.parent == root
+        assert not copy.parent.exists()
+    assert not root.exists()
+    # Written in the environment that has Pillow, the reference's for rows with a picture,
+    # not the one that decodes the ids, and before the candidate generates.
+    scripts = _scripts(runs)
+    assert ("train", onnx_verify.UPRIGHT_SCRIPT_NAME) not in scripts
+    assert scripts.index(("train-vision", onnx_verify.UPRIGHT_SCRIPT_NAME)) < scripts.index(
+        ("onnx-runtime", onnx_verify.SCRIPT_NAME)
+    )
+    assert ("train", onnx_verify.DECODE_SCRIPT_NAME) in scripts
+    described = backend.describe()
+    assert described["pictures_given_upright"] == [0, 3]
+    assert described["upright_copies_environment"] == "train-vision"
+
+
+def test_the_fake_environments_have_pillow_only_where_the_real_ones_pin_it(runs, tmp_path):
+    """What hid a run of the upright script in `envs.TRAIN`: every script ran under this
+    interpreter, which has Pillow. `runs` now takes it away where the environment pins none."""
+    script = tmp_path / "pil.py"
+    script.write_text("import PIL.Image", encoding="utf-8")
+    without = envs.TRAIN.run(["python", str(script)])
+    assert without.returncode != 0 and "ModuleNotFoundError" in without.stderr
+    assert envs.TRAIN_VISION.run(["python", str(script)]).returncode == 0
+    assert envs.ONNX_RUNTIME.run(["python", str(script)]).returncode != 0
+
+
+def test_the_upright_copies_are_written_in_the_backends_picture_environment(runs, tmp_path):
+    here = replace(envs.TRAIN_VISION, name="pictures-here")
+    backend = replace(
+        _picture_backend(_vl_folder(tmp_path), _exif_pictures(tmp_path, [6])), picture_env=here
+    )
+    out = backend.generate(["a"])
+    assert out[0].harness_error is None, out
+    assert [
+        name for name, script in _scripts(runs) if script == onnx_verify.UPRIGHT_SCRIPT_NAME
+    ] == ["pictures-here"]
+
+
+def test_verify_gives_the_candidate_the_references_environment_for_its_copies(
+    tmp_path, monkeypatch
+):
+    other = replace(envs.TRAIN_VISION, name="the-picture-reference")
+    monkeypatch.setattr(envs, "TRAIN_VISION", other)
+    request = _request(tmp_path, model=_vl_folder(tmp_path), reference=_vl_reference(tmp_path))
+    pictures = verify_module.PictureInputs(
+        images=tuple(_pictures(tmp_path)),
+        template="the template",
+        vision_tokens=256,
+        template_sha256="a" * 64,
+    )
+    pair = verify_module.build_backends(request, None, pictures)
+    assert isinstance(pair.candidate, onnx_verify.OnnxTextBackend)
+    assert pair.reference.env is other and pair.candidate.picture_env is other
+    assert pair.candidate.decode_env is envs.TRAIN
+
+
+def test_the_picture_environment_is_made_ready_before_rows_with_a_picture_run(
+    runs, monkeypatch, tmp_path
+):
+    real = envs.StageEnv.provision
+    asked: list[str] = []
+
+    def provision(self, events=None, force: bool = False) -> Path:
+        asked.append(self.name)
+        if self.name == "train-vision":
+            raise RuntimeError("no network")
+        return real(self, events=events, force=force)
+
+    monkeypatch.setattr(envs.StageEnv, "provision", provision)
+    backend = _picture_backend(_vl_folder(tmp_path), _exif_pictures(tmp_path, [6]))
+    out = backend.generate(["a"])
+    assert out[0].harness_error is not None and "'train-vision' unavailable" in out[0].harness_error
+    assert runs == []
+    # Rows without a picture ask for no such environment.
+    asked.clear()
+    gens, _ = _generate(_folder(tmp_path / "text"), ["hi"])
+    assert gens[0].harness_error is None and "train-vision" not in asked
+
+
+def test_rows_without_a_picture_do_not_run_the_upright_step(runs, tmp_path):
+    _generate(_folder(tmp_path), ["hi"])
+    assert onnx_verify.UPRIGHT_SCRIPT_NAME not in [script for _, script in _scripts(runs)]
+    assert "train-vision" not in _which(runs)
+
+
+def test_the_upright_step_gets_a_prompts_budget_for_each_still_picture(runs, monkeypatch, tmp_path):
+    timeouts = _timed_runs(runs, monkeypatch, [False])
+    pictures = _exif_pictures(tmp_path, [6, None, 3])
+    backend = _picture_backend(_vl_folder(tmp_path), pictures)
+    backend.generate(["a", "b", "c"])
+    assert [t for s, t in timeouts if s == onnx_verify.UPRIGHT_SCRIPT_NAME] == [
+        3 * backend.timeout_s
+    ]
+    # A video's entry is not a still picture and adds nothing; there is always one budget.
+    counted: list[int] = []
+
+    def run(self, args, timeout: int = 3600, env=None):
+        counted.append(timeout)
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    video = {"path": "v", "sha256": "0" * 64, "kind": "video"}
+    with onnx_verify.upright_folder() as folder:
+        backend._upright(tmp_path, folder, [video, pictures[0], video])
+        backend._upright(tmp_path, folder, [video])
+    assert counted == [backend.timeout_s, backend.timeout_s]
+
+
+@pytest.mark.parametrize(
+    "failure", ["timeout", "no report", "a wrong index", "twice", "a wrong entry", "one mapping"]
+)
+def test_pictures_whose_orientation_was_not_read_are_not_generated(
+    runs, monkeypatch, tmp_path, failure
+):
+    real = envs.StageEnv.run
+    reports = {
+        "a wrong index": {"turned": {"7": {"path": "x", "sha256": "y"}}, "failed": {}},
+        "twice": {"turned": {"0": {"path": "x", "sha256": "y"}}, "failed": {"0": "why"}},
+        "a wrong entry": {"turned": {"0": {"path": "x"}}, "failed": {}},
+        "one mapping": {"0": {"path": "x", "sha256": "y"}},
+    }
+    if failure == "no report":
+        monkeypatch.setattr(onnx_verify, "UPRIGHT_SCRIPT", "raise SystemExit('no pillow here')")
+    elif failure in reports:
+        wrong = "import json, sys\nspec = json.load(open(sys.argv[1]))\n"
+        wrong += f"open(spec['out'], 'w').write(json.dumps({reports[failure]!r}))"
+        monkeypatch.setattr(onnx_verify, "UPRIGHT_SCRIPT", wrong)
+
+    def run(self, args, timeout: int = 3600, env=None):
+        if failure == "timeout" and Path(args[1]).name == onnx_verify.UPRIGHT_SCRIPT_NAME:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return real(self, args, timeout=timeout, env=env)
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    backend = _picture_backend(_vl_folder(tmp_path), _exif_pictures(tmp_path, [6, None]))
+    out = backend.generate(["a", "b"])
+    said = {
+        "timeout": "EXIF orientations were not read: TimeoutExpired",
+        "no report": "upright-pictures script exited 1: no pillow here",
+        "a wrong index": "report names '7' wrongly",
+        "twice": "report names '0' wrongly",
+        "a wrong entry": "report names '0' wrongly",
+        "one mapping": "report is not its two mappings",
+    }[failure]
+    assert all(g.harness_error is not None and said in g.harness_error for g in out), out
+    assert "onnx-runtime" not in _which(runs)
+    assert not (envs.litetune_cache_root() / onnx_verify.UPRIGHT_COPIES).exists()
+
+
+def test_a_turned_picture_whose_copy_was_not_written_is_that_rows_error(runs, tmp_path):
+    """Never the stored pixels in the copy's place: the reference read the picture upright."""
+    pictures = _exif_pictures(tmp_path, [6, None, 3])
+    # A PNG that carries Orientation 6 and whose pixels Pillow cannot decode.
+    broken = Path(pictures[0]["path"])
+    data = broken.read_bytes()
+    cut = data[: data.index(b"IDAT") + 8] + b"\x00" * 8
+    broken.write_bytes(cut)
+    pictures[0]["sha256"] = hashlib.sha256(cut).hexdigest()
+    backend = _picture_backend(_vl_folder(tmp_path), pictures)
+    out = backend.generate(["a", "b", "c"])
+    assert out[0].harness_error is not None
+    assert "no upright copy could be written of this picture" in out[0].harness_error
+    assert [g.harness_error for g in out[1:]] == [None, None]
+    opened = [c["paths"][0] for c in _calls(tmp_path) if c["call"] == "Images.open"]
+    assert len(opened) == 2 and opened[0] == pictures[1]["path"]
+    assert backend.describe()["pictures_given_upright"] == [2]
+    assert pictures[0]["path"] not in opened and Path(opened[1]).name == "2.png"
+
+
+@pytest.mark.parametrize("change", [None, "the upright script", "its environment"])
+def test_kept_ids_of_picture_rows_are_named_by_what_turns_the_pictures(
+    runs, monkeypatch, tmp_path, change
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _vl_folder(tmp_path)
+    pictures = _exif_pictures(tmp_path, [6, None])
+    _picture_backend(folder, pictures).generate(["a", "b"])
+    assert len(_kept()) == 1
+    fail[0] = False
+    runs.clear()
+    backend = _picture_backend(folder, pictures)
+    if change == "the upright script":
+        monkeypatch.setattr(
+            onnx_verify, "UPRIGHT_SCRIPT", onnx_verify.UPRIGHT_SCRIPT + "\n# changed\n"
+        )
+    elif change == "its environment":
+        other = replace(envs.TRAIN_VISION, requirements=(*envs.TRAIN_VISION.requirements, "x==1"))
+        backend = replace(backend, picture_env=other)
+    backend.generate(["a", "b"])
+    if change is None:
+        # The copies' paths are each run's own and are not in the name, so the kept ids are
+        # this split's; and they are looked for before any copy is made: only the decode ran.
+        assert _scripts(runs) == [("train", onnx_verify.DECODE_SCRIPT_NAME)]
+        assert backend.describe()["pictures_given_upright"] is None
+    else:
+        assert "onnx-runtime" in _which(runs)
+
+
+def test_kept_ids_of_text_rows_are_not_named_by_the_upright_script(runs, monkeypatch, tmp_path):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    fail[0] = False
+    runs.clear()
+    monkeypatch.setattr(onnx_verify, "UPRIGHT_SCRIPT", onnx_verify.UPRIGHT_SCRIPT + "\n# x\n")
+    _generate(folder, ["hi there"])
+    assert _which(runs) == ["train"]
+
+
 def test_a_picture_given_other_soft_tokens_than_training_is_said(runs, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_OG_IMAGE_TOKENS", "3")
     backend = _picture_backend(_vl_folder(tmp_path), _pictures(tmp_path))
@@ -2994,3 +3279,796 @@ def test_a_tool_path_run_records_no_unconsumed_stop_token_for_an_onnx_folder(tmp
     said = result.manifest["limitations"]
     assert any("did not report which onnxruntime-genai" in t for t in said)
     assert result.manifest["tool_path"]["default_established_on"] is None
+
+
+# ---------------------------------------------------------------------------
+# Folders mobius built (`onnx_mobius`): Gemma 4 and Nemotron 3.5 Bolt
+# ---------------------------------------------------------------------------
+
+BOLT_FAMILY = "nemotron-3.5-bolt-e2b"
+
+
+def _mobius_folder(tmp_path: Path, takes_audio: bool = True, soft_tokens: int = 280) -> Path:
+    from test_onnx_convert import FEATURE_EXTRACTOR, write_mobius_folder
+
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir(parents=True)
+    config: dict[str, Any] = {"vision_config": {}, "audio_config": {} if takes_audio else None}
+    (checkpoint / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (checkpoint / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "processor_config.json").write_text(
+        json.dumps({"feature_extractor": FEATURE_EXTRACTOR}), encoding="utf-8"
+    )
+    folder = tmp_path / "mobius"
+    folder.mkdir()
+    write_mobius_folder(folder, checkpoint, "cpu", soft_tokens)
+    return folder
+
+
+def test_a_mobius_folder_is_taken_for_pictures_when_its_processor_gives_the_trained_budget(
+    tmp_path,
+):
+    assert onnx_verify.picture_refusal(_mobius_folder(tmp_path), BOLT_FAMILY) is None
+    other = _mobius_folder(tmp_path / "x", soft_tokens=70)
+    said = onnx_verify.picture_refusal(other, BOLT_FAMILY) or ""
+    assert "[16, 70, 3]" in said and "Convert the checkpoint again" in said
+    # The builder's check is not asked of it: Bolt has no PICTURE_SIZES entry.
+    assert BOLT_FAMILY not in onnx_convert.PICTURE_SIZES
+
+
+def test_a_mobius_folder_naming_another_picture_processor_is_refused(tmp_path):
+    folder = _mobius_folder(tmp_path)
+    config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    config["model"]["vision"]["config_filename"] = "processor_config.json"
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
+    said = onnx_verify.picture_refusal(folder, BOLT_FAMILY) or ""
+    assert "no vision model reading image_processor.json" in said
+
+
+def test_a_mobius_folder_is_taken_for_audio_when_its_features_are_the_reference_s(tmp_path):
+    folder = _mobius_folder(tmp_path)
+    reference = tmp_path / "ckpt"
+    assert onnx_verify.audio_refusal(folder, BOLT_FAMILY, str(reference)) is None
+    processor = json.loads((reference / "processor_config.json").read_text(encoding="utf-8"))
+    processor["feature_extractor"]["feature_size"] = 80
+    (reference / "processor_config.json").write_text(json.dumps(processor), encoding="utf-8")
+    said = onnx_verify.audio_refusal(folder, BOLT_FAMILY, str(reference)) or ""
+    assert "feature_size 128 (the checkpoint's: 80)" in said
+
+
+def test_audio_is_refused_on_a_folder_whose_family_has_no_onnx_audio_path(tmp_path):
+    folder = _mobius_folder(tmp_path)
+    said = onnx_verify.audio_refusal(folder, "gemma-3-text", str(tmp_path / "ckpt"))
+    assert said == onnx_verify.AUDIO_REFUSAL.format(
+        why="is of gemma-3-text, for which `convert onnx` builds no audio model"
+    )
+    said = onnx_verify.audio_refusal(folder, "gemma-4-31b", str(tmp_path / "ckpt")) or ""
+    assert "is of gemma-4-31b" in said
+
+
+def _clips(tmp_path: Path, n: int = 2) -> list[dict[str, str]]:
+    out = []
+    for i in range(n):
+        path = tmp_path / "clips" / f"{i}.wav"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"clip {i}".encode())
+        out.append({"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    return out
+
+
+def _trained(media: str, form: tuple[str, str] | None) -> onnx_verify.TrainedIds:
+    return onnx_verify.TrainedIds(
+        reference="ref",
+        env=envs.TRAIN_AUDIO,
+        template="the trained template",
+        media=media,  # type: ignore[arg-type]
+        form=form,
+    )
+
+
+def _audio_backend(folder: Path, clips, trained: onnx_verify.TrainedIds | None):
+    return onnx_verify.OnnxTextBackend(
+        folder=folder,
+        decode=DecodeConfig(max_tokens=8),
+        audios=tuple(clips),
+        audio_token="<audio>",
+        reference_audio_around=(15, 397, 13),
+        trained_ids=trained,
+    )
+
+
+def test_an_audio_row_goes_through_the_folders_processor_held_to_the_declared_wrap(
+    runs, tmp_path, monkeypatch
+):
+    # The fake tokenizers split on spaces, so the declared wrap carries one after it.
+    monkeypatch.setenv("FAKE_OG_WRAP", "1")
+    folder = _mobius_folder(tmp_path)
+    clips = _clips(tmp_path)
+    backend = _audio_backend(folder, clips, _trained("audio", ("<audio>", "<nl> <audio> <nl> ")))
+    out = backend.generate(["which word", "which digit"])
+    assert [g.text for g in out] == ["t10.<end_of_turn>"] * 2, out
+    calls = _calls(tmp_path)
+    assert [c["paths"] for c in calls if c["call"] == "Audios.open"] == [[c["path"]] for c in clips]
+    assert all(c["audios"] and not c["images"] for c in calls if c["call"] == "processor")
+    # The reference's ids were read in its own environment, before the runtime ran.
+    assert [r[0] for r in runs][:2] == ["train-audio", "onnx-runtime"]
+    rows = backend.describe()["per_row"]
+    assert [r["audio_tokens"] for r in rows] == [4, 4]
+    assert backend.describe()["audio_tokens"] == [4, 4]
+
+
+def test_an_audio_row_whose_wrap_is_not_declared_is_not_measured(runs, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_OG_WRAP", "1")
+    backend = _audio_backend(_mobius_folder(tmp_path), _clips(tmp_path), _trained("audio", None))
+    out = backend.generate(["which word", "which digit"])
+    assert all(g.harness_error and "around its clip" in g.harness_error for g in out), out
+
+
+def test_a_picture_row_the_runtime_wraps_otherwise_than_training_is_not_measured(
+    runs, tmp_path, monkeypatch
+):
+    # Pictures declare no wrap: the folder's template is to make the runtime's the trained ids.
+    monkeypatch.setenv("FAKE_OG_WRAP", "1")
+    backend = onnx_verify.OnnxTextBackend(
+        folder=_mobius_folder(tmp_path),
+        decode=DecodeConfig(max_tokens=8),
+        images=tuple(_pictures(tmp_path)),
+        image_token="<image>",
+        vision_tokens=4,
+        reference_around=REFERENCE_AROUND,
+        trained_ids=_trained("picture", None),
+    )
+    out = backend.generate(["which bean", "which leaf"])
+    assert all(g.harness_error and "around its picture" in g.harness_error for g in out), out
+    monkeypatch.delenv("FAKE_OG_WRAP")
+    out = backend.generate(["which bean", "which leaf"])
+    assert all(g.ok for g in out), out
+
+
+def test_an_onnx_candidate_takes_pictures_or_clips_not_both(tmp_path):
+    with pytest.raises(ValueError, match="not both"):
+        onnx_verify.OnnxTextBackend(
+            folder=tmp_path,
+            images=tuple(_pictures(tmp_path)),
+            image_token="<image>",
+            vision_tokens=4,
+            reference_around=REFERENCE_AROUND,
+            audios=tuple(_clips(tmp_path)),
+            audio_token="<audio>",
+            reference_audio_around=(15, 397, 13),
+        )
+    with pytest.raises(ValueError, match="placeholder and the ids around it"):
+        onnx_verify.OnnxTextBackend(folder=tmp_path, audios=tuple(_clips(tmp_path)))
+
+
+def test_the_audio_limitation_names_the_runtime_s_wrap_for_a_mobius_family():
+    said = onnx_verify.audio_compared(BOLT_FAMILY)
+    assert "'\\n\\n' before and '\\n\\n' after" in said
+    assert "gemma4_multimodal_processor.cpp:219" in said
+
+
+def test_a_folder_without_its_convert_json_is_read_as_the_reference_s_family(tmp_path):
+    # The audio limitation, as the refusals before it, names the wrap of the family the folder
+    # is taken for, not none.
+    from litetune import onnx_convert
+
+    folder = _mobius_folder(tmp_path)
+    (folder / "convert.json").unlink(missing_ok=True)
+    onnx = onnx_convert.onnx_folder(folder)
+    assert onnx is not None and onnx.family is None
+    reference = _reference(tmp_path, base_model="nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16")
+    request = _request(tmp_path, model=folder, reference=reference)
+    family = verify_module._onnx_family(onnx, request)
+    assert family == BOLT_FAMILY
+    assert "'\\n\\n' before and '\\n\\n' after" in onnx_verify.audio_compared(family)
+
+
+def test_a_mobius_folder_s_ids_are_held_to_the_reference_s_with_only_the_audio_wrap_declared(
+    tmp_path,
+):
+    reference = _reference(tmp_path, base_model="nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16")
+    request = _request(tmp_path, reference=reference)
+    audio = verify_module.AudioInputs(
+        clips=tuple(_clips(tmp_path)),
+        template="audio template",
+        template_sha256="a",
+        tokens_differ=0,
+    )
+    pictures = verify_module.PictureInputs(
+        images=tuple(_pictures(tmp_path)),
+        template="picture template",
+        vision_tokens=280,
+        template_sha256="p",
+    )
+    heard = verify_module._trained_ids(request, None, audio, envs.TRAIN_AUDIO)
+    assert heard == onnx_verify.TrainedIds(
+        reference=str(reference),
+        env=envs.TRAIN_AUDIO,
+        template="audio template",
+        media="audio",
+        form=("<|audio|>", "\n\n<|audio|>\n\n"),
+    )
+    seen = verify_module._trained_ids(request, pictures, None, envs.TRAIN_VISION)
+    assert seen is not None and seen.media == "picture" and seen.form is None
+    assert seen.template == "picture template"
+    assert verify_module._trained_ids(request, None, None, envs.TRAIN) is None
+    # A family the builder builds keeps its processor held to the folder's own rendering.
+    (tmp_path / "lfm").mkdir()
+    lfm = _reference(tmp_path / "lfm", base_model="LiquidAI/LFM2.5-VL-450M")
+    other = _request(tmp_path / "lfm", reference=lfm)
+    assert verify_module._trained_ids(other, pictures, None, envs.TRAIN_VISION) is None
+    # And the rendering check's reference writes the folder's bare picture part.
+    assert verify_module._own_image_form(request, pictures) == ("\n\n<|image|>\n\n", "<|image|>")
+
+
+def test_a_clip_that_is_not_the_splits_is_not_sent(runs, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_OG_WRAP", "1")
+    clips = _clips(tmp_path)
+    clips[1] = {**clips[1], "sha256": "0" * 64}
+    backend = _audio_backend(
+        _mobius_folder(tmp_path), clips, _trained("audio", ("<audio>", "<nl> <audio> <nl> "))
+    )
+    out = backend.generate(["which word", "which digit"])
+    assert out[0].harness_error is None
+    assert "not the one the split names" in (out[1].harness_error or "")
+    assert [c["paths"] for c in _calls(tmp_path) if c["call"] == "Audios.open"] == [
+        [clips[0]["path"]]
+    ]
+
+
+def test_a_mobius_picture_given_fewer_soft_tokens_than_its_budget_is_not_unlike_training(
+    runs, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_OG_IMAGE_TOKENS", "3")
+    backend = onnx_verify.OnnxTextBackend(
+        folder=_mobius_folder(tmp_path),
+        decode=DecodeConfig(max_tokens=8),
+        images=tuple(_pictures(tmp_path)),
+        image_token="<image>",
+        vision_tokens=4,
+        reference_around=REFERENCE_AROUND,
+        trained_ids=_trained("picture", None),
+    )
+    backend.generate(["which bean", "which leaf"])
+    assert backend.describe()["image_tokens_unlike_training"] == []
+    said = onnx_verify.limitations(backend)
+    assert not any("pictures more soft tokens" in t for t in said)
+    assert any("at most 4 soft tokens" in t and "not compared" in t for t in said)
+    monkeypatch.setenv("FAKE_OG_IMAGE_TOKENS", "5")
+    backend.generate(["which bean", "which leaf"])
+    assert backend.describe()["image_tokens_unlike_training"] == [0, 1]
+    assert any("more soft tokens than the 4 at most" in t for t in onnx_verify.limitations(backend))
+
+
+def _audio_reference(tmp_path: Path, names: tuple[str, str, str]) -> Path:
+    """A Gemma 4 checkpoint `tune` trained on audio rows, whose processor_config.json computes
+    the features the mobius folder's does and whose tokenizer.json names `names`."""
+    from llm_audio_fixtures import write_audio_checkpoint
+    from test_onnx_convert import FEATURE_EXTRACTOR
+
+    from litetune.llm_images import processor_digests
+
+    reference = write_audio_checkpoint(tmp_path / "tuned" / "model")
+    (reference / "config.json").write_text(
+        json.dumps({"vision_config": {}, "audio_config": {}}), encoding="utf-8"
+    )
+    (reference / "processor_config.json").write_text(
+        json.dumps({"feature_extractor": FEATURE_EXTRACTOR}), encoding="utf-8"
+    )
+    _reference_tokenizer(reference, names, (255999, 258881, 258882))
+    sidecar = json.loads((reference / "litetune.json").read_text(encoding="utf-8"))
+    sidecar["audio"]["processor_sha256"] = processor_digests(reference)
+    (reference / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    return reference
+
+
+def _audio_onnx_request(
+    tmp_path: Path, names: tuple[str, str, str], provider: str = "cpu", **kwargs: Any
+) -> VerifyRequest:
+    from test_llm_audio_verify import _split as audio_split
+    from test_onnx_convert import write_mobius_folder
+
+    reference = _audio_reference(tmp_path, names)
+    folder = tmp_path / "mobius"
+    folder.mkdir()
+    write_mobius_folder(folder, reference, provider)
+    return _request(
+        tmp_path, model=folder, reference=reference, data=audio_split(tmp_path, n=2), **kwargs
+    )
+
+
+GEMMA4_AUDIO_NAMES = (llm_audio.START_OF_AUDIO, llm_audio.AUDIO_TOKEN, llm_audio.END_OF_AUDIO)
+
+
+def test_verify_refuses_audio_where_the_references_audio_markers_cannot_be_read(tmp_path):
+    # The folder's processor is held to the reference's ids around each clip: a reference whose
+    # tokenizer.json does not name Gemma 4's audio markers gives none to hold it to.
+    names = ("<|image_start|>", llm_audio.AUDIO_TOKEN, llm_audio.END_OF_AUDIO)
+    request = _audio_onnx_request(tmp_path, names)
+    assert onnx_verify.audio_refusal(Path(request.model), "gemma-4-e2b", request.reference) is None
+    result = run_verify(request, EventStream())
+    assert result.status is Status.FAILED_HARNESS
+    assert f"does not name {llm_audio.START_OF_AUDIO}" in _detail(result, "candidate")
+
+
+def test_an_onnx_folder_is_not_held_to_litert_lms_cpu_audio_backend(tmp_path, monkeypatch):
+    from llm_image_fixtures import pin_template
+
+    pin_template(monkeypatch)
+    request = _audio_onnx_request(tmp_path, GEMMA4_AUDIO_NAMES, "webgpu", backend="gpu")
+    rendered = PromptMode.RUNTIME_RENDERED
+    pair = BackendPair(
+        candidate=FakeBackend(texts=["yes", "no"], prompt_mode=rendered),
+        reference=FakeBackend(texts=["yes", "no"], prompt_mode=rendered),
+    )
+    result = run_verify(request, EventStream(echo_json=False), backends=pair)
+    # The folder runs its audio model on the provider it was built for; the LiteRT-LM rule
+    # that refuses a non-CPU backend for clips is not its.
+    audio = next(c for c in result.manifest["checks"] if c["name"] == verify_module.AUDIO_CHECK)
+    assert audio["outcome"] == "passed", audio
+    assert "pass --backend cpu" not in json.dumps(result.manifest["checks"])
+    # Its audio model runs on the folder's provider, not on LiteRT-LM's CPU audio backend.
+    assert audio["observed"]["audio_backend"] == "webgpu", audio
+
+
+# The ids decode step: its own budget, and ids kept on disk until it succeeds (2026-12-26: a
+# WebGPU split generated 1,000 rows for three hours, then lost them to a 300 s decode limit).
+
+
+class _Notes:
+    def __init__(self) -> None:
+        self.notes: list[str] = []
+
+    def note(self, message: str, **_: Any) -> None:
+        self.notes.append(message)
+
+
+def _timed_runs(runs, monkeypatch, fail_decode: list[bool], generate=None):
+    """`runs`, recording each call's timeout; the decode script raises TimeoutExpired while
+    `fail_decode[0]` is true; `generate`, when given, replaces the generation script's run."""
+    real = envs.StageEnv.run
+    timeouts: list[tuple[str, int]] = []
+
+    def run(self, args, timeout: int = 3600, env=None):
+        script = Path(args[1]).name
+        timeouts.append((script, timeout))
+        if script == onnx_verify.DECODE_SCRIPT_NAME and fail_decode[0]:
+            runs.append([self.name, *args])
+            raise subprocess.TimeoutExpired(args, timeout, stderr="slow import")
+        if script == onnx_verify.SCRIPT_NAME and generate is not None:
+            runs.append([self.name, *args])
+            return generate(self, args, timeout)
+        return real(self, args, timeout=timeout, env=env)
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    return timeouts
+
+
+def _kept_root() -> Path:
+    return envs.litetune_cache_root() / onnx_verify.KEPT_GENERATIONS
+
+
+def _kept() -> list[Path]:
+    root = _kept_root()
+    return (
+        sorted(p for p in root.iterdir() if (p / onnx_verify.KEPT_MARKER).is_file())
+        if root.exists()
+        else []
+    )
+
+
+def _which(runs) -> list[str]:
+    return [c[0] for c in runs]
+
+
+def test_the_decode_step_gets_a_budget_for_the_whole_split(runs, monkeypatch, tmp_path):
+    timeouts = _timed_runs(runs, monkeypatch, [False])
+    prompts = [f"p{i}" for i in range(5)]
+    _generate(_folder(tmp_path), prompts)
+    decode = [t for s, t in timeouts if s == onnx_verify.DECODE_SCRIPT_NAME]
+    assert decode == [onnx_verify.decode_budget(len(prompts))]
+    assert decode[0] > onnx_verify.OnnxTextBackend(folder=tmp_path).timeout_s
+    assert onnx_verify.decode_budget(1000) == 3800
+
+
+def test_a_failed_decode_keeps_the_ids_and_the_next_run_decodes_them_without_generating(
+    runs, monkeypatch, tmp_path
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    gens, _ = _generate(folder, ["hi there", "Card lost"])
+    assert all(g.harness_error is not None for g in gens)
+    [kept] = _kept()
+    assert f"kept in {kept}" in (gens[0].harness_error or "")
+    assert f"within {onnx_verify.decode_budget(2)}s" in (
+        gens[0].harness_error or ""
+    )  # the budget and the stderr are said
+    assert "slow import" in (gens[0].harness_error or "")
+
+    # A second failed decode keeps them still, and does not generate.
+    runs.clear()
+    gens, _ = _generate(folder, ["hi there", "Card lost"])
+    assert _which(runs) == ["train"] and f"kept in {kept}" in (gens[0].harness_error or "")
+
+    fail[0] = False
+    runs.clear()
+    notes = _Notes()
+    backend = onnx_verify.OnnxTextBackend(folder=folder)
+    gens = backend.generate(["hi there", "Card lost"], notes)
+    assert [g.text for g in gens] == ["t10.<end_of_turn>"] * 2 and all(g.ok for g in gens)
+    assert _which(runs) == ["train"]  # only the decode ran
+    described = backend.describe()
+    assert described["per_row"][0]["ids"] == [10, 11, EOS]
+    assert described["run_report"]["eos_token_id"] == [1, EOS]  # the kept report came along
+    reused = described["generations_reused"]
+    assert reused is not None and reused["from"] == str(kept) and reused["made_at"]
+    assert any(
+        "generations were made by an earlier run" in t for t in onnx_verify.limitations(backend)
+    )
+    assert any("generated earlier" in n and str(kept) in n for n in notes.notes)
+    assert not any(": generating" in n for n in notes.notes)
+    assert _kept() == [] and not kept.exists()  # decoded, so nothing is kept any more
+
+
+def test_a_run_that_generated_says_it_reused_nothing(runs, tmp_path):
+    gens, backend = _generate(_folder(tmp_path), ["hi"])
+    assert gens[0].ok and backend.describe()["generations_reused"] is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "prompts",
+        "max_tokens",
+        "declarations",
+        "a file's content",
+        "a large file's mtime",
+        "a new file",
+        "the script",
+        "the environment",
+        "the host",
+    ],
+)
+def test_kept_ids_are_not_reused_when_what_decides_them_changes(
+    runs, monkeypatch, tmp_path, change
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    monkeypatch.setattr(onnx_verify, "KEY_HASHED_BYTES", 64)
+    big = folder / "model.onnx.data"
+    big.write_bytes(b"w" * 100)
+    _generate(folder, ["hi there"])
+    assert len(_kept()) == 1
+    fail[0] = False
+    runs.clear()
+    prompts, kwargs = ["hi there"], {}
+    if change == "prompts":
+        prompts = ["something else"]
+    elif change == "max_tokens":
+        kwargs = {"decode": DecodeConfig(max_tokens=8)}
+    elif change == "declarations":
+        kwargs = {"declarations": ('{"name": "f"}',)}
+    elif change == "a file's content":
+        config = folder / "genai_config.json"
+        config.write_text(config.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    elif change == "a large file's mtime":
+        os.utime(big, ns=(1, 1))
+    elif change == "a new file":
+        (folder / "extra.json").write_text("{}", encoding="utf-8")
+    elif change == "the script":
+        monkeypatch.setattr(
+            onnx_verify, "RUNTIME_SCRIPT", onnx_verify.RUNTIME_SCRIPT + "\n# changed\n"
+        )
+    elif change == "the environment":
+        monkeypatch.setattr(envs.StageEnv, "identity", property(lambda self: "another"))
+    elif change == "the host":
+        monkeypatch.setattr(onnx_verify, "_host", lambda: "another-host")
+    backend = onnx_verify.OnnxTextBackend(folder=folder, **kwargs)
+    backend.generate(prompts)
+    assert _which(runs)[0] == "onnx-runtime"
+
+
+def test_kept_ids_are_reused_under_another_spelling_of_the_folder_and_past_a_dotfile(
+    runs, monkeypatch, tmp_path
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    (folder / ".DS_Store").write_bytes(b"finder")
+    fail[0] = False
+    runs.clear()
+    monkeypatch.chdir(folder.parent)
+    gens, _ = _generate(Path(".") / folder.name, ["hi there"])
+    assert gens[0].ok and _which(runs) == ["train"]
+
+
+def test_a_kept_folder_without_its_marker_is_generated_again(runs, monkeypatch, tmp_path):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    [kept] = _kept()
+    (kept / onnx_verify.KEPT_MARKER).unlink()
+    fail[0] = False
+    runs.clear()
+    gens, _ = _generate(folder, ["hi there"])
+    assert gens[0].ok and _which(runs) == ["onnx-runtime", "train"]
+
+
+@pytest.mark.parametrize("broken", ["rows", "about"])
+def test_kept_ids_that_cannot_be_read_are_generated_again_not_raised(
+    runs, monkeypatch, tmp_path, broken
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    [kept] = _kept()
+    if broken == "rows":
+        (kept / "generations.jsonl").unlink()
+    else:
+        (kept / onnx_verify.KEPT_ABOUT).write_text("not json", encoding="utf-8")
+    fail[0] = False
+    runs.clear()
+    gens, backend = _generate(folder, ["hi there"])
+    assert gens[0].ok and _which(runs) == ["onnx-runtime", "train"]
+    assert backend.describe()["generations_reused"] is None
+
+
+def test_a_generation_that_ran_out_of_time_is_not_kept(runs, monkeypatch, tmp_path):
+    def generate(self, args, timeout):
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        Path(spec["out"]).write_text(
+            json.dumps({"index": 0, "ids": [10, EOS], "stop": "eos", "prompt_tokens": 3}) + "\n",
+            encoding="utf-8",
+        )
+        raise subprocess.TimeoutExpired(args, timeout, stderr="slow")
+
+    _timed_runs(runs, monkeypatch, [True], generate=generate)
+    gens, _ = _generate(_folder(tmp_path), ["a", "b"])
+    assert _kept() == []
+    assert all("kept in" not in (g.harness_error or "") for g in gens)
+
+
+def test_a_generation_that_wrote_every_row_then_exited_non_zero_is_kept_with_its_status(
+    runs, monkeypatch, tmp_path
+):
+    real = envs.StageEnv.run
+
+    def generate(self, args, timeout):
+        done = real(self, args, timeout=timeout)
+        return subprocess.CompletedProcess(args, -11, done.stdout, "crashed at teardown")
+
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail, generate=generate)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    [kept] = _kept()
+    about = json.loads((kept / onnx_verify.KEPT_ABOUT).read_text(encoding="utf-8"))
+    assert about["returncode"] == -11 and "crashed at teardown" in about["stderr"]
+    fail[0] = False
+    runs.clear()
+    first, _ = _generate(folder, ["hi there"])
+    assert _which(runs) == ["train"]
+    # The reuse scores the rows as the first run would have: the status is replayed, not hidden.
+    _timed_runs(runs, monkeypatch, [False], generate=generate)
+    again, _ = _generate(_folder(tmp_path / "other"), ["hi there"])
+    assert [g.text for g in first] == [g.text for g in again]
+    assert [g.ok for g in first] == [g.ok for g in again]
+    assert [g.batch_returncode for g in first] == [g.batch_returncode for g in again] == [-11]
+    assert "crashed at teardown" in first[0].stderr
+
+
+def test_a_run_that_found_no_gpu_keeps_nothing(runs, monkeypatch, tmp_path, caplog):
+    def generate(self, args, timeout):
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        Path(spec["report"]).write_text(
+            json.dumps({"versions": {}, "eos_token_id": [EOS], "gpu_unavailable": "no GPU"}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    _timed_runs(runs, monkeypatch, [False], generate=generate)
+    backend = onnx_verify.OnnxTextBackend(
+        folder=_folder(tmp_path, provider="webgpu"), provider="webgpu", env=envs.ONNX_RUNTIME_WEBGPU
+    )
+    with caplog.at_level(logging.WARNING, logger="litetune.onnx_verify"):
+        backend.generate(["a"])
+    assert not _kept_root().exists() or list(_kept_root().iterdir()) == []
+    # Nothing was attempted, so there is no failed copy to warn about.
+    assert "could not keep" not in caplog.text
+
+
+def test_a_cache_that_cannot_be_written_neither_fails_the_run_nor_promises_kept_ids(
+    runs, monkeypatch, tmp_path
+):
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("", encoding="utf-8")
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(blocker))
+    fail = [False]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    gens, _ = _generate(folder, ["hi"])
+    assert gens[0].ok
+    fail[0] = True
+    gens, _ = _generate(folder, ["hi"])
+    said = gens[0].harness_error or ""
+    assert "kept in" not in said and "could not be kept" in said
+
+
+def test_a_successful_split_keeps_its_ids_until_decoded_and_nothing_after(
+    runs, monkeypatch, tmp_path
+):
+    seen: list[list[Path]] = []
+    real = envs.StageEnv.run
+
+    def run(self, args, timeout: int = 3600, env=None):
+        if Path(args[1]).name == onnx_verify.DECODE_SCRIPT_NAME:
+            seen.append(_kept())
+        return real(self, args, timeout=timeout, env=env)
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    gens, _ = _generate(_folder(tmp_path), ["hi"])
+    assert gens[0].ok
+    assert len(seen) == 1 and len(seen[0]) == 1  # kept while the decode ran
+    assert _kept() == [] and (not _kept_root().exists() or list(_kept_root().iterdir()) == [])
+
+
+def test_a_miss_says_kept_generations_exist_that_are_not_this_splits(runs, monkeypatch, tmp_path):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    fail[0] = False
+    notes = _Notes()
+    onnx_verify.OnnxTextBackend(folder=folder).generate(["other"], notes)
+    assert any("none of them this split's" in n for n in notes.notes)
+
+
+# ---------------------------------------------------------------------------
+# Rows with a video: its frames as pictures, through one processor call
+# ---------------------------------------------------------------------------
+
+
+def _videos(tmp_path: Path, counts: tuple[int, ...] = (3, 2)) -> list[dict[str, Any]]:
+    from llm_video_fixtures import write_video
+
+    from litetune import llm_video
+
+    out = []
+    for seed, count in enumerate(counts, start=1):
+        path, sha = write_video(tmp_path / "split", count=count, seed=seed)
+        out.append(llm_video.video_entry(path, sha, llm_video.SMOLVLM2_500M_VIDEO))
+    return out
+
+
+def _frame_paths(entry: dict[str, Any]) -> list[str]:
+    manifest = json.loads(Path(entry["path"]).read_text(encoding="utf-8"))
+    folder = Path(entry["path"]).resolve().parent
+    return [str(folder / f["image"]) for f in manifest["frames"]]
+
+
+def test_a_video_row_goes_through_the_folders_processor_as_its_frames_in_order(runs, tmp_path):
+    videos = _videos(tmp_path)
+    backend = _picture_backend(_vl_folder(tmp_path), videos)
+    out = backend.generate(["what moves first", "what moves last"])
+    assert [g.text for g in out] == ["t10.<end_of_turn>"] * 2, out
+    calls = _calls(tmp_path)
+    # Each row's frames, in the manifest's order, in one call.
+    assert [c["paths"] for c in calls if c["call"] == "Images.open"] == [
+        _frame_paths(v) for v in videos
+    ]
+    rows = backend.describe()["per_row"]
+    assert [r["frames"] for r in rows] == [3, 2]
+    assert [r["image_tokens"] for r in rows] == [3 * 4, 2 * 4]
+    assert backend.describe()["image_tokens_unlike_training"] == []
+    assert not any("soft tokens" in t for t in onnx_verify.limitations(backend))
+
+
+def test_a_video_row_is_rendered_as_its_turn_with_an_image_part_a_frame(runs, tmp_path):
+    from litetune import llm_video
+
+    (video,) = _videos(tmp_path, (3,))
+    probe = onnx_verify.OnnxRenderingProbe(
+        model=_vl_folder(tmp_path),
+        reference=str(_reference(tmp_path)),
+        images=(video,),
+        template="{{ the template tune used }}",
+    )
+    seen: list[dict[str, Any]] = []
+    real_run = probe._run
+
+    def recording(env, source, spec, events, sections=False):
+        rows, found = real_run(env, source, spec, events, sections)
+        seen.append({"spec": spec, "rows": rows})
+        return rows, found
+
+    probe._run = recording
+    comparison = probe.observe(["what moves first"])
+    assert comparison.agrees and comparison.compared == 1, comparison
+    runtime, reference = seen
+    assert runtime["spec"]["images"] == [video]
+    assert reference["spec"]["videos"] == [video]
+    rendered = runtime["rows"][0]["rendered"]
+    assert rendered.split().count("<image>") == 3
+    turn, _ = llm_video.entry_turn("what moves first", video)
+    assert rendered.split()[1:3] == turn[0]["text"].split()[:2]
+
+
+def test_frames_given_other_soft_tokens_than_training_are_said_per_frame(
+    runs, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_OG_IMAGE_TOKENS", "3")
+    backend = _picture_backend(_vl_folder(tmp_path), _videos(tmp_path))
+    backend.generate(["what moves first", "what moves last"])
+    assert backend.describe()["image_tokens_unlike_training"] == [0, 1]
+    said = [t for t in onnx_verify.limitations(backend) if "soft tokens" in t]
+    assert said and "row 0: 9 for 3 frames" in said[0] and "row 1: 6 for 2 frames" in said[0]
+
+
+def test_a_video_whose_frame_changed_is_not_sent(runs, tmp_path):
+    videos = _videos(tmp_path)
+    (Path(_frame_paths(videos[1])[0])).write_bytes(b"other")
+    out = _picture_backend(_vl_folder(tmp_path), videos).generate(["a", "b"])
+    assert out[0].harness_error is None
+    assert out[1].harness_error is not None and "the video manifest" in out[1].harness_error
+    assert len([c for c in _calls(tmp_path) if c["call"] == "Images.open"]) == 1
+
+
+@pytest.mark.parametrize(
+    "tokens, frames, unlike", [(12, 3, False), (4, 3, True), (12, None, True), (4, None, False)]
+)
+def test_a_rows_soft_tokens_are_held_to_its_frames_each(tokens, frames, unlike):
+    backend = _picture_backend(Path("f"), [{"path": "p", "sha256": "s"}])
+    assert backend.unlike_training(tokens, frames) is unlike
+
+
+def test_a_runtime_row_whose_frames_are_unreadable_is_a_fault(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    rows = [
+        {"index": 0, "ids": [10, EOS], "stop": "eos", "prompt_tokens": 9, "frames": 3},
+        {"index": 1, "ids": [10, EOS], "stop": "eos", "prompt_tokens": 9, "frames": 0},
+        {"index": 2, "ids": [10, EOS], "stop": "eos", "prompt_tokens": 9, "frames": "3"},
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    parsed, faults = onnx_verify.parse_rows(path)
+    assert parsed[0].frames == 3 and parsed[0].as_dict()["frames"] == 3
+    assert set(faults) == {1, 2} and "frames unreadably" in faults[1]
+
+
+@pytest.mark.parametrize(
+    "observed, refused",
+    [
+        (None, "records no passed 'onnx own layout' check"),
+        ({"vision_batch": 16, "max_frames": None}, "recorded exported for 16 pictures in one run"),
+        ({"vision_batch": 64, "max_frames": 64}, None),
+    ],
+)
+def test_verify_sends_a_folder_a_video_only_where_its_record_takes_the_frames(
+    tmp_path, observed, refused
+):
+    from test_llm_video_verify import _reference as video_reference
+    from test_llm_video_verify import _split as video_split
+
+    checks = (
+        ()
+        if observed is None
+        else ({"name": "onnx own layout", "outcome": "passed", "detail": "", "observed": observed},)
+    )
+    folder = _folder(
+        tmp_path, family="smolvlm2", identity="SmolVLM2-500M", processor=_resize(), checks=checks
+    )
+    request = _request(
+        tmp_path, model=folder, reference=video_reference(tmp_path), data=video_split(tmp_path)
+    )
+    result = run_verify(request, EventStream())
+    candidate = [c for c in result.manifest["checks"] if c["name"] == "candidate"]
+    if refused is None:
+        assert not any("carry videos" in c["detail"] for c in candidate), candidate
+    else:
+        assert result.status is Status.FAILED_HARNESS
+        assert candidate and refused in candidate[-1]["detail"], result.manifest["checks"]
+        assert candidate[-1]["detail"].startswith("the held-out rows carry videos")

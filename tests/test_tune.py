@@ -1156,11 +1156,18 @@ def test_every_error_the_script_raises_on_purpose_is_a_run_refusal():
 
     Not the audio sources it shares with `verify`: the clip reader's errors are
     re-raised as refusals where training reads a clip, and the audio tower's
-    checks are about the model's code path, which a run's data cannot fix.
+    checks are about the model's code path, which a run's data cannot fix. Nor the
+    video manifest reader every stage shares (`llm_video.VIDEO_TURN_SOURCE`), whose
+    errors are re-raised as refusals where training reads a video.
     """
+    from litetune.llm_video import VIDEO_TURN_SOURCE
     from litetune.tune import AUDIO_ATTENTION_SOURCE, AUDIO_CLIP_SOURCE
 
-    own = _TRAIN_SCRIPT.replace(AUDIO_ATTENTION_SOURCE, "").replace(AUDIO_CLIP_SOURCE, "")
+    own = (
+        _TRAIN_SCRIPT.replace(AUDIO_ATTENTION_SOURCE, "")
+        .replace(AUDIO_CLIP_SOURCE, "")
+        .replace(VIDEO_TURN_SOURCE, "")
+    )
     assert own != _TRAIN_SCRIPT
     assert "raise ValueError(" not in own
     assert own.count("raise RunRefused(") >= 20
@@ -6797,6 +6804,10 @@ def test_without_a_decision_the_script_is_handed_none(request_for, trainer):
     [
         (lambda rows: rows[3].update(prompt="text 3"), r"decisions.jsonl:4: the prompt is not"),
         (
+            lambda rows: rows[2].update(prompt="x<|eot_id|>" + rows[2]["prompt"][len("text 2") :]),
+            r"decisions.jsonl:3: the prompt contains '<\|eot_id\|>', a control token",
+        ),
+        (
             lambda rows: rows[5].update(completion="fear", target="fear"),
             r"decisions.jsonl:6: the completion 'fear' is not one",
         ),
@@ -8903,6 +8914,39 @@ def _schema_rows(tmp_path):
     ]
     path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     return path, structured.schema_digest(_SCHEMA)
+
+
+@pytest.mark.parametrize("kind", ["string", ["string", "null"]])
+def test_tune_says_once_before_training_what_type_an_app_takes(
+    trainer, request_for, tmp_path, kind
+):
+    schema = {"type": "object", "properties": {"name": {"type": kind}}}
+    path = tmp_path / "schema.jsonl"
+    rows = [
+        {"prompt": f"p{i}", "schema": schema, "target": {"name": f"N{i}"}}
+        | {"completion": json.dumps({"name": f"N{i}"})}
+        for i in range(8)
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    # Each note, with how many trainings had started when it was said.
+    seen: list[tuple[str, int]] = []
+    events = EventStream(echo_json=False)
+    events.subscribe(
+        lambda e: seen.append((e.data["message"], len(trainer.configs)))
+        if e.kind == "note"
+        else None
+    )
+    run_tune(
+        request_for(
+            model="google/gemma-3-270m-it", data=path, prompt_mode=PromptMode.RUNTIME_RENDERED
+        ),
+        events=events,
+    )
+
+    assert len(trainer.configs) == 1, "LiteRT-LM takes the schema, so the run goes on"
+    said = [(m, started) for m, started in seen if "jsonSchema takes one name" in m]
+    assert len(said) == (0 if kind == "string" else 1)
+    assert all("'type' at $.properties.name" in m and started == 0 for m, started in said)
 
 
 def test_a_structured_split_records_its_schema_digest(trainer, request_for, tmp_path):

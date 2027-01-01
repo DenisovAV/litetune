@@ -133,12 +133,34 @@ def test_each_format_gets_the_grid_it_can_hold(ns):
     assert (onnx["same_input"]["q"] == core.gptq_affine(w + 1, h, 16)[0]).all()
     litert = ns["grids"](np, core, weights, hessians, "litert", 32)
     assert (litert["a"]["q"] == core.gptq(w, h)[0]).all() and "z" not in litert["a"]
-    # What blocks of 32 cannot hold: int8, and one block int4, one scale a row.
-    for name, source, top in (("odd", w72, 127), ("one", w32, 7)):
+    # What blocks of 32 cannot hold, and one block: int4, one scale a row, by GPTQ from the
+    # layer's own Hessian, on the grid the quantizer's min-max reads back unchanged.
+    for name, source, h_ in (("odd", w72, h72), ("one", w32, h32)):
         values = litert[name]["w"]
-        scale = np.abs(source).max(axis=1, keepdims=True) / top
-        assert np.allclose(values / scale, np.rint(values / scale), atol=1e-3)
-        assert np.abs(values - source).max() <= scale.max() * 0.5001
+        q, scale, _ = core.make_recoverable_rows(*core.gptq_rows(source, h_), source)
+        assert np.array_equal(values, core.dequantize_rows(q, scale))
+        back_q, back_s = core.minmax_rows(values)
+        assert np.array_equal(back_q, q) and np.array_equal(back_s, scale)
+        assert np.abs(q).max() == 7
+
+
+@pytest.mark.parametrize(("target", "cols"), (("litert", 72), ("litert", 64), ("onnx", 64)))
+def test_layers_whose_hessians_share_a_diagonal_only_each_get_their_own_inverse(ns, target, cols):
+    """Two layers with the same diagonal and other correlations: each is GPTQ's from its own
+    Hessian, not from the first one's inverse."""
+    import numpy as np
+
+    core = ns["gptq_core"]()
+    w, h = _weight(np, cols=cols)
+    # The same Hessian with every other input's sign flipped: its diagonal, not its correlations.
+    sign = np.where(np.arange(cols) % 2, -1.0, 1.0)
+    other = h * np.outer(sign, sign)
+    assert np.array_equal(np.diag(other), np.diag(h)) and not np.array_equal(other, h)
+    weights = {"a": w, "b": w.copy()}
+    together = ns["grids"](np, core, weights, {"a": h, "b": other}, target, 16)
+    alone = ns["grids"](np, core, {"b": w.copy()}, {"b": other}, target, 16)
+    for key in alone["b"]:
+        assert np.array_equal(together["b"][key], alone["b"][key]), key
 
 
 # -- the ONNX file --------------------------------------------------------------------------------
@@ -642,7 +664,6 @@ def _onnx_run(ns: dict[str, Any], tmp_path: Path) -> tuple[Any, ...]:
         "tuned_block": 16,
         "block": 32,
         "half_min_elements": 1024,
-        "protected_layers": ["^c$"],
         "seed": 0,
         "calibration": {**_toy_cal(), "min_frames": 1, "batch": 1},
     }
@@ -690,7 +711,10 @@ def test_the_tuned_graph_is_the_tuned_policy_and_names_no_local_file(ns, tmp_pat
 
 
 @pytest.mark.parametrize("fault", ("export", "held", "parity", "signature", "unreached"))
-def test_a_tuned_graph_that_is_not_sound_gives_way_to_the_mix(ns, tmp_path, fault):
+def test_a_tuned_graph_that_is_not_sound_is_gptq_unfinished_and_no_mix_is_made(
+    ns, tmp_path, fault, capfd
+):
+    # The untuned GPTQ ran after it, on the CPU, as LiteRT's did.
     spec, args, export = _onnx_run(ns, tmp_path)
     mix: list[Any] = []
 
@@ -727,9 +751,13 @@ def test_a_tuned_graph_that_is_not_sound_gives_way_to_the_mix(ns, tmp_path, faul
 
         ns["tuned_int4"] = without_a_layer
     answer = ns["int4_answer"](spec, *args, export=export)
-    assert len(mix) == 1 and mix[0] == tmp_path / "fp32" / "model.onnx"
-    tuning = answer["int4_weights"]["tuning"]
+    assert mix == [] and answer["ok"] is False and answer["phase"] == "gptq"
+    int4 = answer["int4_weights"]
+    assert int4["method"] == "gptq_unfinished" and "LITETUNE_DEVICE=cpu" in int4["reason"]
+    tuning = int4["tuning"]
     assert tuning["tuned"] is False and tuning["error_after"] > 0
+    assert "_not_written" not in tuning
+    assert "litetune: int4: " in capfd.readouterr().err
     said = {
         "export": "RuntimeError: no export",
         "held": "1 packed weight(s) are not in the file",
@@ -737,33 +765,21 @@ def test_a_tuned_graph_that_is_not_sound_gives_way_to_the_mix(ns, tmp_path, faul
         "signature": "it does not take the policy's inputs",
         "unreached": "1 layer(s) of the graph were not tuned: b",
     }[fault]
-    assert said in tuning["reason"]
+    assert said in tuning["reason"] and said in int4["reason"]
 
 
-def test_the_mix_made_after_a_rejected_file_holds_none_of_its_weights(ns, tmp_path):
-    onnx = pytest.importorskip("onnx")
+def test_no_parity_runs_after_a_rejected_tuned_file(ns, tmp_path):
+    # The mix was quantized and compared again after the rejection.
     spec, args, export = _onnx_run(ns, tmp_path)
     real, calls = ns["parity"], []
 
     def parity(*a: Any) -> Any:
         calls.append(1)
-        return {**real(*a), "finite": len(calls) > 1}
+        return {**real(*a), "finite": False}
 
     ns["parity"] = parity
     answer = ns["int4_answer"](spec, *args, export=export)
-    assert len(calls) == 2 and answer["int4_weights"]["tuning"]["tuned"] is False
-    path = tmp_path / "int4" / "model.onnx"
-    model = onnx.load(str(path), load_external_data=False)
-    ends = [
-        sum(int(e.value) for e in t.external_data if e.key in ("offset", "length"))
-        for t in model.graph.initializer
-        if t.external_data
-    ]
-    lengths = [
-        int(e.value) for t in model.graph.initializer for e in t.external_data if e.key == "length"
-    ]
-    size = path.with_name("model.onnx.data").stat().st_size
-    assert size == max(ends) and size - sum(lengths) < 4096
+    assert len(calls) == 1 and answer["int4_weights"]["method"] == "gptq_unfinished"
 
 
 def test_a_smaller_micro_batch_gives_the_same_gradient(ns, monkeypatch):
@@ -865,13 +881,19 @@ def test_the_tuned_policy_is_exported_on_the_readable_grid_and_given_back(tmp_pa
         tuned,
         record,
     )
-    # `b` reads the norm; 72 wide and one block wide are not block weights.
+    # `b` reads the norm; the 72-wide and one-block-wide weights are in the grid by their
+    # channelwise values, which `grid_check` matches by integers.
     assert exported["held"] and got["norms_held"] == 1 and got["repaired_blocks"] >= 1
-    assert set(got["grid"]) == {"a", "out", "dead"} and got["protected_weights"] == {}
+    assert set(got["grid"]) == {"a", "b", "c", "out", "dead"} and "protected_weights" not in got
     for name, values in got["grid"].items():
         assert (exported[f"{name}.weight"].numpy() == values).all()
-        assert core.readable(*core.readback(values)).all()
-        assert (core.dequantize(*core.readback(values)) == values).all()
+        if values.shape[1] % 32 == 0 and values.shape[1] > 32:
+            assert core.readable(*core.readback(values)).all()
+            assert (core.dequantize(*core.readback(values)) == values).all()
+        else:
+            # One scale a row: the quantizer's min-max reads back the tuned integers.
+            q, _ = core.minmax_rows(values)
+            assert np.abs(q).max() <= 7 and (np.abs(q).max(axis=1) == 7).all()
     assert exported["a.bias"].abs().max() > 0
     assert (exported["norm.weight"] != before["norm.weight"]).any()
     after = policy.model.state_dict()
@@ -884,12 +906,15 @@ def test_a_tuned_litert_file_that_is_not_sound_is_named(tmp_path, monkeypatch):
     held = {"shipped": 2, "unmatched": [], "absent": [], "not_int4_block32": []}
     ran = {"finite": True, "probe_inputs": 1, "per_input": [{}]}
     fc, no = "FULLY_CONNECTED", False
-    # lerobot/smolvla_libero's own rows (2026-12-21).
+    # lerobot/smolvla_libero's own rows (2026-12-21), the unaligned ones int4 channelwise as the
+    # rules now write them.
     rows = [
         ["EMBEDDING_LOOKUP", "INT8", True, no, no, no, no, 1],
         [fc, "INT4", True, no, no, True, no, 2],
         [fc, "INT4", True, True, no, no, no, 163],
-        [fc, "INT8", True, no, True, no, True, 18],
+        [fc, "INT4", True, no, True, no, True, 18],
+        # The vision tower's patch convolution, its kernel float32.
+        ["CONV_2D", "FLOAT32", no, no, no, no, no, 1],
     ]
     good = {
         "int4_weights": {"method": "gptq", "bundle_check": held},
@@ -899,7 +924,7 @@ def test_a_tuned_litert_file_that_is_not_sound_is_named(tmp_path, monkeypatch):
 
     def judged(made: Any) -> Any:
         ns["recipe_answer"] = lambda *a, **kw: made
-        return ns["tuned_answer"]({}, {}, None, [], [], 7, {}, {})
+        return ns["tuned_answer"]({}, {}, None, [], [], 7, {})
 
     assert judged(good) == (good, None)
     for bad in (
@@ -912,6 +937,8 @@ def test_a_tuned_litert_file_that_is_not_sound_is_named(tmp_path, monkeypatch):
             for bad in (
                 [fc, "FLOAT32", no, no, True, no, no, 1],
                 [fc, "INT8", True, no, no, no, no, 1],
+                [fc, "INT8", True, no, True, no, no, 1],
+                [fc, "INT4", True, True, True, no, no, 1],
                 [fc, "INT4", True, no, no, no, no, 1],
                 ["EMBEDDING_LOOKUP", "FLOAT32", no, no, no, no, no, 1],
             )
@@ -935,12 +962,15 @@ def test_a_tuned_litert_file_that_is_not_sound_is_named(tmp_path, monkeypatch):
         raise ns["Stopped"]("audit", ValueError("unreadable"))
 
     ns["recipe_answer"] = stopped
-    made, problem = ns["tuned_answer"]({}, {}, None, [], [], 7, {}, {})
+    made, problem = ns["tuned_answer"]({}, {}, None, [], [], 7, {})
     assert made is None and problem.startswith("audit: ValueError: unreadable")
 
 
-def _litert_main(ns: dict[str, Any], tmp_path: Path, problems: list[Any]) -> tuple[Any, list[str]]:
-    """The script's `main` with everything it calls replaced, and the order of the calls."""
+def _litert_main(
+    ns: dict[str, Any], tmp_path: Path, problems: list[Any], **steps: Any
+) -> tuple[Any, list[str]]:
+    """The script's `main` with everything it calls replaced (`steps` for some of them), and the
+    order of the calls."""
     import numpy as np
 
     order: list[str] = []
@@ -970,13 +1000,12 @@ def _litert_main(ns: dict[str, Any], tmp_path: Path, problems: list[Any]) -> tup
         wrapper=lambda *a: lambda *b: out,
         tune_or_reason=says("tune", ({}, dict(TUNED))),
         apply_patches=says("patch", {}),
-        extract_weights=lambda *a: {},
-        protected_layers=lambda *a: [],
         int4_tuned=says("tuned export", {"method": "gptq", "tuning": dict(TUNED)}),
-        int4_by_gptq=says("mix", {"method": "gptq"}),
+        int4_by_gptq=says("untuned", {"method": "gptq"}),
         tuned_answer=tuned_file,
         recipe_answer=recipe,
     )
+    ns.update(steps)
     fakes = {
         "litert_torch": SimpleNamespace(
             convert=lambda *a, **kw: SimpleNamespace(export=lambda path: None)
@@ -994,9 +1023,8 @@ def _litert_main(ns: dict[str, Any], tmp_path: Path, problems: list[Any]) -> tup
         "seed": 0,
         "probe_inputs": 1,
         "float": str(tmp_path / "f" / "model.tflite"),
-        "protected_layers": [],
         "calibration": {"block": 32},
-        "recipes": [{"name": "int4", "gptq": {"readback": "r"}, "protected": {}}],
+        "recipes": [{"name": "int4", "gptq": {"readback": "r"}}],
     }
     return ns["main"](spec, {"recipes": {}}), order
 
@@ -1009,14 +1037,43 @@ def test_litert_tunes_before_it_rewrites_the_policys_classes(tmp_path, monkeypat
     assert answer["recipes"]["int4"] == {"tuned": 1}
 
 
-def test_a_tuned_litert_file_that_is_not_kept_gives_way_to_gptqs_mix(tmp_path, monkeypatch):
+def test_a_tuned_litert_file_that_is_not_kept_is_gptq_unfinished_and_not_made_again(
+    tmp_path, monkeypatch, capfd
+):
+    # The L4 run of 2026-12-31: after the tuned file was refused, GPTQ without tuning ran over
+    # 80 minutes on the CPU. Now int4 is not written, and the reason is on stderr at once.
     pytest.importorskip("torch")
     ns = _litert(tmp_path, monkeypatch)
     answer, order = _litert_main(ns, tmp_path, ["quantize: refused"])
-    assert order[-3:] == ["tuned file", "mix", "recipe"]
-    tuning = answer["recipes"]["int4"]["int4_weights"]["tuning"]
+    # No rounded int4 is built and compared after it either.
+    assert "untuned" not in order and "recipe" not in order and order[-1] == "tuned file"
+    assert answer["recipes"]["int4"]["ok"] is False
+    int4 = answer["recipes"]["int4"]["int4_weights"]
+    assert int4["method"] == "gptq_unfinished"
+    assert int4["reason"].startswith("the tuned file was not kept: quantize: refused; ")
+    assert "LITETUNE_DEVICE=cpu" in int4["reason"]
+    tuning = int4["tuning"]
     assert tuning["tuned"] is False and tuning["error_after"] == 0.0316
     assert tuning["reason"] == "the tuned file was not kept: quantize: refused"
+    said = capfd.readouterr().err
+    assert "litetune: int4: the tuned file was not kept: quantize: refused" in said
+
+
+def test_a_tuned_policy_that_does_not_export_is_gptq_unfinished_and_not_made_again(
+    tmp_path, monkeypatch, capfd
+):
+    pytest.importorskip("torch")
+    ns = _litert(tmp_path, monkeypatch)
+
+    def fails(*a: Any) -> Any:
+        raise RuntimeError("no graph")
+
+    answer, order = _litert_main(ns, tmp_path, [], int4_tuned=fails)
+    assert "untuned" not in order and "tuned file" not in order and "recipe" not in order
+    int4 = answer["recipes"]["int4"]["int4_weights"]
+    assert int4["method"] == "gptq_unfinished"
+    assert int4["reason"].startswith("the tuned policy was not exported: RuntimeError: no graph; ")
+    assert "the tuned policy was not exported" in capfd.readouterr().err
 
 
 # -- what the host says ---------------------------------------------------------------------------
@@ -1058,7 +1115,7 @@ def test_the_report_of_a_tuned_int4_says_what_the_file_holds(run, tmp_path):
     assert "0.0410 before, 0.0316 after" in said
     report = _report(tmp_path, "int4")
     nbits = report["exporter"]["matmul_nbits"]
-    assert nbits["block_size"] == 16 and nbits["protected_layers"] == []
+    assert nbits["block_size"] == 16 and not any("protected" in k for k in nbits)
     assert nbits["zero_points"] and nbits["symmetric"] is False
     assert report["int4_weights"]["tuning"] == TUNED
     assert "zero point" in json.dumps(report["checks"])
@@ -1067,9 +1124,8 @@ def test_the_report_of_a_tuned_int4_says_what_the_file_holds(run, tmp_path):
 def test_the_mix_says_why_it_was_not_tuned():
     record = {"tuning": {"tuned": False, "reason": "no GPU to tune int4 on"}}
     assert vla_int4_tune.tuned(record) is None
-    assert vla_int4_tune.tuning_note(record) == (
-        "; not tuned, so more layers are int8: no GPU to tune int4 on"
-    )
+    # The untuned file keeps no layer at int8 in either format, and the note does not say it does.
+    assert vla_int4_tune.tuning_note(record) == "; not tuned: no GPU to tune int4 on"
     assert vla_int4_tune.tuning_note({}) == "" and vla_int4_tune.tuned(None) is None
 
 
@@ -1080,7 +1136,8 @@ def test_the_mix_says_why_it_was_not_tuned():
         ({"4": 2, "8": 1}, {"16": 3}, True, Outcome.FAILED),
         ({"4": 3}, {"32": 3}, True, Outcome.FAILED),
         ({"4": 3}, {"16": 3}, False, Outcome.FAILED),
-        ({"4": 2, "8": 1}, {"32": 3}, False, Outcome.PASSED),
+        ({"4": 2, "8": 1}, {"32": 3}, False, Outcome.FAILED),
+        ({"4": 3}, {"32": 3}, False, Outcome.PASSED),
     ],
 )
 def test_the_audit_holds_each_int4_to_its_own_blocks(bits, block, tuned, outcome):

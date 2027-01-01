@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 from test_int4_gptq_pictures import IMAGES, _expected, _np_torch, _picture_rows, _tuned
 
-from litetune import envs, int4_gptq, int4_tune, llm_images, tune
+from litetune import envs, int4_gptq, int4_tune, llm_images, onnx_convert, tune
 from litetune.onnx_convert import OnnxExportRequest
 
 
@@ -85,7 +85,7 @@ def test_picture_rows_are_split_as_text_rows_are(script):
 
 class _Tok:
     def convert_tokens_to_ids(self, token):
-        return {"<image>": 99}[token]
+        return {"<image>": 99, "<|image|>": 99}[token]
 
 
 class _Model:
@@ -142,6 +142,78 @@ def test_picture_rows_are_drawn_rendered_and_split_as_text_rows_are(script, tmp_
         assert set(row) == {"inputs_embeds", "attention_mask", "positions"}
         # From the picture's last soft token to the last but one.
         assert row["positions"].tolist() == [[False, False, True, True, True, False]]
+
+
+def test_a_gemma_4_picture_spec_without_an_image_token_reads_its_processors_own(
+    script, tmp_path, monkeypatch
+):
+    # Gemma 4's picture spec carries no `image_token`; its soft tokens are `<|image|>`, as
+    # `build_image_examples` reads them (int4-tuned failed with KeyError: 'image_token').
+    data = tmp_path / "train.jsonl"
+    rows = [{"prompt": f"p{i}", "completion": "c", "image": "a.png"} for i in range(100)]
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    images = {k: v for k, v in IMAGES.items() if k != "image_token"}
+    spec = {"model": "m", "data": str(data), "data_dir": str(tmp_path), "images": images}
+    settings = dict(int4_tune.TUNING) | {"fit_rows": 72, "choose_rows": 9, "seed": 5}
+    monkeypatch.setattr(
+        script,
+        "picture_examples",
+        lambda spec_, tok, proc, drawn: (
+            [([1, 99, 99, 4, 5, 6], None, {}) for _ in drawn],
+            [6],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        script,
+        "picture_rows",
+        lambda model, torch, lm, examples: [
+            {"ids": e[0], "embeds": np.zeros((1, 6, 2), np.float32)} for e in examples
+        ],
+    )
+    got = script.picture_rows_for(
+        _torch(), _Model(), "model.language_model", _Tok(), "proc", spec, settings
+    )
+    assert got("fit")[0]["positions"].tolist() == [[False, False, True, True, True, False]]
+
+
+def test_audio_rows_take_the_kl_from_the_clips_last_soft_token_on(script, tmp_path, monkeypatch):
+    data = tmp_path / "train.jsonl"
+    rows = [{"prompt": f"p{i}", "completion": "c", "audio": f"clips/{i}.wav"} for i in range(100)]
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    spec = {"model": "m", "data": str(data), "data_dir": str(tmp_path)}
+    spec["audio"] = {"audio_token": "<|audio|>"}
+    settings = dict(int4_tune.TUNING) | {"fit_rows": 72, "choose_rows": 9, "seed": 5}
+    seen = {}
+
+    def audio_examples(spec_, tok, processor, drawn):
+        seen["drawn"] = [r["prompt"] for r in drawn]
+        # A token, the clip's three soft tokens (77), then the prompt's end and the answer.
+        return [([1, 77, 77, 77, 5, 6, 7], None, {}) for _ in drawn], [7], [3] * len(drawn)
+
+    monkeypatch.setattr(script, "audio_examples", audio_examples)
+    monkeypatch.setattr(
+        script,
+        "picture_rows",
+        lambda model, torch, lm, examples: [
+            {"ids": e[0], "embeds": np.zeros((1, 7, 2), np.float32)} for e in examples
+        ],
+    )
+
+    class _AudioTok:
+        def convert_tokens_to_ids(self, token):
+            return {"<|audio|>": 77}[token]
+
+    got = script.audio_rows_for(
+        _torch(), _Model(), "model.language_model", _AudioTok(), "proc", spec, settings
+    )
+    expected = [r["prompt"] for r in rows]
+    random.Random(5).shuffle(expected)
+    assert seen["drawn"] == expected[:81]
+    assert len(got("fit")) == 72 and len(got("choose")) == 9
+    for row in got("fit") + got("choose"):
+        # From the clip's last soft token (index 3) to the last but one.
+        assert row["positions"].tolist() == [[False, False, False, True, True, True, False]]
 
 
 class _Stop(Exception):
@@ -243,11 +315,34 @@ class _FakeModel:
     def parameters(self):
         return []
 
+    table = object()
+
     def get_output_embeddings(self):
         return None
 
+    def get_input_embeddings(self):
+        return self.table
 
-def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
+    def named_modules(self):
+        return [("", self), ("model.embed_tokens", self.table), ("model.norm", object())]
+
+    def get_submodule(self, name):
+        weight = types.SimpleNamespace(
+            detach=lambda: types.SimpleNamespace(
+                float=lambda: types.SimpleNamespace(
+                    numpy=lambda: types.SimpleNamespace(copy=lambda: name)
+                )
+            )
+        )
+        return types.SimpleNamespace(weight=weight)
+
+
+RECORDS: list[dict] = []
+RESUMES: list[dict | None] = []
+NORMS: list[list[str]] = []
+
+
+def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row, norms=(), gptq_extra=None):
     """`tune_main` from the model's load to the tuning, every step a stand-in: the order they
     ran in."""
     order = []
@@ -279,15 +374,19 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
     monkeypatch.setattr(
         script, "picture_processor", lambda spec: types.SimpleNamespace(tokenizer="ptok")
     )
-    monkeypatch.setattr(script, "norms_in", lambda torch, model, owner: [])
+    monkeypatch.setattr(script, "norms_in", lambda torch, model, owner: list(norms))
+    monkeypatch.setattr(script, "norm_form", lambda torch, norm, device: "plain")
     monkeypatch.setattr(
         script, "picture_rows_for", lambda *a: order.append("picture rows") or "picture"
     )
     monkeypatch.setattr(script, "rows_for", lambda *a: order.append("text rows") or "text")
     monkeypatch.setattr(script, "place", lambda *a: order.append("place"))
 
-    def tune_int4(torch, np, core, model, rows, *args):
+    def tune_int4(torch, np, core, model, rows, *args, resume=None):
         order.append(f"tune on {rows}")
+        RECORDS.append(args[-1])
+        NORMS.append(list(args[1]))
+        RESUMES.append(resume)
         raise _Stop
 
     monkeypatch.setattr(script, "tune_int4", tune_int4)
@@ -295,7 +394,10 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
     data.write_text(row * 4, encoding="utf-8")
     report = tmp_path / "gptq.json"
     report.write_text(
-        json.dumps({"language_model": "model.language_model", "grid_keys": {}}), encoding="utf-8"
+        json.dumps(
+            {"language_model": "model.language_model", "grid_keys": {}} | (gptq_extra or {})
+        ),
+        encoding="utf-8",
     )
     (tmp_path / "gptq").mkdir()
     spec = {
@@ -327,6 +429,102 @@ def test_text_rows_are_made_after_the_model_is_placed_as_they_were(script, tmp_p
         script, tmp_path, monkeypatch, {}, '{"prompt": "p", "completion": "c"}\n'
     )
     assert order == ["place", "text rows", "tune on text"]
+
+
+def test_the_record_names_what_the_student_computes_in_float(script, tmp_path, monkeypatch):
+    # The token table is not GPTQ's to put on the grid: the student reads it in float, where the
+    # file holds the exporter's rounding of it, and the record says so.
+    RECORDS.clear()
+    _tune_main_order(script, tmp_path, monkeypatch, {}, '{"prompt": "p", "completion": "c"}\n')
+    assert RECORDS[-1]["student_in_float"] == ["model.embed_tokens"]
+
+
+def test_what_the_exporter_keeps_as_the_float_models_is_neither_tuned_nor_said_to_be_on_the_grid(
+    script, tmp_path, monkeypatch
+):
+    # Gemma 4 on ONNX: mobius computes the per-layer projection and its norm in the embedding
+    # graph from the float checkpoint. GPTQ left the projection off its grid (`dense`); the norm
+    # is not tuned, and the record names both, the projection among what the student computes
+    # in float.
+    RECORDS.clear()
+    NORMS.clear()
+    lm = "model.language_model"
+    _tune_main_order(
+        script,
+        tmp_path,
+        monkeypatch,
+        {"target": "onnx"},
+        '{"prompt": "p", "completion": "c"}\n',
+        norms=(f"{lm}.layers.0.input_layernorm", f"{lm}.per_layer_projection_norm"),
+        gptq_extra={
+            "dense": [f"{lm}.per_layer_model_projection"],
+            "dense_endings": list(onnx_convert.GEMMA4_EMBEDDING_GRAPH),
+        },
+    )
+    assert NORMS[-1] == [f"{lm}.layers.0.input_layernorm"]
+    assert RECORDS[-1]["norms_untuned"] == [f"{lm}.per_layer_projection_norm"]
+    assert RECORDS[-1]["student_in_float"] == [
+        "model.embed_tokens",
+        f"{lm}.per_layer_model_projection",
+    ]
+
+
+def test_a_norm_is_tuned_where_the_exporter_keeps_nothing_as_the_float_models(
+    script, tmp_path, monkeypatch
+):
+    NORMS.clear()
+    RECORDS.clear()
+    lm = "model.language_model"
+    norms = (f"{lm}.layers.0.input_layernorm", f"{lm}.per_layer_projection_norm")
+    _tune_main_order(
+        script,
+        tmp_path,
+        monkeypatch,
+        {"target": "onnx"},
+        '{"prompt": "p", "completion": "c"}\n',
+        norms=norms,
+    )
+    assert NORMS[-1] == list(norms)
+    assert RECORDS[-1]["norms_untuned"] == []
+
+
+def test_the_script_hands_the_tuning_the_state_file_the_spec_names(script, tmp_path, monkeypatch):
+    # The host names where the state is saved and resumed from (`int4_resume`); the script
+    # gives exactly that to `tune_int4`, and nothing where the spec names none.
+    RESUMES.clear()
+    row = '{"prompt": "p", "completion": "c"}\n'
+    extra = {"resume_state": str(tmp_path / "tune_state.pt"), "resume_key": "k" * 64}
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    _tune_main_order(script, tmp_path / "a", monkeypatch, extra, row)
+    _tune_main_order(script, tmp_path / "b", monkeypatch, {}, row)
+    assert RESUMES == [{"path": str(tmp_path / "tune_state.pt"), "key": "k" * 64}, None]
+
+
+def test_the_tuning_says_its_kl_is_on_the_rows_that_chose_the_step():
+    said = {
+        "tuned": True,
+        "device": "cuda",
+        "steps": 400,
+        "fit_rows": 768,
+        "layers": 2,
+        "norms": 1,
+        "biases": 0,
+        "choose_rows": 96,
+        "kl_before": 0.1,
+        "kl_after": 0.02,
+        "student_in_float": ["lm_head", "model.embed_tokens"],
+    }
+    text = int4_tune.tuning_said({"tuning": said})
+    assert "the 96 held-back rows that chose the step" in text
+    assert "with lm_head, model.embed_tokens in float" in text
+    assert "in float" not in int4_tune.tuning_said({"tuning": said | {"student_in_float": []}})
+    untuned = said | {"norms_untuned": ["model.language_model.per_layer_projection_norm"]}
+    assert (
+        "model.language_model.per_layer_projection_norm left as the float model's"
+        in int4_tune.tuning_said({"tuning": untuned})
+    )
+    assert "left as the float model's" not in text
 
 
 # -- the host side ---------------------------------------------------------------------------------
@@ -461,3 +659,13 @@ def test_the_tuning_reads_the_picture_evidence_with_its_base_model(tmp_path):
     )
     assert isinstance(weights, int4_gptq.Int4Weights)
     assert "disagrees on whether" in str(weights.reason)
+
+
+def test_a_text_checkpoint_is_not_tuned_on_rows_with_a_video(tmp_path):
+    from test_int4_gptq_pictures import _video_rows
+
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
+    weights = _spec_tuned(tmp_path, model, _video_rows(tmp_path))
+    assert isinstance(weights, int4_gptq.Int4Weights)
+    assert "20 of the rows carry a video" in str(weights.reason)
+    assert "would fit its int4 to answers to videos" in str(weights.reason)

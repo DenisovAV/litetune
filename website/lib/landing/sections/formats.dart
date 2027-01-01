@@ -19,6 +19,12 @@ import '../../theme/brand.dart';
 /// `/docs/limitations` and the first on `/docs/apps`; a compatibility table that quietly
 /// drops any of them would be the exact failure the tool was built to catch.
 ///
+/// The LiteRT-LM row is also a Whisper's output (docs/formats.md, *A Whisper*):
+/// one `model.litertlm` per precision holding a graph with two signatures,
+/// `encode` and `decode`, with its speech-to-text metadata and tokenizer;
+/// `convert tflite` writes that graph as a bare `model.tflite`. Its `convert onnx` writes onnxruntime-genai folders, so a
+/// Whisper sits in the ONNX Runtime GenAI row rather than the ONNX Runtime one.
+///
 /// The LiteRT and ONNX Runtime rows are a robot policy's output
 /// (docs/formats.md, *A VLA policy*): `model.tflite` for LiteRT's
 /// CompiledModel, not a .litertlm, and `model.onnx` for ONNX Runtime, not an
@@ -26,9 +32,11 @@ import '../../theme/brand.dart';
 /// in the language-model rows. The graph counts are the code's:
 /// `vla_groot.GRAPHS` is four (embed, vision, llm, head) and
 /// `vla_groot_onnx.GRAPHS` five (the head split into head_prefix and
-/// head_step). A bge-small-en-v1.5 fine-tune is a `model.onnx` for ONNX
-/// Runtime too (docs/formats.md, *An embedding model exported*), so the
-/// ONNX Runtime row names it.
+/// head_step); `vla_pi05.GRAPHS` four (embed, vision, prefix, head) and
+/// `vla_pi05_onnx.GRAPHS` four (embed, vision, prefix, step). A
+/// bge-small-en-v1.5 fine-tune is a `model.onnx` for ONNX Runtime too
+/// (docs/formats.md, *An embedding model exported*), so the ONNX Runtime row
+/// names it.
 ///
 /// The models row is cut to what was actually run, where cutting is what it
 /// takes. The
@@ -71,7 +79,8 @@ import '../../theme/brand.dart';
 /// (`gemma-3-text` 270M, `qwen-3` 0.6B, `qwen-2.5` 0.5B, `minicpm5` 1B; docs/formats.md,
 /// *A generation bundle for a Qualcomm NPU*). It also compiles for two Intel
 /// NPUs (`PTL`, `LNL`) on Windows x86-64: an EmbeddingGemma 2 graft's encoder.
-/// A SmolVLA policy compiles for QCS8275 on Linux x86-64, which `verify` does not run.
+/// A SmolVLA policy compiles for QCS8275 on Linux x86-64, and on a Mac in a Linux x86-64
+/// container where Docker runs.
 /// Any other family or size is refused. `verify --backend npu` runs a Qualcomm
 /// file on the phone adb reaches and an Intel one on a Windows machine with the
 /// NPU it was compiled for; LiteRT-LM's CPU and GPU cannot run either. Keeping
@@ -90,7 +99,9 @@ class Formats extends StatelessComponent {
 
   static const accelerationQualifier =
       ' — litetune can use CUDA or Apple GPU (MPS) for training and the float '
-      'reference. Conversion currently uses the CPU export path; verify '
+      'reference, and for a Whisper\'s int4 training inside convert. '
+      'Conversion currently '
+      'uses the CPU export path; verify '
       'measures the converted model on CPU or GPU, and an NPU file on a '
       'Qualcomm phone or an Intel NPU';
 
@@ -109,17 +120,18 @@ class Formats extends StatelessComponent {
   /// biases tuned on a GPU, refused without one (`convert --recipe`'s help;
   /// docs/formats.md, *int4-tuned*). `/llms.txt` says the same.
   static const precisions =
-      'fp32 · fp16 · int8 · int4 (by GPTQ, for a .litertlm) · int4-tuned '
+      'fp32 · fp16 · int8 · int4 (by GPTQ, for a .litertlm; trained on its '
+      'grid, for a Whisper) · int4-tuned '
       "(GPTQ's int4 with its scales, norms and biases tuned on a GPU)";
 
   /// The families `convert onnx` takes, for its own row: the families part
-  /// of [onnx], and the three families it refuses that `convert litertlm`
-  /// takes (README matrix, `convert onnx` column: Gemma 4, Nemotron 3.5 Bolt,
-  /// Qwen3 8B).
+  /// of [onnx] (README matrix, `convert onnx` column), which refuses Qwen3 8B
+  /// alone of the rows `convert litertlm` takes.
   static const onnxModels =
       'Gemma 3 270M/1B, FunctionGemma, Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B '
       'Instruct, Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, ten LFM2 and '
-      'LFM2.5 checkpoints, LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B';
+      'LFM2.5 checkpoints, LFM2.5 VL 450M, SmolVLM2 500M, InternVL3 1B, '
+      'Gemma 4 E2B, E4B and 31B and Nemotron 3.5 Bolt E2B and E4B';
 
   /// What `convert litertlm --for-base` writes (docs/formats.md, *LoRA files on
   /// one base*): an adapter trained with `tune --delivery adapter`, which
@@ -141,11 +153,10 @@ class Formats extends StatelessComponent {
   /// (docs/formats.md, *An ONNX folder for onnxruntime-genai*): the builder's folder,
   /// one per execution provider (`onnx_convert.EXECUTION_PROVIDERS`) and recipe,
   /// fp32, fp16, int8 or int4, every recipe built for each provider it works
-  /// on (`cuda-fp32` and `cpu-fp16` are not); the twenty-five sizes
+  /// on (`cuda-fp32` and `cpu-fp16` are not); the thirty sizes
   /// `onnx_convert.SIZES` takes, every other size and family refused, so every
-  /// size is named (the ten LFM ones by count, the three picture models by
-  /// name); tool calls for the families `models.wire_format_for` names a wire
-  /// format for; the sixteen models MEASUREMENTS.md reports this path on, by
+  /// size is named (the ten LFM ones by count, the others by name); tool calls for the families `models.wire_format_for` names a wire
+  /// format for; the twenty models MEASUREMENTS.md reports this path on, by
   /// name only. A bge-small-en-v1.5 fine-tune is exported as an embedding
   /// graph instead (docs/formats.md, *An embedding model exported*).
   /// `/llms.txt` says the same.
@@ -154,11 +165,14 @@ class Formats extends StatelessComponent {
       'WebGPU), fp32 to int4 where that provider runs it, for Gemma 3 '
       '270M/1B, FunctionGemma, Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct, '
       'Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, ten LFM2 and LFM2.5 '
-      'checkpoints, and LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B with '
-      'their images, with tool calls for FunctionGemma, Qwen and LFM, '
+      'checkpoints, LFM2.5 VL 450M and InternVL3 1B with their images, '
+      'SmolVLM2 500M with its images and videos, and Gemma 4 E2B/E4B/31B and '
+      'Nemotron 3.5 Bolt E2B/E4B with their images and audio (31B has no '
+      'audio), with tool calls for FunctionGemma, Qwen and LFM, '
       'measured on Gemma 3 270M, FunctionGemma, Qwen3 0.6B, Qwen2.5 0.5B '
       'Instruct, Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, LFM2.5 230M/350M/2.6B, LFM2 '
-      '700M, LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B; and one '
+      '700M, LFM2.5 VL 450M, SmolVLM2 500M, InternVL3 1B, Gemma 4 E2B/E4B '
+      'and Nemotron 3.5 Bolt E2B/E4B; and one '
       'ONNX graph per precision, fp32 to int4, for a bge-small-en-v1.5 '
       'fine-tune, measured on it';
 
@@ -171,8 +185,9 @@ class Formats extends StatelessComponent {
       'JP-202606/2.6B, LFM2 700M/2.6B/2.6B Exp, LFM2.5 VL 450M, SmolVLM2 '
       '500M, InternVL3 1B, FunctionGemma, '
       'EmbeddingGemma 2 and bge-small-en-v1.5 as a '
-      "decider, SmolVLA as a LiteRT file for LiteRT's CompiledModel, and "
-      'GR00T N1.7 as four LiteRT graphs';
+      "decider, Whisper tiny, base and small as a .litertlm and as its bare "
+      "LiteRT graph, SmolVLA as a LiteRT file for LiteRT's "
+      'CompiledModel, and GR00T N1.7 and π0.5 as four LiteRT graphs each';
 
   @override
   Component build(BuildContext context) {
@@ -183,33 +198,36 @@ class Formats extends StatelessComponent {
           span(classes: 'mono', [Component.text('.litertlm')]),
           Component.text(
             ' file — a whole model, or a LoRA file (.lora.tflite, an adapter) '
-            'on one shared .litertlm base',
+            "on one shared .litertlm base; a Whisper, one file per precision, "
+            'holding its LiteRT graph, speech-to-text metadata and tokenizer',
           ),
         ]),
         _row('LiteRT', [
           span(classes: 'mono', [Component.text('model.tflite')]),
           Component.text(
-            " — a robot policy for LiteRT's CompiledModel: SmolVLA, one file "
-            'per recipe; GR00T N1.7, four graphs per recipe',
+            " — a robot policy for LiteRT's "
+            'CompiledModel: SmolVLA, one file per recipe; GR00T N1.7 and π0.5, four '
+            'graphs per recipe; a Whisper, one file per precision (convert '
+            'tflite), the graph its .litertlm holds',
           ),
         ]),
         _row('ONNX Runtime', [
           span(classes: 'mono', [Component.text('model.onnx')]),
           Component.text(
             ' — a robot policy for ONNX Runtime: SmolVLA, one graph per '
-            'recipe; GR00T N1.7, five graphs per recipe; and a '
+            'recipe; GR00T N1.7, five graphs per recipe; π0.5, four; and a '
             'bge-small-en-v1.5 fine-tune, one graph per precision',
           ),
         ]),
         _row('ONNX Runtime GenAI', [
           Component.text(
             'An ONNX folder per execution provider: CPU, CUDA or WebGPU, for '
-            '$onnxModels',
+            '$onnxModels, and for Whisper tiny, base and small',
           ),
           span(classes: 'qualifier', [
             Component.text(
-              ' — Gemma 4, Nemotron 3.5 Bolt and Qwen3 8B are refused; the '
-              'rows below the precisions are about .litertlm',
+              ' — Qwen3 8B is refused; the rows below the precisions are '
+              'about .litertlm',
             ),
           ]),
         ]),

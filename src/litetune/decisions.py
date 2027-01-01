@@ -1,11 +1,11 @@
 """The decision a model is trained to make by option scoring, and the text it is asked in.
 
 A decision model is an ordinary chat model, trained to answer a question about a
-state with the id of one of the listed options. The application never lets it
-generate: flutter_edge_ai's `InferenceModel.createDecider` (a proposal, not
-shipped) is to render the same prompt and score each option's log-probability
-through the engine. So the prompt is a contract between two renderers, this one
-and flutter_edge_ai's proposed one, and the golden strings in
+state with the id of one of the listed options. flutter_edge_ai's
+`InferenceModel.createDecider` (2.9.6, experimental) does not let it generate: it
+renders the same prompt and scores each option's log-probability through the
+engine. So the prompt is a contract between two renderers, this one and
+flutter_edge_ai's (`DecisionSection.render`), and the golden strings in
 `tests/fixtures/decision-contract-v1.json` pin it for both.
 
 **Contract version 1** is the text the option-scoring measurement of
@@ -87,10 +87,38 @@ GENERIC_QUESTION = "Which option applies?"
 # One list for every family: a split is rendered before the model is fixed
 # (`prepare` without --base-model), and a decision moves between models.
 #
-# This is the fallback. Where a tokenizer is in hand, `prepare` asks it for its
-# own special tokens (`prepare.refuse_tokenizer_specials`), which is
-# authoritative: a tokenizer has specials no hand list holds. `tune`'s own check,
-# `verify` and a `prepare` without --tokenizer have only this list.
+# An entry is a string that is one reserved (added) token in some family's
+# tokenizer, so typed text becomes that token: turn and role markers, BOS, EOS,
+# padding and unknown, thinking, tools, media, code infill and Qwen's grounding
+# markers. Some also occur in plain text or code (`<tools>`, `<img>`), and a
+# state holding one is refused all the same.
+#
+# Not every added token is listed. Left out, each an added token in the
+# tokenizer named: ordinary words (LFM2's `Mathias` and `python`), runs of
+# newlines or spaces and `<mask>` (Gemma 3); tags that also occur in plain text
+# or code (InternVL3's `<ref>`, `<box>` and `<quad>` pairs, MiniCPM5's
+# `<function`, `<param`, `<arguments>` and `<parameters>`, Granite 4.1's
+# `<schema>` and `<documents>`); switches written as words (MiniCPM5's `/think`
+# and `/no_think`, Granite 4.1's `<think_on>` and `<think_off>`); Qwen 3.5's
+# audio and speech tokens (`<|audio_start|>`, `<|audio_end|>`, `<|audio_pad|>`,
+# `<tts_pad>`, `<tts_text_bos>`, `<tts_text_eod>`, `<tts_text_bos_single>`);
+# LFM2's `<|cot_start|>`, `<|review_start|>` and `<|file_start|>` and their
+# ends, and LFM2.5's `<|audio_start|>`, `<|text_start|>`, `<|mixed_start|>`,
+# `<|img_thumbnail|>` and `<|image_split|>`; SmolVLM2's code-corpus tokens
+# (`<repo_name>`, `<file_sep>`, `<issue_start>`, `<jupyter_code>` and the like);
+# Llama 3.1's `<|finetune_right_pad_id|>`, its `pad_token`; unused or reserved
+# slots; numbered image-grid tokens (SmolVLM2's `<row_1_col_1>`, LFM2.5-VL's
+# `<|img_row_1_col_1|>`). The tokenizers read: Qwen/Qwen3.5-0.8B at 2fc0636,
+# LiquidAI/LFM2-700M at 86f49fc, LFM2.5-350M at 9921cd4, LFM2.5-VL-450M at
+# fc6221c, ibm-granite/granite-4.1-3b at c065040, openbmb/MiniCPM5-1B at
+# 87179e5, HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d2,
+# OpenGVLab/InternVL3-1B-hf at 014c058, google/gemma-3-270m-it at ac82b4e and
+# unsloth/Llama-3.1-8B-Instruct at 4699cc7.
+#
+# This is the fallback. Where a tokenizer is in hand, `prepare --tokenizer`
+# refuses that tokenizer's own special tokens too (`prepare.refuse_tokenizer_specials`),
+# which is authoritative: a tokenizer has specials no hand list holds. `tune`'s
+# own check, `verify` and a `prepare` without --tokenizer have only this list.
 #
 # Gemma 3 and FunctionGemma:
 # `<end_of_turn>`, `<bos>`, `<eos>`, `<pad>`.
@@ -118,6 +146,88 @@ GENERIC_QUESTION = "Which option applies?"
 # around the list of tools, and `<|tool_response_start|>` and `<|tool_response_end|>`
 # around a tool's reply (tests/fixtures/lfm2-700m-86f49fc.chat_template.jinja,
 # lfm2.5-1.2b-jp-202606-52b8b44).
+# Llama 3: `<|start_header_id|>` (in `TURN_MARKERS`) opens a role that
+# `<|end_header_id|>` closes (`prompt_mode`'s rule for that marker), and
+# `<|eot_id|>` closes its turn (`metrics.TERMINATORS`); `<|begin_of_text|>`, its
+# `bos_token`, and `<|eom_id|>`. All four are special tokens in
+# unsloth/Llama-3.1-8B-Instruct's tokenizer.json at 4699cc7, whose template
+# writes `<|start_header_id|>`, `<|end_header_id|>`, `<|eot_id|>` and `<|eom_id|>`.
+# Qwen 2.5, Qwen 3, Qwen 3.5, MiniCPM5 and Granite 4.1: `<tool_call>` and
+# `</tool_call>` around a call, `<tool_response>` and `</tool_response>` around a
+# tool's reply. All four are added tokens in the tokenizer_config.json of
+# Qwen/Qwen3-0.6B at c1899de, Qwen/Qwen3.5-0.8B at 2fc0636, openbmb/MiniCPM5-1B at
+# 87179e5 and ibm-granite/granite-4.1-3b at c065040; Qwen/Qwen2.5-0.5B-Instruct's at
+# 7ae5576 has the call pair only, and its template writes the reply pair as text.
+# The Qwen and Granite templates write all four
+# (tests/fixtures/qwen2.5-0.5b-instruct-7ae5576.chat_template.jinja, qwen3-0.6b-c1899de,
+# qwen3.5-0.8b-2fc0636, granite-4.1-3b-c065040); MiniCPM5's writes the reply pair
+# and a call as `<function` (minicpm5-1b-87179e5).
+# Qwen 2.5, Qwen 3 and Qwen 3.5: `<|object_ref_start|>`, `<|object_ref_end|>`,
+# `<|box_start|>`, `<|box_end|>`, `<|quad_start|>`, `<|quad_end|>`,
+# `<|vision_start|>`, `<|vision_end|>`, `<|vision_pad|>`, `<|image_pad|>`,
+# `<|video_pad|>`, `<|fim_prefix|>`, `<|fim_middle|>`, `<|fim_suffix|>`,
+# `<|fim_pad|>`, `<|repo_name|>` and `<|file_sep|>`, added tokens in the
+# tokenizer_config.json of Qwen/Qwen2.5-0.5B-Instruct at 7ae5576, Qwen/Qwen3-0.6B
+# at c1899de and Qwen/Qwen3.5-0.8B at 2fc0636; the Qwen 3.5 template prints
+# `<|vision_start|>`, `<|vision_end|>`, `<|image_pad|>` and `<|video_pad|>`
+# (tests/fixtures/qwen3.5-0.8b-2fc0636.chat_template.jinja).
+# MiniCPM5: `<|im_sep|>`, `<|thought_begin|>`, `<|thought_end|>`, `<|tool_call|>`,
+# `<|execute_start|>` and `<|execute_end|>`, with `<|fim_prefix|>`,
+# `<|fim_middle|>` and `<|fim_suffix|>` (openbmb/MiniCPM5-1B's
+# tokenizer_config.json at 87179e5).
+# Granite 4.1: `<|pad|>` and `<|unk|>`, its `pad_token` and `unk_token`,
+# `<|start_of_plugin|>`, `<|end_of_plugin|>`, `<|filename|>` and `<|reponame|>`,
+# with the four `<|fim_...|>` tokens Qwen has (ibm-granite/granite-4.1-3b's
+# tokenizer_config.json at c065040).
+# LFM2 and LFM2.5: `<|pad|>`, LFM2-700M's `pad_token`, and `<|fim_pre|>`,
+# `<|fim_mid|>` and `<|fim_suf|>` (the tokenizer_config.json of
+# LiquidAI/LFM2-700M at 86f49fc and LiquidAI/LFM2.5-350M at 9921cd4).
+# FunctionGemma: `<start_function_declaration>`, `<end_function_declaration>`,
+# `<start_function_call>`, `<end_function_call>`, `<start_function_response>` and
+# `<end_function_response>` (src/litetune/templates/functiongemma.jinja), and
+# `<start_receiver>` and `<end_receiver>` (google/functiongemma-270m-it's
+# tokenizer_config.json at 39eccb0).
+# Gemma 3: `<end_of_image>`, its `eoi_token`, closing the picture its `boi_token`
+# `<start_of_image>` opens (google/gemma-3-270m-it's tokenizer_config.json at ac82b4e).
+# Gemma 4: `<|channel>` and `<channel|>`, `<|tool_call>` and `<tool_call|>`,
+# `<|tool_response>` and `<tool_response|>`, `<|tool>` and `<tool|>`, `<|think|>`,
+# `<|image|>`, `<|audio|>`, `<|video|>` and `<|"|>`, which its templates print
+# (tests/fixtures/gemma-4-e2b-it-3e22461.chat_template.jinja, gemma-4-31b-it-842da37);
+# `<|image>` and `<image|>`, `<|audio>` and `<audio|>`, the markers around a
+# picture and a clip (`llm_images.START_OF_IMAGE`, `llm_audio.START_OF_AUDIO`
+# and their ends, from google/gemma-4-E2B-it's tokenizer_config.json at 3e22461f).
+# SmolVLM2: `<end_of_utterance>`, its `eos_token`, which closes a turn
+# (tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja); `<image>`, its
+# `image_token`, and `<fake_token_around_image>` and `<global-img>`, its
+# `fake_image_token` and `global_image_token`, around a picture
+# (HuggingFaceTB/SmolVLM2-500M-Video-Instruct's tokenizer_config.json at 4cde9d2;
+# `llm_images`' SmolVLM2 markers).
+# LFM2.5-VL: `<|image_start|>` and `<|image_end|>`, its `image_start_token` and
+# `image_end_token`, around a picture whose `image_token` is `<image>`
+# (LiquidAI/LFM2.5-VL-450M's tokenizer_config.json at fc6221c;
+# tests/fixtures/lfm2.5-vl-450m-fc6221c.chat_template.jinja writes `<image>`).
+# MiniCPM5 and Granite 4.1: `<tools>` and `</tools>` around the list of tools,
+# special tokens in openbmb/MiniCPM5-1B's tokenizer_config.json at 87179e5 and
+# ibm-granite/granite-4.1-3b's at c065040, which their templates write
+# (tests/fixtures/minicpm5-1b-87179e5.chat_template.jinja, granite-4.1-3b-c065040).
+# InternVL3: `<img>` and `</img>`, `<IMG_CONTEXT>` and `<video>`, its
+# `start_image_token`, `end_image_token`, `context_image_token` and
+# `video_token` (OpenGVLab/InternVL3-1B-hf's tokenizer_config.json at 014c058;
+# tests/fixtures/internvl3-1b-hf-014c058.chat_template.jinja writes the last two).
+# Llama 3: `<|python_tag|>`, which its template writes before a built-in tool call
+# (unsloth/Llama-3.1-8B-Instruct's tokenizer.json and tokenizer_config.json at
+# 4699cc7).
+# FunctionGemma: `<escape>`, an added token its template writes around a string
+# (google/functiongemma-270m-it's tokenizer_config.json and chat_template.jinja
+# at 39eccb0).
+# Gemma 3: `<image_soft_token>`, its `image_token` (google/gemma-3-270m-it's
+# tokenizer_config.json at ac82b4e).
+# Gemma 3, FunctionGemma and MiniCPM5: `<unk>`, their `unk_token`
+# (the tokenizer_config.json of google/gemma-3-270m-it at ac82b4e,
+# google/functiongemma-270m-it at 39eccb0 and openbmb/MiniCPM5-1B at 87179e5).
+#
+# tests/fixtures/decision-control-text-v1.json holds this list in this order,
+# for an implementation outside litetune to compare with.
 CONTROL_TEXT = tuple(
     dict.fromkeys(
         (
@@ -143,6 +253,88 @@ CONTROL_TEXT = tuple(
             "<|tool_list_end|>",
             "<|tool_response_start|>",
             "<|tool_response_end|>",
+            "<|eot_id|>",
+            "<|end_header_id|>",
+            "<|begin_of_text|>",
+            "<|eom_id|>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+            "<|object_ref_start|>",
+            "<|object_ref_end|>",
+            "<|box_start|>",
+            "<|box_end|>",
+            "<|quad_start|>",
+            "<|quad_end|>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|vision_pad|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+            "<|fim_prefix|>",
+            "<|fim_middle|>",
+            "<|fim_suffix|>",
+            "<|fim_pad|>",
+            "<|repo_name|>",
+            "<|file_sep|>",
+            "<|im_sep|>",
+            "<|thought_begin|>",
+            "<|thought_end|>",
+            "<|tool_call|>",
+            "<|execute_start|>",
+            "<|execute_end|>",
+            "<|pad|>",
+            "<|unk|>",
+            "<|start_of_plugin|>",
+            "<|end_of_plugin|>",
+            "<|filename|>",
+            "<|reponame|>",
+            "<|fim_pre|>",
+            "<|fim_mid|>",
+            "<|fim_suf|>",
+            "<start_function_declaration>",
+            "<end_function_declaration>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_response>",
+            "<end_function_response>",
+            "<start_receiver>",
+            "<end_receiver>",
+            "<end_of_image>",
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call>",
+            "<tool_call|>",
+            "<|tool_response>",
+            "<tool_response|>",
+            "<|tool>",
+            "<tool|>",
+            "<|think|>",
+            "<|image>",
+            "<image|>",
+            "<|image|>",
+            "<|audio>",
+            "<audio|>",
+            "<|audio|>",
+            "<|video|>",
+            '<|"|>',
+            "<end_of_utterance>",
+            "<|image_start|>",
+            "<|image_end|>",
+            "<tools>",
+            "</tools>",
+            "<img>",
+            "</img>",
+            "<IMG_CONTEXT>",
+            "<|python_tag|>",
+            "<image>",
+            "<video>",
+            "<fake_token_around_image>",
+            "<global-img>",
+            "<escape>",
+            "<image_soft_token>",
+            "<unk>",
         )
     )
 )
@@ -162,6 +354,10 @@ class DecisionError(ValueError):
 # The characters, besides \\n and \\r, on which `str.splitlines()` splits; a reader
 # of the prompt that splits lines this way would see another option.
 _LINE_BREAKS = frozenset("\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+
+# The byte-order mark: Dart's `String.trim()` takes it off (sdk/lib/core/string.dart)
+# and Python's `str.strip()` does not.
+_BYTE_ORDER_MARK = "\ufeff"
 
 
 def _id_text(value: object, what: str, where: str) -> str:
@@ -213,11 +409,17 @@ def _line_text(value: object, what: str, where: str) -> str:
             f"{where}: {what} {value!r} starts or ends with whitespace. It is written into the "
             "prompt as given, and an application listing it trimmed would send another prompt"
         )
+    if value.startswith(_BYTE_ORDER_MARK) or value.endswith(_BYTE_ORDER_MARK):
+        raise DecisionError(
+            f"{where}: {what} {value!r} starts or ends with U+FEFF, a byte-order mark, which an "
+            "application written in Dart trims off; remove it"
+        )
     marker = control_text_in(value)
     if marker is not None:
         raise DecisionError(
-            f"{where}: {what} {value!r} contains {marker!r}, which the chat template or the "
-            "tokenizer reads as a control token rather than as text"
+            f"{where}: {what} {value!r} contains {marker!r}, a control token of a model family "
+            "litetune supports. Decisions reserve this text for every model family, whichever one "
+            "you tune; remove or rewrite it"
         )
     return value
 
@@ -508,8 +710,25 @@ def state_problem(state: object) -> str | None:
     marker = control_text_in(state)
     if marker is not None:
         return (
-            f"the prompt contains {marker!r}. A decision prompt is rendered by the model's chat "
-            "template, as the application renders it, and that text would be read as a control "
-            "token rather than as part of the state"
+            f"the prompt contains {marker!r}, a control token of a model family litetune "
+            "supports. Decisions reserve this text for every model family, whichever one you "
+            "tune, and a decision prompt may not hold it; remove or rewrite it"
         )
     return None
+
+
+def rendered_state_problem(prompt: str, decision: Decision) -> str | None:
+    """Why a split row's prompt is not `decision` rendered around a state it may hold, or `None`.
+
+    The check `prepare` makes on a row's state, made again on a row read back
+    from a split: `tune`, `verify` and the embedding stages read rendered
+    prompts, and a split written by another release or by hand reaches them
+    without passing `prepare`.
+    """
+    suffix = decision.render("")
+    if not prompt.endswith(suffix) or len(prompt) == len(suffix):
+        return (
+            "the prompt is not a state rendered with the decision: it does not end with that "
+            "decision's question and options"
+        )
+    return state_problem(prompt[: -len(suffix)])

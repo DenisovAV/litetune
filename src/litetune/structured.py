@@ -13,17 +13,15 @@ names.
 hold the model to, so rows that give different schemas are refused rather than
 merged.
 
-**The subset is the one proposed for the application side.** The design for
-structured output in flutter_edge_ai 2.6 (`doc/design/structured-output-2-6.md`,
-section 4.2 "Schema check in core"; a proposal, not implemented, on the branch
-`design/structured-output-2-6`) checks `type`, `properties`, `required`,
-`additionalProperties: false`, `items`, `enum`, `const`,
-`minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
-annotations `title`, `description` and `examples`, and refuses `$ref`,
-`anyOf`, `oneOf`, `allOf`, `pattern` and `format` when a session is opened.
-litetune takes the same keywords, and `$schema` and `$comment` beside them,
-which describe a schema without changing what it accepts; anything else is
-refused with the keyword named. The validator below implements that set and
+**The subset is the application's.** flutter_edge_ai's `ResponseFormat.jsonSchema`
+(2.9.6, lib/src/structured/response_format.dart, `dialect`) takes `type`,
+`properties`, `required`, `additionalProperties: false`, `items`, `enum`,
+`const`, `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and
+the annotations `title`, `description` and `examples`, and a model refuses a
+session for any other keyword, naming it. litetune takes the same keywords, and
+`$schema` and `$comment` beside them, which describe a schema without changing
+what it accepts; anything else is refused with the keyword named. `app_schema`
+writes the form the package takes them in. The validator below implements that set and
 nothing more, which is why litetune does not depend on a general JSON Schema
 library.
 
@@ -52,7 +50,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -85,8 +83,7 @@ SUPPORTED = (
     "title, description, examples, $schema and $comment"
 )
 SUBSET_SOURCE = (
-    "the keyword set proposed for flutter_edge_ai's structured output (design 2.6, section "
-    "4.2), which litetune takes"
+    "the keyword set of flutter_edge_ai's ResponseFormat.jsonSchema, which litetune takes"
 )
 # How deep a value may nest. The validator and the canonical form recurse, and
 # Python's reader takes nesting far deeper than its own recursion limit, so a
@@ -201,6 +198,229 @@ def check_schema(schema: Any, where: str = "$") -> None:
     for low, high in (("minItems", "maxItems"), ("minLength", "maxLength"), ("minimum", "maximum")):
         if low in schema and high in schema and schema[low] > schema[high]:
             raise SchemaError(f"{low} at {where} is above {high}; no value satisfies both")
+
+
+# `flutter_edge_ai` 2.9.6's `_maxDepth` (lib/src/structured/response_format.dart): how many
+# subschemas deep, the root the first.
+_APP_DEPTH = 32
+_APP_TAKES = "flutter_edge_ai's ResponseFormat.jsonSchema takes"
+
+
+def app_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """A schema `ResponseFormat.jsonSchema` takes that accepts exactly the values `schema` does.
+
+    `schema` is one `check_schema` accepted. flutter_edge_ai 2.9.6
+    (lib/src/structured/response_format.dart) takes a narrower form of the same keywords:
+    `type` one name and given at the root, `required` names among `properties`, `enum` values
+    distinct, `$schema` and `$comment` outside its dialect. Each is rewritten where another
+    spelling says the same thing; the rest raises `SchemaError`, naming the key, where, and a
+    form it takes. Nothing is refused by it: `schema_note` says it.
+    """
+    return _app_schema(schema, "$", 1)
+
+
+def schema_note(schema: Mapping[str, Any]) -> str | None:
+    """What a runtime or an application takes that `schema` is not; `None` when it has both.
+
+    Said, never refused: the model is trained on the schema as the rows give it.
+    """
+    if found := _past_double(schema, "$"):
+        # LiteRT-LM 0.21.0, sent 10**400 as a maximum, in `examples` or as a title on
+        # 2027-01-01: "Failed to create LLGuidance constraint: number out of range".
+        return (
+            "LiteRT-LM 0.21.0 holds a reply to a schema whose numbers a double can hold, and "
+            f"{found} carries a larger one"
+        )
+    try:
+        app_schema(schema)
+    except SchemaError as exc:
+        return str(exc)
+    return None
+
+
+def with_app_schema(section: Mapping[str, Any]) -> dict[str, Any]:
+    """A contract's `structured_output` section, with `app_schema` where it says another text.
+
+    `schema` and `schema_sha256` stay what the model was trained and measured with. A schema
+    the application takes as it is, or has no form of, leaves the section as it was.
+    """
+    out = dict(section)
+    try:
+        form = app_schema(section["schema"])
+    except SchemaError:
+        return out
+    return (
+        out
+        if schema_digest(form) == schema_digest(section["schema"])
+        else {**out, "app_schema": form}
+    )
+
+
+def _past_double(schema: Mapping[str, Any], where: str) -> str | None:
+    """Where `schema` first carries a number past a double's range: the key and its path.
+
+    An annotation counts: the runtime reads the whole schema as JSON.
+    """
+    for key, value in schema.items():
+        if key == "properties":
+            for name, sub in value.items():
+                if found := _past_double(sub, f"{where}.properties.{name}"):
+                    return found
+        elif key == "items":
+            if found := _past_double(value, f"{where}.items"):
+                return found
+        elif _beyond_double(value):
+            return f"{key!r} at {where}"
+    return None
+
+
+def _app_schema(schema: Mapping[str, Any], where: str, level: int) -> dict[str, Any]:
+    if level > _APP_DEPTH:
+        raise SchemaError(
+            f"{_APP_TAKES} up to {_APP_DEPTH} nested subschemas, and this schema goes deeper, at "
+            f"{where}; for an app on flutter_edge_ai, a flatter schema is one it takes"
+        )
+    for key, value in schema.items():
+        if key in _CONSTRAINTS - {"properties", "items"} and _rounded(value):
+            raise SchemaError(
+                f"flutter_edge_ai's ResponseFormat.jsonSchema compares integers exactly below "
+                f"2^53, and {key!r} at {where} carries a larger one; for an app on "
+                "flutter_edge_ai, write such a value as a string"
+            )
+    out = {
+        key: value
+        for key, value in schema.items()
+        if key not in ("$schema", "$comment")
+        # The package copies an annotation and reads no number in it, but one past a double's
+        # range is not a number it takes.
+        and not (key in _ANNOTATIONS and _beyond_double(value))
+    }
+    # The values a `const` or an `enum` leaves are a finite list, so their type is read off them.
+    listed: list[Any] | None = None
+    if "const" in schema:
+        listed = [schema["const"]]
+    if "enum" in schema:
+        by_text: dict[str, Any] = {}
+        for value in schema["enum"]:
+            by_text.setdefault(canonical(value), value)
+        distinct = list(by_text.values())
+        if isinstance(schema.get("type"), list):
+            # Where none is of the types, no value conforms, and all of them beside one of the
+            # types say that too.
+            distinct = [v for v in distinct if _of_types(v, schema["type"])] or distinct
+        out["enum"] = distinct
+        listed = distinct if listed is None else listed
+    kind = _app_type(schema, listed, where)
+    if kind is None:
+        out.pop("type", None)
+    elif "type" in schema:
+        out["type"] = kind
+    else:
+        out = {"type": kind, **out}
+    if "properties" in schema or schema.get("required"):
+        properties = {
+            name: _app_schema(sub, f"{where}.properties.{name}", level + 1)
+            for name, sub in schema.get("properties", {}).items()
+        }
+        undeclared = [name for name in schema.get("required", ()) if name not in properties]
+        if len(undeclared) > 1:
+            # The answers give these in each target's own order (`_ordered`); LiteRT-LM 0.21.0
+            # holds a reply to the order of `required` (llguidance 1.9.1, `gen_json_object`).
+            raise SchemaError(
+                f"{_APP_TAKES} 'required' names that 'properties' lists, and at {where} it "
+                f"lists none of {json.dumps(undeclared)}; for an app on flutter_edge_ai, list "
+                "them there in the order the answers give them"
+            )
+        for name in undeclared:
+            properties[name] = _app_schema({}, f"{where}.properties.{name}", level + 1)
+        out["properties"] = properties
+    if "items" in schema:
+        out["items"] = _app_schema(schema["items"], f"{where}.items", level + 1)
+    return out
+
+
+def _app_type(schema: Mapping[str, Any], listed: list[Any] | None, where: str) -> str | None:
+    """The one `type` name that says what `schema`'s type does; `None` where none is needed."""
+    given = schema.get("type")
+    if isinstance(given, str):
+        return given
+    if given is None:
+        if where != "$":
+            return None
+        if listed is not None and (kind := _common_type(listed)) is not None:
+            return kind
+        raise SchemaError(
+            f"{_APP_TAKES} a schema whose root names its 'type', and this one gives none at $; "
+            "for an app on flutter_edge_ai, name there the one type the answers have"
+        )
+    # An integer is a number, so the two together are `number`.
+    kinds = [kind for kind in given if not (kind == "integer" and "number" in given)]
+    if len(kinds) == 1:
+        return str(kinds[0])
+    if listed is not None:
+        if not any(_of_types(value, kinds) for value in listed):
+            # No value conforms, whichever of the types is named.
+            return str(kinds[0])
+        if (kind := _common_type(listed)) is not None:
+            return kind
+        if where != "$":
+            return None
+    if where != "$" and set(kinds) >= set(TYPES) - {"integer"}:
+        return None
+    raise SchemaError(
+        f"{_APP_TAKES} one name as a 'type', and 'type' at {where} is the list "
+        f"{json.dumps(given)}; for an app on flutter_edge_ai, name one type"
+        + (
+            ""
+            if where == "$"
+            else ", and leave a property whose value may be absent out of 'required'"
+        )
+    )
+
+
+def _common_type(values: Iterable[Any]) -> str | None:
+    """The narrowest type name every value is of, or `None`."""
+    found = list(values)
+    for kind in ("null", "boolean", "string", "array", "object", "integer", "number"):
+        if all(_is_type(value, kind) for value in found):
+            return kind
+    return None
+
+
+def _of_types(value: Any, kinds: Iterable[str]) -> bool:
+    return any(_is_type(value, kind) for kind in kinds)
+
+
+def _numbers(value: Any) -> Iterator[int | float]:
+    """Every number in a JSON value, booleans not among them."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, int | float) and not isinstance(item, bool):
+            yield item
+
+
+def _beyond_double(value: Any) -> bool:
+    """Whether `value` holds an integer past a double's range, which Dart reads as infinite."""
+    for number in _numbers(value):
+        try:
+            float(number)
+        except OverflowError:
+            return True
+    return False
+
+
+def _rounded(value: Any) -> bool:
+    """Whether `value` holds an integral number an application may read as its neighbour.
+
+    Dart's `jsonDecode` gives a double for an integer outside int64, and on the web for every
+    one, where 2^53 + 1 reads as 2^53.
+    """
+    return any(abs(n) >= 2**53 and n == int(n) for n in _numbers(value))
 
 
 def _count(value: Any) -> bool:

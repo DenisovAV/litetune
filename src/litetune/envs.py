@@ -99,6 +99,81 @@ def _cache_root() -> Path:
 # pip reads it (`wheels.pin`), so a marker is neither part of the version nor a
 # pin of its own: `torch>=2.0; python_version == "3.12"` holds an `==` and
 # floats, where `sentencepiece==0.2.0; python_version < "3.13"` is a pin.
+# The rest of a line after a credential's command-line flag (`--password VALUE`, `--token=`), a
+# credential's name and `:` or `=` (`HF_TOKEN=`, `"token": "`, `Authorization: Bearer `), an
+# auth scheme (`Bearer VALUE`) or a credential's name and a word (`password VALUE`): quoted,
+# unquoted, cut short or escaped, the value is in it. Failing closed, every one of them is masked
+# to the end of its line, whatever follows. Linear: every prefix is bounded and nothing after it
+# backtracks. Then a Hugging Face token wherever it is, and the token variables' own values.
+_CREDENTIAL_WORD = r"(?:token|password|secret|api[_-]?key|authorization)"
+_CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}[\"']?"
+_CREDENTIAL_IN_TEXT = re.compile(
+    rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
+    rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*"
+    rf"|(?:\b(?:bearer|basic)|{_CREDENTIAL_NAME})[ \t]+).*$"
+)
+# The one exception: a registry's own failure to fetch a pull token, as containerd words it,
+# kept only when the whole rest of its line is one of its two shapes, `unexpected status[ from
+# GET request to URL]: 401 Unauthorized` or `Get "URL": dial tcp: ...`. Its URLs are already
+# `redact_text`-ed, and a word in it that looks like a value is masked all the same.
+_REGISTRY_PHRASE = re.compile(r"(?i)\bfailed to fetch (?:anonymous|oauth) token: \Z")
+_REGISTRY_TAIL = re.compile(
+    r"(?:unexpected status(?: from (?:GET|POST|HEAD) request to [^\s\"]{1,2000})?:? \d{3}"
+    r"(?: [A-Za-z]{1,40}){0,5}"
+    r"|(?:Get|Post|Head) \"[^\s\"]{1,2000}\": [\w .:/\[\]()<>,-]{0,2000})"
+)
+_VALUE_LIKE = re.compile(r"[A-Za-z0-9+=_~-]+")
+
+
+def _value_like(word: str) -> bool:
+    """A word a secret could be: 20 characters or more, or 8 and more with a letter and a digit."""
+    return len(word) >= 20 or (
+        len(word) >= 8 and any(c.isalpha() for c in word) and any(c.isdigit() for c in word)
+    )
+
+
+def _mask_credential(match: re.Match[str]) -> str:
+    """The rest of the line masked, unless it is a registry's whole pull-token failure."""
+    named = match.end(1)
+    if _REGISTRY_PHRASE.search(
+        match.string[max(0, named - 60) : named]
+    ) and _REGISTRY_TAIL.fullmatch(match.string, match.end(1), match.end()):
+        tail = match.group(0)[len(match.group(1)) :]
+        return match.group(1) + _VALUE_LIKE.sub(
+            lambda w: "***" if _value_like(w.group(0)) else w.group(0), tail
+        )
+    return match.group(1) + "***"
+
+
+_HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
+_TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+
+
+def _masked(text: str) -> str:
+    """`text` with credentials masked (`_CREDENTIAL_IN_TEXT`) and its URLs `redact_text`-ed."""
+    for name in _TOKEN_VARIABLES:
+        value = os.environ.get(name, "")
+        if len(value) >= 8:
+            text = text.replace(value, "***")
+    text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
+    return _CREDENTIAL_IN_TEXT.sub(_mask_credential, text)
+
+
+def _build_errors(said: str, limit: int = 10, width: int = 300) -> list[str]:
+    """The `ERROR:` lines a build printed (`said`, masked already: `_masked`), each once, in
+    order, at most `width` characters. pip `-v` indents a build's output, and only it:
+    pip's own `ERROR:` lines start the line. It repeats a build's output when it builds the
+    same package for its metadata and its wheel."""
+    seen: list[str] = []
+    for line in said.splitlines():
+        if not line[:1].isspace():
+            continue
+        line = line.strip()[:width]
+        if line.startswith("ERROR:") and line not in seen:
+            seen.append(line)
+    return seen[:limit]
+
+
 def _is_pinned(requirement: str) -> bool:
     if requirement.startswith(("http://", "https://", "file://")):
         return True
@@ -230,8 +305,10 @@ _CONVERTER_UNAVAILABLE = (
     "it: it is the MLIR converter that turns a checkpoint into a `.tflite`. Its releases carry "
     "wheels for manylinux x86_64 and macOS on Apple Silicon and no source distribution, so "
     "Windows, ARM Linux and Intel macOS have nothing to install -- upstream tracks it as "
-    "google-ai-edge/litert-torch#968. Nothing else in litetune needs it: `prepare`, `tune`, "
-    "`verify`, `bundle` and `convert onnx` install everywhere their own pins do. Convert on a "
+    "google-ai-edge/litert-torch#968. Besides `convert litertlm`, the environments of GR00T "
+    "N1.7 and π0.5 pin it, so their `tune`, `convert` and `verify` need it too; `prepare`, "
+    "`tune`, `verify`, `bundle` and `convert onnx` of every other model install everywhere "
+    "their own pins do. Convert on a "
     "machine that has it (a Linux box, WSL2, Colab) and bring the `.litertlm` back -- `verify` "
     "takes it with the float checkpoint it came from and asks nothing of this environment"
 )
@@ -2632,8 +2709,9 @@ def _msvcrt_attempt(handle, locking: Callable[[int, int, int], None], mode: int)
     return True
 
 
-# A URL inside free text: a pip message, an error naming a setting.
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+# A URL inside free text: a pip message, an error naming a setting. Its scheme is bounded: an
+# unbounded one made a long run of letters with no `://` after it quadratic (27 s for 200,000).
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s'\"<>]+")
 
 
 def redact_url(url: str, *, keep_fragment: bool = False) -> str:
@@ -2955,6 +3033,8 @@ def cached_environments() -> list[CachedEnv]:
             TRAIN_VISION,
             TRAIN_AUDIO,
             TRAIN_QLORA,
+            TRAIN_VISION_QLORA,
+            VIDEO_FRAMES,
             EXPORT,
             EXPORT_VISION,
             EMBED_TRAIN,
@@ -2967,11 +3047,16 @@ def cached_environments() -> list[CachedEnv]:
             ONNX_RUNTIME_CUDA,
             ONNX_RUNTIME_WEBGPU,
             ONNX_EXPORT,
+            ONNX_MOBIUS,
             VLA,
             VLA_SIM,
             VLA_LITERT_EXPORT,
             VLA_GROOT,
             VLA_GROOT_SIM,
+            VLA_PI05,
+            VLA_PI05_SIM,
+            VLA_PI05_CUDA,
+            VLA_PI05_SIM_CUDA,
         )
     }
     out = [
@@ -3045,6 +3130,9 @@ class StageEnv:
     # install. A rule of litetune's own, so `LITETUNE_ALLOW_MISSING_WHEELS` does
     # not lift it. Not part of `identity`.
     only_on: tuple[Callable[[wheels.Host], bool], str] | None = None
+    # The same rule for a Linux container litetune starts (`container.builds_on`), where it is
+    # wider than `only_on`; None where it is `only_on`. Not part of `identity`.
+    container_on: tuple[Callable[[wheels.Host], bool], str] | None = None
 
     def __post_init__(self) -> None:
         unpinned = [r for r in self.requirements if not _is_pinned(r)]
@@ -3339,7 +3427,12 @@ class StageEnv:
                     "-m",
                     "pip",
                     "install",
-                    "--quiet",
+                    # Where the install must leave files (`installed_files`), what a build
+                    # prints is the only word of why it left none: ai-edge-litert-sdk-qualcomm's
+                    # setup.py prints `ERROR: Failed to download SDK: ...` and builds on, and
+                    # pip shows a build's output only from `-v` up. Not a `pip_options` entry, so
+                    # it changes no identity.
+                    "-v" if self.installed_files else "--quiet",
                     *self.pip_options,
                     *self.pip_requirements,
                 ]
@@ -3367,12 +3460,19 @@ class StageEnv:
                     raise RuntimeError(self._provisioning_failed(proc.stderr))
                 missing = self.missing_installed_files()
                 if missing:
-                    said = redact_text((proc.stdout or "") + (proc.stderr or ""))
+                    said = _masked((proc.stdout or "") + (proc.stderr or ""))
+                    build_errors = _build_errors(said)
                     raise RuntimeError(
                         f"provisioning environment {self.name!r}: pip finished, but "
                         f"{', '.join(missing)} matched no non-empty file under {self.path}, so the "
                         f"environment is not ready. {self.installed_files_why}"
-                        f"{' ' if self.installed_files_why else ''}pip said:\n{said[-2000:]}"
+                        f"{' ' if self.installed_files_why else ''}"
+                        + (
+                            "The build said:\n" + "\n".join(build_errors) + "\n"
+                            if build_errors
+                            else ""
+                        )
+                        + f"pip said:\n{said[-2000:]}"
                     )
                 # Written last, and the only thing `ready` consults: an
                 # environment interrupted anywhere above this line has no
@@ -3415,7 +3515,8 @@ class StageEnv:
         # pip names the index it consulted, and a credential in that URL would
         # otherwise reach the report verbatim. Redacted whole, then cut: a cut
         # first could leave half a URL the pattern no longer recognises.
-        stderr = redact_text(stderr or "")
+        # Masked as a missing file's message is (`_masked`): pip -v puts a build's output here.
+        stderr = _masked(stderr or "")
         missing = _NO_DISTRIBUTION.search(stderr)
         package = missing.group(1) if missing else None
         detail = (
@@ -3937,6 +4038,33 @@ TRAIN_VISION = StageEnv(
     ),
 )
 
+# TRAIN_VISION, plus the decoder the checkpoint's own video processor reads a clip with: the
+# environment `prepare` turns a row's video into frames in (`llm_video.FRAMES_SCRIPT`). Its own,
+# so that TRAIN_VISION stays the environment its measured picture runs trained in.
+#
+# torchcodec because transformers 5.27.1 decodes a video with it and nothing else installed
+# here: `fetch_videos` loads every clip through torchcodec, falling back only to torchvision's
+# decoder (`video_utils.py:556-580`), which torchvision 0.29.2 no longer has. 0.17.0 is the
+# version VLA pins beside the same torch 2.15.0. It "uses the version of FFmpeg you already
+# have installed" (its 0.17.0 description on PyPI): the Debian package `ffmpeg` on Linux, and
+# on macOS Homebrew's, whose folder its macOS wheel names as the libraries' search path
+# (`LC_RPATH /opt/homebrew/opt/ffmpeg/lib` of each `libtorchcodec_core<N>.dylib`, read with
+# `otool -l`).
+VIDEO_FRAMES = StageEnv(
+    name="video-frames",
+    requirements=(*TRAIN_VISION.requirements, "torchcodec==0.17.0"),
+    system_requirements=("ffmpeg",),
+)
+
+# TRAIN_VISION, plus what loads a base in 4 bits (TRAIN_QLORA's two): the environment
+# `tune` trains a picture checkpoint in when its base does not fit the GPU in bfloat16,
+# Gemma 4 31B's on one A100 40GB. Its own, so that TRAIN_VISION and TRAIN_QLORA stay the
+# environments their measured runs trained in.
+TRAIN_VISION_QLORA = StageEnv(
+    name="train-vision-qlora",
+    requirements=(*TRAIN_VISION.requirements, "bitsandbytes==0.51.0", "accelerate==1.16.0"),
+)
+
 # The environment `tune` trains Gemma 4 E2B on rows that carry an audio clip in, `verify`'s
 # float reference for those rows runs in. The pins are TRAIN_VISION's: torchvision stays for
 # audio rows because `AutoProcessor` builds `Gemma4Processor`, whose image processor imports
@@ -3954,7 +4082,7 @@ TRAIN_AUDIO = StageEnv(
 
 # EXPORT, plus torchvision: the environment `convert` exports a Gemma 4 checkpoint
 # tuned on images in, with its vision encoder, and one tuned on audio clips in,
-# with its audio encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
+# with its audio encoder and its vision encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
 # (2026-12-06) exported Gemma 4 E2B's audio encoder with the pins EXPORT had then; plain
 # EXPORT, without torchvision, was not tried for audio. litert-torch's `image_text_to_text`
 # task loads `transformers.AutoImageProcessor` for the vision export
@@ -4047,9 +4175,8 @@ NPU_SDK_SDIST_URL = (
 # again there installed it.
 _QAIRT_DOWNLOAD = (
     "ai-edge-litert-sdk-qualcomm downloads Qualcomm's QAIRT (about 3 GB) from Qualcomm's "
-    "software center while it builds, and when that download fails it builds without it and "
-    "says so only in output pip keeps quiet. Run the command again; it builds the environment "
-    "anew."
+    "software center while it builds, and when that download fails it builds without it. Run "
+    "the command again; it builds the environment anew."
 )
 _NPU_SDK_PACKAGE = "lib/python3*/site-packages/ai_edge_litert_sdk_qualcomm"
 _NPU_SDK_LIBS = f"{_NPU_SDK_PACKAGE}/data/lib/x86_64-linux-clang"
@@ -4181,6 +4308,15 @@ NPU_VLA = StageEnv(
     # plugin links was not read here, so only the two QNN libraries are checked.
     installed_files=_NPU_SDK_QNN_FILES,
     installed_files_why=_QAIRT_DOWNLOAD,
+)
+
+# The first half of `--npu` for a VLA policy on a host that cannot compile (`vla_npu`, phase
+# "prepare"): the graph rewrites, the recipes and their CPU checks, which need ai-edge-litert's
+# interpreter and schema and nothing of the Qualcomm SDK. NPU_VLA's pins without the SDK; the
+# compile half runs in NPU_VLA in a Linux x86-64 container (`container`).
+NPU_VLA_HOST = StageEnv(
+    name="npu-vla-host",
+    requirements=tuple(r for r in NPU_VLA.requirements if not r.startswith("ai-edge-litert-sdk")),
 )
 
 # The environment `convert` writes an EmbeddingGemma 2 file in (`embedding_export`): the graft,
@@ -4380,6 +4516,52 @@ ONNX_EXPORT = StageEnv(
         "onnx==1.24.0",
         "onnx-ir==1.2.0",
         "onnxscript==0.7.2",
+    ),
+)
+
+# `convert onnx` of a family mobius builds (`onnx_convert`, `onnx_mobius`: Gemma 4): Microsoft's
+# mobius exporter at its v0.2.0 tag, the runtime the probe and the media check load the folder
+# with, onnxruntime's quantizer for int8 and int4, and torchvision and Pillow for transformers'
+# Gemma4Processor, which the media check compares the runtime's processor with. Its own, so that
+# ONNX_EXPORT stays the environment its measured families were built in. These are the versions
+# the folders in MEASUREMENTS.md, *Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio
+# clips*, were built with: torch 2.15.0 there, not ONNX_EXPORT's
+# 2.16.0, which was not run with mobius. mobius-onnx 0.2.0 is not on PyPI (its releases stop at
+# 0.1.0, read 2026-12-24): its tag's commit archive is installed, checked by sha256 as the NPU
+# source distributions are (`MOBIUS_ARCHIVE_URL`, `MOBIUS_ARCHIVE_SHA256`), and the pin's wheel
+# table entry says so (`wheels.OFF_PYPI`). Its requirements (pyproject.toml at that commit) are
+# each pinned here: huggingface_hub, ml_dtypes, numpy, onnx_ir, onnx-shape-inference,
+# onnxscript, rfc8785, safetensors, torch, tqdm and transformers.
+MOBIUS_ARCHIVE_URL = (
+    "https://github.com/onnxruntime/mobius/archive/fe7043a1356da535963822fda1a74f6e37046ba6.tar.gz"
+)
+# sha256 of that archive as GitHub served it on 2026-12-24 (41,442,712 bytes); its
+# src/mobius/__init__.py says __version__ "0.2.0".
+MOBIUS_ARCHIVE_SHA256 = "e381c8da5c51fbdcce29398171032fa5db69cc22746344bd8759d5e57b762ea9"
+ONNX_MOBIUS = StageEnv(
+    name="onnx-mobius",
+    requirements=(
+        *ONNX_RUNTIME.requirements,
+        "torch==2.15.0",
+        "torchvision==0.29.2",
+        "pillow==13.0.0",
+        "transformers==5.27.1",
+        "onnx==1.24.0",
+        "onnx-ir==1.2.0",
+        "onnxscript==0.7.2",
+        "onnx-shape-inference==0.4.6",
+        "ml-dtypes==0.7.0",
+        "rfc8785==0.1.4",
+        "safetensors==0.8.0",
+        "huggingface-hub==2.8.0",
+        "tqdm==4.70.2",
+        "mobius-onnx==0.2.0",
+    ),
+    install_as=(
+        (
+            "mobius-onnx==0.2.0",
+            f"mobius-onnx @ {MOBIUS_ARCHIVE_URL}#sha256={MOBIUS_ARCHIVE_SHA256}",
+        ),
     ),
 )
 
@@ -4600,6 +4782,9 @@ VLA_SIM = StageEnv(
     system_requirements=("libegl1", "libgl1", "libosmesa6", "libglib2.0-0", "ffmpeg"),
     python_floor=(3, 12),
     only_on=(wheels.linux_x86_64, "Linux x86-64"),
+    # aarch64 in a container only: built in a linux/arm64 container on a Mac on 2026-12-28 with
+    # these pins, and one LIBERO episode (libero_spatial task 0) ran there to success.
+    container_on=(wheels.linux_x86_64_or_aarch64, "Linux x86-64 or aarch64"),
 )
 
 # Closed-loop `verify` of a GR00T LiteRT folder in LIBERO: VLA_GROOT's pins with LeRobot's `libero`
@@ -4616,6 +4801,90 @@ VLA_GROOT_SIM = StageEnv(
         "scipy==1.18.1",
     ),
     system_requirements=VLA_SIM.system_requirements,
+    python_floor=(3, 12),
+    only_on=(wheels.linux_x86_64, "Linux x86-64"),
+)
+
+# π0.5 (LeRobot policy `pi05`, docs/notes/vla.md "π0.5"): `convert litertlm` (`vla_pi05`),
+# `convert onnx` (`vla_pi05_onnx`), offline `verify` of either folder and `tune`. One environment
+# for all of them, as VLA_GROOT is, because the export needs litert-torch (torch 2.14.1,
+# VLA_LITERT_EXPORT says why) and the reference `verify` compares against must be the same
+# LeRobot code. LeRobot 0.7.1's `pi` extra adds transformers, scipy and sentencepiece (its wheel's
+# METADATA). Resolved with `uv pip compile` (uv 0.13.1, 2026-12-24) of `lerobot[pi,peft,dataset]
+# ==0.7.1`, VLA_LITERT_EXPORT's pins, peft and VLA's ONNX exporter and runtime, for Python 3.12
+# on macOS 14 arm64 and on manylinux_2_28 x86-64: the two agree on every package they share
+# (Linux adds torch's CUDA wheels and triton), and chose scipy 1.18.1 and sentencepiece 0.2.3,
+# pinned here with the rest.
+VLA_PI05 = StageEnv(
+    name="vla-pi05",
+    requirements=(
+        "lerobot[pi,peft,dataset]==0.7.1",
+        *VLA_LITERT_EXPORT.requirements[1:],
+        "peft==0.22.0",
+        "scipy==1.18.1",
+        "sentencepiece==0.2.3",
+        "onnx==1.24.0",
+        "onnx-ir==1.2.0",
+        "onnxscript==0.7.2",
+        "onnxruntime==1.32.0",
+        # `verify --backend gpu` of an ONNX folder off Linux: the WebGPU execution provider as
+        # a plugin library (ONNX_RUNTIME_WEBGPU), registered by the candidate at run time.
+        "onnxruntime-ep-webgpu==0.6.0",
+    ),
+    system_requirements=("ffmpeg",),
+    python_floor=(3, 12),
+)
+
+
+def _on_cuda(requirements: tuple[str, ...]) -> tuple[str, ...]:
+    """`requirements` with onnxruntime's CPU wheel swapped for onnxruntime-gpu at the same
+    version: the two install the same `onnxruntime` package and cannot share an environment."""
+    swapped = tuple(
+        "onnxruntime-gpu==1.32.0" if r == "onnxruntime==1.32.0" else r for r in requirements
+    )
+    if swapped == requirements:
+        raise ValueError("no onnxruntime==1.32.0 among the requirements to swap")
+    return swapped
+
+
+# `verify --backend gpu` of a π0.5 ONNX folder on Linux, on onnxruntime's CUDA execution
+# provider: VLA_PI05 with onnxruntime-gpu. No nvidia-* pins of its own: torch 2.14.1 pins the
+# CUDA 13 and cuDNN 9 wheels (nvidia-cudnn-cu13 9.24.0.43), and ONNX_RUNTIME_CUDA's cuDNN pin
+# conflicts with it. `uv pip compile` (uv 0.13.1, 2026-12-26) of exactly these requirements for
+# Python 3.12 on manylinux_2_28 x86-64 resolved, and it ran the four recipes on an NVIDIA L4
+# (MEASUREMENTS.md, *π0.5 on Linux*).
+VLA_PI05_CUDA = StageEnv(
+    name="vla-pi05-cuda",
+    requirements=_on_cuda(VLA_PI05.requirements),
+    system_requirements=VLA_PI05.system_requirements,
+    python_floor=(3, 12),
+    only_on=(wheels.linux_x86_64, "Linux x86-64"),
+)
+
+# Closed-loop `verify` of a π0.5 folder in LIBERO: VLA_PI05's pins with LeRobot's `libero` extra
+# and VLA_SIM's simulator pins. `uv pip compile` (uv 0.13.1, 2026-12-24) of these requirements
+# for Python 3.12 on manylinux_2_28 x86-64 resolved (robosuite 1.4.0, bddl 1.0.1), and again with
+# onnxruntime-ep-webgpu 0.6.0 among them (2026-12-26).
+VLA_PI05_SIM = StageEnv(
+    name="vla-pi05-sim",
+    requirements=(
+        "lerobot[pi,peft,dataset,libero]==0.7.1",
+        *VLA_PI05.requirements[1:],
+        "hf-libero==0.1.6",
+        "mujoco==3.3.7",
+    ),
+    system_requirements=VLA_SIM.system_requirements,
+    python_floor=(3, 12),
+    only_on=(wheels.linux_x86_64, "Linux x86-64"),
+)
+
+# The closed loop of a π0.5 ONNX folder on onnxruntime's CUDA execution provider: VLA_PI05_SIM
+# with onnxruntime-gpu, as VLA_PI05_CUDA. `uv pip compile` (uv 0.13.1, 2026-12-26) of exactly
+# these requirements for Python 3.12 on manylinux_2_28 x86-64 resolved.
+VLA_PI05_SIM_CUDA = StageEnv(
+    name="vla-pi05-sim-cuda",
+    requirements=_on_cuda(VLA_PI05_SIM.requirements),
+    system_requirements=VLA_PI05_SIM.system_requirements,
     python_floor=(3, 12),
     only_on=(wheels.linux_x86_64, "Linux x86-64"),
 )

@@ -13,6 +13,7 @@ import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:test/test.dart';
 
 Directory _root() {
@@ -204,7 +205,7 @@ void main() {
   test('no tab puts a paragraph under its cards', () {
     // The owner's call: what each run covered is on its model page, and the
     // scope paragraphs under the cards repeated it at length on a phone.
-    for (final tab in ['llm', 'embedding', 'robot']) {
+    for (final tab in ['llm', 'embedding', 'robot', 'speech']) {
       final source = File(
         '${root.path}/website/lib/models/${tab}_models.dart',
       ).readAsStringSync();
@@ -222,6 +223,7 @@ void main() {
         ...LlmModels.measured,
         ...EmbeddingModels.measured,
         ...RobotModels.measured,
+        ...SpeechModels.measured,
       ])
         MeasuredCards.slugFor(run),
     ];
@@ -233,6 +235,8 @@ void main() {
     expect(ModelsTab.llm.path, '/models');
     expect(ModelsTab.embeddings.path, '/models/embeddings');
     expect(ModelsTab.robots.path, '/models/robots');
+    expect(ModelsTab.speech.path, '/models/speech');
+    expect(ModelsTab.speech.label, 'Speech');
     final server = File(
       '${root.path}/website/lib/main.server.dart',
     ).readAsStringSync();

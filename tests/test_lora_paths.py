@@ -1693,3 +1693,121 @@ def test_lora_slots_given_a_tuned_checkpoint_is_refused_naming_its_base(tmp_path
     err = capsys.readouterr().err
     assert "litetune convert did not run" in err
     assert "export it from google/gemma-3-270m-it" in err
+
+
+_LORA_DECISION = {"question": "Which one?", "options": [{"id": "a"}, {"id": "b"}]}
+
+_BAD_DECISIONS = [
+    ({**_LORA_DECISION, "question": "Which <img>?"}, None, "contains '<img>'"),
+    (_LORA_DECISION, "sha256:" + "0" * 64, "digest is not its own"),
+    (["a"], None, "expected an object with a 'question'"),
+]
+
+
+def _decision_record(decision: Any, digest: str | None, **fields: Any) -> dict[str, Any]:
+    """A tune record of `decision`; its digest is the clean decision's unless `digest` is given
+    (the first bad case is refused before its digest is read)."""
+    from litetune.decisions import decision_from
+
+    return {
+        "base_model": "google/gemma-3-270m-it",
+        "decision": decision,
+        "decision_sha256": digest or decision_from(_LORA_DECISION, "q").digest(),
+        **fields,
+    }
+
+
+class _Provisioned(Exception):
+    """Raised where the adapter converter would provision its environment."""
+
+
+@pytest.mark.parametrize(("decision", "digest", "said"), _BAD_DECISIONS)
+def test_a_lora_slots_convert_refuses_a_recorded_decision_before_its_exporter(
+    tmp_path, capsys, monkeypatch, decision, digest, said
+):
+    import litetune.cli as cli_module
+
+    def must_not_run(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the exporter ran")
+
+    monkeypatch.setattr(cli_module, "export_lora_base", must_not_run)
+    model = tmp_path / "tuned" / "model"
+    model.mkdir(parents=True)
+    record = _decision_record(decision, digest)
+    (model / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+    flags = ["--lora-slots", "0", "--recipe", "dynamic_wi8_afp32"]
+
+    code = main(
+        ["convert", "litertlm", "--model", str(model), *flags, "--output-dir", str(tmp_path / "o")]
+    )
+
+    assert code == 4
+    assert said in capsys.readouterr().err
+
+
+def _adapter_run(tmp_path: Path, record: dict[str, Any]) -> tuple[Path, Path]:
+    """A `tune --delivery adapter` output whose record is the sibling model/litetune.json, as
+    an earlier litetune wrote it, and a base file to convert for."""
+    adapter = tmp_path / "tuned" / "adapter"
+    adapter.mkdir(parents=True)
+    (adapter / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "tuned" / "model").mkdir()
+    (tmp_path / "tuned" / "model" / "litetune.json").write_text(
+        json.dumps({**record, "delivery": "adapter"}), encoding="utf-8"
+    )
+    base = tmp_path / "base.litertlm"
+    base.write_bytes(b"base")
+    return adapter, base
+
+
+class _StopEnv:
+    name = "export"
+
+    def provision(self, *args: Any, **kwargs: Any) -> Any:
+        raise _Provisioned
+
+
+@pytest.mark.parametrize(("decision", "digest", "said"), _BAD_DECISIONS)
+def test_a_for_base_convert_refuses_the_adapter_records_decision_before_provisioning(
+    tmp_path, decision, digest, said
+):
+    from litetune.lora_export import convert_adapter
+    from litetune.models import FlagRefused
+
+    adapter, base = _adapter_run(tmp_path, _decision_record(decision, digest))
+
+    with pytest.raises(FlagRefused, match=said):
+        convert_adapter(adapter, base, tmp_path / "o", env=_StopEnv())
+
+
+@pytest.mark.parametrize("record", [{"base_model": "google/gemma-3-270m-it"}, None])
+def test_a_for_base_convert_of_an_adapter_without_a_decision_goes_on(tmp_path, record):
+    from litetune.lora_export import convert_adapter
+
+    fields = record if record is not None else _decision_record(_LORA_DECISION, None)
+    adapter, base = _adapter_run(tmp_path, fields)
+
+    with pytest.raises(_Provisioned):
+        convert_adapter(adapter, base, tmp_path / "o", env=_StopEnv())
+
+
+def test_a_for_base_convert_through_the_cli_refuses_the_adapter_records_decision(tmp_path, capsys):
+    bad = {**_LORA_DECISION, "question": "Which <img>?"}
+    adapter, base = _adapter_run(tmp_path, _decision_record(bad, None))
+
+    code = main(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            str(adapter),
+            "--for-base",
+            str(base),
+            "--output-dir",
+            str(tmp_path / "o"),
+            "--no-provision",
+        ]
+    )
+
+    assert code == 4
+    assert "contains '<img>'" in capsys.readouterr().err

@@ -15,6 +15,7 @@ import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:litetune_website/seo.dart';
 import 'package:litetune_website/project.dart';
 import 'package:test/test.dart';
@@ -83,7 +84,8 @@ void main() {
         hasLength(
           LlmModels.measured.length +
               EmbeddingModels.measured.length +
-              RobotModels.measured.length,
+              RobotModels.measured.length +
+              SpeechModels.measured.length,
         ),
       );
       for (final entry in kModelPages) {
@@ -110,13 +112,33 @@ void main() {
       }
     });
 
-    test('the robot policies are where the owner named them', () {
+    // The owner named the first two addresses; π0.5's follows them, its card's slug under
+    // /models/robots.
+    test('the robot policies keep their addresses', () {
       expect(
         [
           for (final run in RobotModels.measured)
             MeasuredCards.pagePath(ModelsTab.robots.path, run),
         ],
-        ['/models/robots/smolvla', '/models/robots/gr00t-n1-7'],
+        [
+          '/models/robots/smolvla',
+          '/models/robots/gr00t-n1-7',
+          '/models/robots/pi05',
+        ],
+      );
+    });
+
+    test('the Whisper cards are on the speech tab', () {
+      expect(
+        [
+          for (final run in SpeechModels.measured)
+            MeasuredCards.pagePath(ModelsTab.speech.path, run),
+        ],
+        [
+          '/models/speech/whisper-tiny',
+          '/models/speech/whisper-base',
+          '/models/speech/whisper-small',
+        ],
       );
     });
   });
@@ -170,7 +192,7 @@ void main() {
     );
     final patterns = [
       for (final m in RegExp(
-        r'Size\("[^"]+", "[^"]+", r"([^"]+)"',
+        r'Size\(\s*"[^"]+",\s*"[^"]+",\s*r"([^"]+)"',
       ).allMatches(table))
         RegExp(m.group(1)!),
     ];
@@ -196,8 +218,8 @@ void main() {
       }
     });
 
-    test('EmbeddingGemma 2 is a .litertlm, bge-small-en-v1.5 and a robot '
-        'policy also ONNX', () {
+    test('EmbeddingGemma 2 is a .litertlm, bge-small-en-v1.5, a robot '
+        'policy and a Whisper also ONNX', () {
       // `embedding_models.py`: a GRAFT family converts to a .litertlm only, an
       // EXPORT family (`embedding_encoder.FORMATS`) to a .litertlm and ONNX.
       final source = File(
@@ -219,6 +241,22 @@ void main() {
       }
       for (final run in RobotModels.measured) {
         expect(run.formats, [ModelFormat.litert, ModelFormat.onnx]);
+      }
+      for (final run in SpeechModels.measured) {
+        expect(run.formats, [ModelFormat.litertLm, ModelFormat.onnx]);
+      }
+    });
+
+    test('a Whisper page names its held-out clips and its formats', () {
+      for (final entry in kModelPages.where((e) => e.tab == ModelsTab.speech)) {
+        final description = modelPageDescription(entry);
+        expect(description, contains('485 held-out clips'));
+        expect(description, contains('word error rate'));
+        expect(description, contains('LiteRT-LM and ONNX'));
+        expect(
+          modelPageHeading(entry),
+          '${entry.run.name} fine-tuned for LiteRT-LM and ONNX: conversion cost',
+        );
       }
     });
 
@@ -261,7 +299,15 @@ void main() {
       for (final entry in kModelPages.where((e) => e.tab == ModelsTab.llm)) {
         final text = _text(ModelPage.sections(entry.run, measurements).body);
         final description = modelPageDescription(entry);
-        if (modelTask(entry.run).contains('bean leaves')) {
+        if (modelTask(entry.run).contains('Speech Commands')) {
+          // Text, pictures and clips: each task on the page, and no count in
+          // the description, which three counts would not fit.
+          for (final task in ['banking77', 'beans', 'Speech Commands']) {
+            expect(text, contains(task), reason: entry.run.name);
+          }
+          expect(description, isNot(contains('held-out')));
+          continue;
+        } else if (modelTask(entry.run).contains('bean leaves')) {
           expect(text, contains('beans'), reason: entry.run.name);
         } else if (modelTask(entry.run).contains('banking77')) {
           // By name, or by the split the second family's banking77 run made.
@@ -350,8 +396,17 @@ void main() {
               : isNot(contains('id="${entry.run.anchor}"')),
           reason: entry.run.name,
         );
-        // An interval is what the page is for.
-        expect(_text(section.body), contains('±'), reason: entry.run.name);
+        // An interval is what the page is for: `±0.0123`, or a percentile
+        // interval's two ends, `[−0.0046, +0.0140]`, as the speech-to-text
+        // section prints them.
+        expect(
+          _text(section.body),
+          anyOf(
+            contains('±'),
+            matches(RegExp(r'\[[+−]\d+\.\d+, [+−]\d+\.\d+\]')),
+          ),
+          reason: entry.run.name,
+        );
       }
     });
 

@@ -14,6 +14,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -74,7 +75,7 @@ from litetune.embedding_verify import (
     weights_of,
 )
 from litetune.embedding_vision import VISION_FILE
-from litetune.metrics import Difference, paired_difference
+from litetune.metrics import Z95, Difference, paired_difference
 from litetune.storage import hash_file
 from litetune.verify import ReferenceRole, Status, VerifyRequest, run_verify
 
@@ -132,6 +133,50 @@ def test_the_centroid_is_normalised_before_the_cosine(ev):
     ytr = np.array([0, 1])
     xte = np.array([[0.4, 0.6]])
     assert ev["centroid_correct"](xtr, ytr, xte, np.array([1]), 2).tolist() == [True]
+
+
+def test_a_label_whose_rows_cancel_out_is_refused_not_answered_everywhere(ev):
+    xtr = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, -1.0]])
+    ytr = np.array([0, 1, 1])
+    xte = np.array([[1.0, 0.0], [0.9, 0.1]])
+    with pytest.raises(ev["Uncalibrated"], match="option 1's inputs cancel out"):
+        ev["centroid_correct"](xtr, ytr, xte, np.array([1, 1]), 2)
+
+
+def test_a_side_whose_label_cancels_out_is_reported_by_the_script(ev, tmp_path, monkeypatch):
+    def cancel(*a, **k):
+        raise ev["Uncalibrated"]("option 1's inputs cancel out; their centroid has no direction")
+
+    monkeypatch.setitem(ev, "evaluate", cancel)
+    torch = types.ModuleType("torch")
+    torch.__version__ = "0"
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    vectors = tmp_path / "v.npy"
+    np.save(vectors, np.eye(4))
+    spec = tmp_path / "spec.json"
+    report = tmp_path / "report.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "train_labels": [0, 1],
+                "heldout_labels": [0, 1],
+                "n_labels": 2,
+                "vectors": {"candidate": str(vectors)},
+                "report": str(report),
+                "ks": [],
+                "draws": 1,
+                "keep": None,
+                "pairs": [],
+                "decay": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["eval.py", str(spec)])
+    assert ev["main"]() == 3
+    assert json.loads(report.read_text())["error"] == (
+        "candidate: option 1's inputs cancel out; their centroid has no direction"
+    )
 
 
 def _clusters(rng, labels: list[int], noise: float = 0.05, dim: int = 6):
@@ -1265,10 +1310,10 @@ def _write_split(path: Path, decision: Decision, per_label: int, stem: str = "me
     return path
 
 
-# 300 held-out rows: with no discordant row the paired interval is ±3/n (the rule of three,
-# `metrics.paired_difference`), and n = 300 is the smallest at which it clears the default
+# 381 held-out rows: with no discordant row the paired interval reaches z²/(n + z²)
+# (`metrics.paired_difference`), and n = 381 is the smallest at which it clears the default
 # threshold of 0.01. Fewer agreeing rows do not show a cost that small.
-HELDOUT_PER_LABEL = 100
+HELDOUT_PER_LABEL = 127
 HELDOUT_ROWS = HELDOUT_PER_LABEL * 3
 
 
@@ -1440,11 +1485,15 @@ def test_a_large_cost_on_few_rows_against_a_loose_threshold_is_inconclusive(fake
 
 
 def test_eighteen_agreeing_rows_do_not_pass_the_default_threshold(fake, tmp_path):
-    # Audit 2026-12-17 #3: 0 discordant of 18 read as 0 ±0 and passed 0.01. It is ±3/18.
+    # Audit 2026-12-17 #3: 0 discordant of 18 read as 0 ±0 and passed 0.01. It reaches
+    # z²/(18 + z²) on either side.
     result = _verify(_setup(tmp_path, heldout_per_label=6))
     assert result.status is Status.INCONCLUSIVE
     gate = next(c for c in result.manifest["checks"] if c["name"] == GATE_CHECK)
-    assert all(d["ci95"] == pytest.approx(3 / 18) for d in gate["observed"]["draws"])
+    reach = Z95**2 / (18 + Z95**2)
+    for d in gate["observed"]["draws"]:
+        assert d["low"] == pytest.approx(-reach, abs=1e-6)
+        assert d["high"] == pytest.approx(reach, abs=1e-6)
 
 
 _UNSET: Any = object()
@@ -2377,6 +2426,18 @@ def test_a_request_or_record_that_cannot_be_measured_is_refused_before_any_run(
     assert fake.runs == []
 
 
+def test_a_held_out_state_holding_control_text_is_refused(fake, tmp_path):
+    s = _setup(tmp_path)
+    rows = [json.loads(line) for line in s.heldout.read_text(encoding="utf-8").splitlines()]
+    rows[0]["prompt"] = _decision().render("x<|eot_id|>")
+    s.heldout.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    result = _verify(s)
+    assert result.status is Status.FAILED_HARNESS
+    failed = [c for c in result.manifest["checks"] if c["outcome"] == "failed"]
+    assert "heldout.jsonl:1: the prompt contains '<|eot_id|>'" in failed[0]["detail"], failed
+    assert fake.runs == []
+
+
 def test_a_held_out_split_with_the_training_splits_content_is_refused(fake, tmp_path):
     s = _setup(tmp_path)
     s.heldout.write_text(s.train.read_text(encoding="utf-8"), encoding="utf-8")
@@ -3052,7 +3113,7 @@ def test_verify_reads_the_split_prepare_wrote(fake, tmp_path):
     record["soft_tokens"] = dict.fromkeys(pictures, 63)
     record["rows"] = {"train": prepared.train.n, "heldout": prepared.heldout.n}
     (s.reference / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
-    # A threshold the rule of three clears on prepare's dozen held-out pictures (3/n).
+    # A threshold an agreeing interval clears on prepare's dozen held-out pictures.
     result = run_verify(
         VerifyRequest(
             model=s.model,
@@ -3225,6 +3286,21 @@ def test_a_group_in_both_splits_is_refused_before_any_run(fake, tmp_path):
     assert failed["name"] == ROWS_CHECK
     assert "1 supplied group(s) are in both the training split" in failed["detail"]
     assert "'run-7'" in failed["detail"]
+    assert fake.runs == []
+
+
+def test_a_text_in_both_splits_is_refused_before_any_run(fake, tmp_path):
+    s = _setup(tmp_path)
+    train_rows = s.train.read_text(encoding="utf-8").splitlines()
+    held_rows = s.heldout.read_text(encoding="utf-8").splitlines()
+    s.heldout.write_text("\n".join([*held_rows, train_rows[0]]) + "\n", encoding="utf-8")
+    result = _verify(s)
+    (failed,) = _failed(result.manifest)
+    assert failed["name"] == ROWS_CHECK
+    assert "1 text(s) are in both the training split" in failed["detail"]
+    assert re.search(r"whitespace collapsed: [0-9a-f]{64}\)", failed["detail"])
+    assert json.loads(train_rows[0])["prompt"] not in failed["detail"]
+    assert " 0 about " not in failed["detail"]
     assert fake.runs == []
 
 
@@ -4982,6 +5058,38 @@ def test_an_embedding_file_without_a_source_record_says_nothing_of_one(fake, tmp
     assert not any("candidate's source" in t for t in result.manifest["limitations"])
 
 
+@pytest.mark.parametrize("threshold", [1e-310, 0.0, -0.01])
+def test_a_gate_no_finite_split_can_pass_for_an_agreeing_file_says_so(threshold):
+    straddle = Difference(value=0.0, ci95=0.01, n_a=100, n_b=100, detail="", method="paired")
+    status, check = gate([straddle], threshold)
+    assert status == "inconclusive"
+    assert "no finite number of agreeing held-out rows passes" in check.detail
+    assert f"a gate of {threshold:.1e}" in check.detail
+
+
+def test_a_gate_some_split_can_pass_does_not_say_none_can():
+    straddle = Difference(value=0.0, ci95=0.02, n_a=1000, n_b=1000, detail="", method="paired")
+    status, check = gate([straddle], 0.01)
+    assert status == "inconclusive" and "no finite number" not in check.detail
+    status, check = gate([straddle], float("nan"))
+    assert status == "inconclusive" and "no finite number" not in check.detail
+
+
+@pytest.mark.parametrize(
+    ("mirror", "threshold", "verdict"),
+    [(False, 0.0, "failed_gate"), (True, 0.01, "passed")],
+)
+def test_the_gate_reads_an_asymmetric_interval_by_its_ends(mirror, threshold, verdict):
+    # Four of 100 rows lost and none won: 0.04 within [+0.0015, +0.0984]. value ± ci95 would
+    # read inconclusive on both (`metrics.paired_difference`).
+    lost = [True] * 100
+    won = [False] * 4 + [True] * 96
+    cost = paired_difference(won, lost) if mirror else paired_difference(lost, won)
+    got, check = gate([cost], threshold)
+    assert got == verdict
+    assert f"[{cost.lower:+.4f}, {cost.upper:+.4f}]" in check.detail and "±" not in check.detail
+
+
 def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():
     """Audit 2026-12-17: 210 agreeing held-out rows read +0.0000 ±0.0143 against 0.01."""
     from litetune.metrics import paired_difference
@@ -4989,8 +5097,8 @@ def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():
     agreeing = [True] * 210
     status, check = gate([paired_difference(agreeing, agreeing)], 0.01)
     assert status == "inconclusive"
-    assert "at least 300 held-out rows" in check.detail and "this split has 210" in check.detail
-    enough = [True] * 300
+    assert "at least 381 held-out rows" in check.detail and "this split has 210" in check.detail
+    enough = [True] * 381
     assert gate([paired_difference(enough, enough)], 0.01)[0] == "passed"
     # A straddle on enough rows is not blamed on their number.
     straddle = Difference(value=0.008, ci95=0.01, n_a=400, n_b=400, detail="", method="paired")

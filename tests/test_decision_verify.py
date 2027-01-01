@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_decisions import ADDED_MARKERS
 
 from litetune import calibration, devices, envs
 from litetune.decision_section import payload_bytes
@@ -450,7 +451,8 @@ def test_a_runtime_that_answers_differently_is_refused(split, tmp_path):
     difference = fields["quality"]["accuracy_difference"]
     assert difference["value"] < 0 and difference["resolved"]
     assert f"the runtime loses {-difference['value']:.4f} of decision accuracy" in loud
-    assert f"±{difference['ci95']:.4f} at 95 %" in loud
+    # The cost is the difference reversed, so its interval is the difference's, negated.
+    assert f"95 % interval [{-difference['high']:+.4f}, {-difference['low']:+.4f}]" in loud
 
 
 def test_a_self_check_that_cannot_decide_is_a_harness_failure(split, tmp_path):
@@ -517,6 +519,20 @@ def test_a_decision_record_whose_digest_is_not_its_own_is_refused(split, tmp_pat
 
     assert status == "failed_harness"
     assert "not its own" in check(fields, ROWS_CHECK)["detail"]
+
+
+@pytest.mark.parametrize("marker", ADDED_MARKERS)
+def test_a_decision_record_holding_a_familys_structural_marker_is_refused(split, tmp_path, marker):
+    s = split()
+    decision = json.loads(json.dumps(s["record"]["decision"]))
+    decision["options"][0]["description"] = f"said {marker} here"
+    record = dict(s["record"], decision=decision)
+
+    status, fields = run(job_for(s, tmp_path), record)
+
+    assert status == "failed_harness"
+    assert "control token" in check(fields, ROWS_CHECK)["detail"]
+    assert repr(marker) in check(fields, ROWS_CHECK)["detail"]
 
 
 @pytest.fixture
@@ -1137,6 +1153,21 @@ def test_rows_rendered_with_another_decision_are_refused_by_line(split, tmp_path
     assert f"{bad}:1: the prompt is not a state rendered" in check(fields, ROWS_CHECK)["detail"]
 
 
+@pytest.mark.parametrize("side", ["heldout", "calibration"])
+def test_a_rendered_state_holding_control_text_is_refused_by_line(split, tmp_path, side):
+    s = split()
+    path = Path(s[side])
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    rows[0]["prompt"] = s["decision"].render("x<|eot_id|>")
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    status, fields = run(job_for(s, tmp_path), s["record"])
+
+    assert status == "failed_harness"
+    detail = check(fields, ROWS_CHECK)["detail"]
+    assert f"{path}:1: the prompt contains '<|eot_id|>', a control token" in detail
+
+
 def test_a_float_twin_within_the_tolerance_passes(split, tmp_path):
     s = split()
     twin = tmp_path / "twin.litertlm"
@@ -1381,7 +1412,7 @@ def test_the_kl_and_the_paired_difference_are_reported(split, tmp_path):
     # both distributions almost one-hot; the KL is reported, not large.
     assert math.isfinite(quality["mean_kl"]) and quality["mean_kl"] > -1e-12
     assert quality["max_kl"] >= quality["mean_kl"]
-    assert quality["accuracy_difference"]["method"] == "paired (McNemar)"
+    assert quality["accuracy_difference"]["method"] == "paired (Tango score)"
 
 
 # ---------------------------------------------------------------------------
@@ -4663,6 +4694,22 @@ def test_a_bare_carriage_return_between_rows_is_named(tmp_path):
     path.write_bytes((row + "\r" + row + "\n").encode("utf-8"))
 
     with pytest.raises(DecisionRowsError, match="carriage return"):
+        read_decision_rows(path, decision)
+
+
+@pytest.mark.parametrize("media", [{"image": "pics/a.png"}, {"audio": "clips/a.wav"}])
+def test_a_decision_row_with_a_picture_or_a_clip_is_refused(tmp_path, media):
+    from litetune.decision_verify import DecisionRowsError, read_decision_rows
+    from litetune.decisions import Decision, Option
+
+    decision = Decision("choice", "Which emotion?", tuple(Option(o) for o in OPTIONS), "none")
+    path = tmp_path / "heldout.jsonl"
+    rows = [{"prompt": decision.render("a"), "target": "none"}] * 2
+    rows[1] = rows[1] | media
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    with pytest.raises(
+        DecisionRowsError, match=rf"heldout\.jsonl:2: the row carries '{next(iter(media))}'"
+    ):
         read_decision_rows(path, decision)
 
 

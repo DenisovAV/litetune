@@ -128,9 +128,18 @@ class PhoneRow:
     conversation_error: str | None
     send_error: str | None
     ms: float
-    # The tokens of the last prefill turn the runtime counted when the prompt was sent, as the
-    # host's rendering check reads `last_prefill_token_count`; None with `benchmark_error`.
+    # The tokens the runtime prefilled for the prompt when it was sent, as the host's rendering
+    # check reads them: every prefill turn of the prompt's conversation (the runner opens one per
+    # prompt) but the turn a reply's thought channel adds. Qwen3-0.6B on the NPU (LiteRT-LM
+    # 0.21.0) prefilled the prompt, then 4-5 tokens after its thought channel closed, on every
+    # row; the host keeps that turn out by not filtering channel content from the KV cache.
+    # A later turn on a reply with no channel content is counted as the prompt's, so tokens the
+    # runtime adds in a turn of their own still fail the check. None with `benchmark_error`.
     prefill_tokens: int | None
+    # Every prefill turn's count, in order, and the one not counted as the prompt's: the turn
+    # after the reply's thought channel, or None.
+    prefill_turns: tuple[int, ...]
+    after_thought: int | None
     benchmark_error: str | None
     log: str
 
@@ -161,12 +170,21 @@ class PhoneRow:
         bench = row.get("benchmark")
         bench_error = row.get("benchmark_error")
         prefill_tokens = None
+        counts: tuple[int, ...] = ()
+        after_thought = None
         if isinstance(bench, dict):
             turns = bench.get("prefill")
-            last = turns[-1] if isinstance(turns, list) and turns else None
-            tokens = last.get("tokens") if isinstance(last, dict) else None
-            if _int(tokens):
-                prefill_tokens = tokens
+            found: list[Any] = [
+                t.get("tokens") if isinstance(t, dict) else None
+                for t in (turns if isinstance(turns, list) else [])
+            ]
+            if found and all(_int(c) for c in found):
+                counts = tuple(found)
+                if len(counts) > 1 and _thought(reply):
+                    after_thought = counts[-1]
+                    prefill_tokens = sum(counts[:-1])
+                else:
+                    prefill_tokens = sum(counts)
             elif bench_error is None:
                 bench_error = f"the benchmark names no prefill count: {str(bench)[:200]}"
         elif bench_error is None and row.get("conversation_error") is None:
@@ -186,6 +204,8 @@ class PhoneRow:
             send_error=text("send_error"),
             ms=float(ms),
             prefill_tokens=prefill_tokens,
+            prefill_turns=counts,
+            after_thought=after_thought,
             benchmark_error=None if bench_error is None else str(bench_error),
             log=log.get(position, ""),
         )
@@ -424,6 +444,14 @@ def read_generations(
     return report, None
 
 
+def _thought(reply: Mapping[str, Any] | None) -> bool:
+    """Whether a reply carries channel content (a thinking model's thought)."""
+    channels = (reply or {}).get("channels")
+    return isinstance(channels, dict) and any(
+        isinstance(content, str) and content for content in channels.values()
+    )
+
+
 def compose_text(reply: Mapping[str, Any] | None) -> str:
     """A reply message's text as the CPU path composes a stream (`evaluate`'s
     `text_from_conversation`): each channel as `[name] ... [/name]` and a newline, then the
@@ -516,6 +544,7 @@ def _engine(phone: PhoneGeneration, mode: str) -> dict[str, Any]:
         "load_ms": ran.get("load_ms") if isinstance(ran, dict) else None,
         "ms_per_row": _ms_summary(rows),
         "rows_without_benchmark": sum(1 for r in rows if r.benchmark_error is not None),
+        "rows_prefilling_after_the_thought": sum(1 for r in rows if r.after_thought is not None),
         "device": phone.device,
         "npu": (run.report or {}).get("device"),
         "failure": run.failure,

@@ -509,6 +509,26 @@ def test_a_multitask_record_refuses_a_repeated_task_on_read(toolchain, tmp_path,
         EmbeddingRecord.from_dict(data, "record")
 
 
+def test_a_multitask_record_whose_decision_is_refused_says_why(toolchain, tmp_path):
+    split = _split(tmp_path / "split", ids=("a", "b"), train=8)
+    tasks = _tasks_file(
+        tmp_path,
+        [
+            {"name": "task", "data": str(split.train), "decision": str(split.decision)},
+            _companion(tmp_path),
+        ],
+    )
+    result = run_embedding_tune(
+        EmbeddingTuneRequest(output_dir=tmp_path / "tuned", tasks=tasks, vision_tokens=70)
+    )
+    assert result.record is not None
+    data = result.record.as_dict()
+    data["tasks"][0]["decision"]["options"][0]["description"] = "a <img> b"
+    with pytest.raises(ValueError, match="contains '<img>'") as raised:
+        EmbeddingRecord.from_dict(data, "record")
+    assert "digest" not in str(raised.value)
+
+
 @pytest.mark.parametrize("groups", [[], ["later", "earlier"], ["same", "same"], ["ok", 7]])
 def test_a_multitask_record_validates_recorded_training_groups(toolchain, tmp_path, groups):
     split = _split(tmp_path / "split", ids=("a", "b"), train=8)
@@ -968,6 +988,26 @@ def test_the_reader_refuses_a_text_row_itself(split):
     rows[2]["prompt"] = "a road"
     _write(split.heldout, rows)
     with pytest.raises(EmbeddingTuneError, match=r"heldout\.jsonl:3: a text row in the held-out"):
+        read_image_split(split.heldout, _decision(), "held-out")
+
+
+def test_the_reader_refuses_an_image_row_that_also_gives_a_clip(split):
+    from litetune.embedding_tune import read_image_split
+
+    rows = _records(split.heldout)
+    rows[1]["audio"] = "clips/x.wav"
+    _write(split.heldout, rows)
+    with pytest.raises(EmbeddingTuneError, match=r"1 row\(s\) of the held-out split .* 'audio'"):
+        read_image_split(split.heldout, _decision(), "held-out")
+
+
+def test_the_reader_refuses_an_image_row_that_also_gives_a_video(split):
+    from litetune.embedding_tune import read_image_split
+
+    rows = _records(split.heldout)
+    rows[1]["video"] = "video/m.json"
+    _write(split.heldout, rows)
+    with pytest.raises(EmbeddingTuneError, match=r"1 row\(s\) of the held-out split .* 'video'"):
         read_image_split(split.heldout, _decision(), "held-out")
 
 
@@ -2274,3 +2314,67 @@ def test_the_image_script_trains_what_the_recipe_says():
     assert "array = embeds[0].float().cpu().numpy().astype(dtype)" in s
     # The text script is not the image one.
     assert _EMBED_TRAIN_SCRIPT != s
+
+
+# --- the recipe flags (`EmbeddingTuneRequest.overrides`) -----------------------------------------
+
+
+def test_recipe_flags_reach_the_image_spec_and_nothing_else_changes(toolchain, split, tmp_path):
+    result = run_embedding_tune(_request(split, tmp_path, epochs=5, batch_size=4, seed=2))
+    assert result.ok, result.checks.as_dict()
+    (spec,) = toolchain.specs
+    want = {**IMAGE_RECIPE.as_dict(), "epochs": 5, "batch_size": 4, "seed": 2}
+    assert spec["recipe"] == want
+    assert result.record is not None and result.record.recipe == want
+    report = json.loads(write_report(result).read_text())
+    assert report["request"]["recipe"] == want
+
+
+def test_max_seq_length_is_refused_for_an_image_split(toolchain, split, tmp_path):
+    with pytest.raises(EmbeddingTuneError, match="is an image split: --max-seq-length"):
+        run_embedding_tune(_request(split, tmp_path, max_seq_length=256))
+    assert toolchain.specs == []
+
+
+def test_given_epochs_replace_the_three_of_a_multitask_run(toolchain, tmp_path):
+    zones = _split(tmp_path / "zones", ids=("near", "far"), train=8)
+    steer = _split(tmp_path / "steer", ids=("left", "straight"), train=8)
+    tasks = _tasks_file(
+        tmp_path,
+        [
+            {"name": "zones", "data": str(zones.train), "decision": str(zones.decision)},
+            {"name": "steer", "data": str(steer.train), "decision": str(steer.decision)},
+        ],
+    )
+    result = run_embedding_tune(
+        EmbeddingTuneRequest(output_dir=tmp_path / "tuned", tasks=tasks, vision_tokens=70, epochs=4)
+    )
+    assert result.ok, result.checks.as_dict()
+    want = {**IMAGE_RECIPE.as_dict(), "epochs": 4}
+    assert toolchain.specs[0]["recipe"] == want
+    assert result.record is not None and result.record.recipe == want
+    assert result.as_dict()["request"]["recipe"] == want
+
+
+def test_max_seq_length_is_refused_for_a_multitask_run(tmp_path):
+    with pytest.raises(EmbeddingTuneError, match="--max-seq-length"):
+        EmbeddingTuneRequest(
+            output_dir=tmp_path / "tuned", tasks=tmp_path / "t.json", max_seq_length=64
+        )
+
+
+def test_tune_refuses_max_seq_length_on_an_image_split_from_the_command_line(
+    toolchain, split, tmp_path, capsys
+):
+    argv = ["tune", "--model", EMBEDDING_MODEL, "--data", str(split.train), "--decision"]
+    argv += [str(split.decision), "--output-dir", str(tmp_path / "t"), "--vision-tokens", "70"]
+    assert main([*argv, "--max-seq-length", "256"]) == 4
+    assert "is an image split: --max-seq-length" in capsys.readouterr().err
+    assert toolchain.specs == []
+
+
+def test_tune_refuses_max_seq_length_with_tasks_from_the_command_line(tmp_path, capsys):
+    argv = ["tune", "--model", EMBEDDING_MODEL, "--tasks", str(tmp_path / "t.json")]
+    argv += ["--output-dir", str(tmp_path / "o"), "--vision-tokens", "70", "--max-seq-length", "9"]
+    assert main(argv) == 4
+    assert "--max-seq-length sets the text recipe's token limit" in capsys.readouterr().err

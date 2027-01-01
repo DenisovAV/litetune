@@ -109,6 +109,25 @@ bool _holdsNumber(String text, String number) =>
 /// a loss when the converted model scored lower. `null` where the cost has
 /// no single interval to read, or sits on its interval's edge.
 Set<CostVerdict>? verdictsOf(String cost) {
+  // A percentile interval, as the speech-to-text sections print it:
+  // `+0.0757 [+0.0607, +0.0908]`, its two ends not equally far from the cost.
+  final b = RegExp(
+    r'^([+−]?)(\d+\.\d+) \[([+−]?\d+\.\d+), ([+−]?\d+\.\d+)\]$',
+  ).firstMatch(cost.trim());
+  if (b != null) {
+    double signed(String n) =>
+        n.startsWith('−') ? -double.parse(n.substring(1)) : double.parse(n);
+    final value = signed('${b.group(1)}${b.group(2)}');
+    final low = signed(b.group(3)!), high = signed(b.group(4)!);
+    if (value == 0 && low == 0 && high == 0) {
+      return {CostVerdict.same, CostVerdict.noise};
+    }
+    // An end on zero is the section's call either way.
+    if (low == 0 || high == 0) return null;
+    if (low > 0) return {CostVerdict.loss};
+    if (high < 0) return {CostVerdict.gain};
+    return {CostVerdict.noise};
+  }
   final m = RegExp(
     r'^([+−]?)(\d+\.\d+)(?: ±(\d+\.\d+))?$',
   ).firstMatch(cost.trim());
@@ -263,8 +282,9 @@ void main() {
           expect(read, run.revision ?? 'main');
         });
 
-        test('takes no video: no badge says it does', () {
+        test('says video only where its badge does', () {
           // The name `SmolVLM2-500M-Video` is a name.
+          if (run.inputs.contains(ModelInput.video)) return;
           expect(
             intro.about,
             isNot(
@@ -541,7 +561,13 @@ void main() {
       }
 
       test('the headline is a row\'s cost, with an interval', () {
-        expect(intro.headline, contains('±'));
+        expect(
+          intro.headline,
+          anyOf(
+            contains('±'),
+            matches(RegExp(r'\[[+−]?\d+\.\d+, [+−]?\d+\.\d+\]')),
+          ),
+        );
         final allowed = [
           for (final task in intro.tasks)
             for (final row in task.rows) source(row.source),

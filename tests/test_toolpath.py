@@ -1187,6 +1187,28 @@ def test_an_integer_the_runtime_returns_as_an_integer_scores_as_that_integer(tmp
     assert modes["unconstrained"]["score"]["exact_match"]["value"] == pytest.approx(1.0)
 
 
+def test_a_list_the_runtime_returns_as_its_string_is_another_answer(tmp_path):
+    """The tool path reads arrays, so a list argument handed back as the string `str()` or
+    `json.dumps` writes for it is a different value than the list (#241)."""
+    rows_ = [
+        {"prompt": f"wake me at {h}", "target": {"name": "set_alarms", "args": {"hours": [h, 9]}}}
+        for h in range(8)
+    ]
+    as_text = [
+        _row(h, calls=[{"name": "set_alarms", "arguments": {"hours": f"[{h}, 9]"}}])
+        for h in range(8)
+    ]
+    as_list = [
+        _row(h, calls=[{"name": "set_alarms", "arguments": {"hours": [h, 9]}}]) for h in range(8)
+    ]
+
+    result = _verify(tmp_path, rows_, {"constrained": as_list, "unconstrained": as_text})
+
+    modes = result.manifest["tool_path"]["modes"]
+    assert modes["constrained"]["score"]["exact_match"]["value"] == pytest.approx(1.0)
+    assert modes["unconstrained"]["score"]["exact_match"]["value"] == pytest.approx(0.0)
+
+
 def test_both_decoding_modes_are_reported(tmp_path):
     rows_ = labelled_rows(8)
     result = _verify(

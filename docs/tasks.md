@@ -5,8 +5,9 @@ model that picks one of a fixed list of options — as its own `.litertlm`, abst
 included, or on an embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, where abstaining is the app's
 calibration and `verify` reports it ungated. Text, structured output and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
-shared base](formats.md#lora-files-on-one-base). The last section is not a language model:
-[robot actions](#robot-actions-a-vla-policy), a SmolVLA or GR00T N1.7 policy that turns camera
+shared base](formats.md#lora-files-on-one-base). The last two sections are not chat models:
+[speech to text](#speech-to-text-a-whisper), a Whisper that writes down what a clip says, and
+[robot actions](#robot-actions-a-vla-policy), a SmolVLA, GR00T N1.7 or π0.5 policy that turns camera
 images, the robot's state and an instruction into actions.
 
 ## How to tune: full, LoRA, QLoRA or a LoRA file
@@ -18,24 +19,29 @@ train, and `--delivery` says what ships.
 |---|---|---|---|
 | Full fine-tune, the default | none, or `--method full` | every weight, at a learning rate of 1e-5 | the tuned checkpoint, which `convert` turns into a whole model |
 | LoRA | `--method lora` | an adapter on the frozen base (rank 16, α 32, dropout 0.05, learning rate 2e-4) | the adapter merged into the base: a checkpoint like a full fine-tune's |
-| LoRA on a 4-bit base (QLoRA) | `--method lora` on CUDA; `--quantized-base auto`, the default, or `nf4` | the same adapter, its frozen base held in 4 bits (NF4) | the merged checkpoint, in bfloat16 |
+| LoRA on a 4-bit base (QLoRA) | `--method lora` on CUDA or a Mac's GPU; `--quantized-base auto`, the default, or `nf4` | the same adapter, its frozen base held in 4 bits (NF4) | the merged checkpoint, in bfloat16 |
 | LoRA file | `--method lora --delivery adapter` | a LoRA adapter on the projections the base has slots for | the adapter alone, which `convert litertlm --for-base` writes as a LoRA file (`.lora.tflite`) for one shared base |
 
 - **Full** refuses the flags that shape an adapter: `--lora-rank`, `--lora-alpha`,
   `--lora-dropout`, `--adapter-targets` and `--quantized-base`. It takes text rows
   only: rows with images or audio train with `--method lora`, merged, and `tune`
   refuses them under `--method full`.
-- **QLoRA** is chosen for you on CUDA: with `auto`, `tune` holds the base in 4 bits
-  only when its bfloat16 weights do not fit the GPU, because where both fit 4 bits
-  scored lower. `nf4` asks for 4 bits on a base that fits, and `none` rules them out.
-  It takes text rows and the merged delivery only. The conditions are under
+- **QLoRA** is chosen for you on CUDA and on a Mac's GPU: with `auto`, `tune` holds the
+  base in 4 bits only when its bfloat16 weights do not fit the GPU (on a Mac, the working
+  set Metal recommends), because where both fit 4 bits scored lower. `nf4` asks for 4 bits
+  on a base that fits, and `none` rules them out. It takes text rows,
+  rows with a picture on CUDA only, not rows with an audio clip, and the merged delivery
+  only. The conditions are under
   [A base too large for the GPU](reference.md#a-base-too-large-for-the-gpu-4-bits-qlora).
 - **A LoRA file** needs `--method lora` and a base exported with
   `convert litertlm --lora-slots`. Which families take one, with which projections,
   and which tasks: [LoRA files on one base](formats.md#lora-files-on-one-base).
 
-An embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, trains with a fixed recipe of its
-own and refuses `--method`
+An embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, is a full fine-tune with a measured
+recipe of its own (2 epochs, learning rate 2e-5, batch 8, at most 128 tokens, seed 0; on an image
+split batch 16, and 3 epochs with `--tasks`). `--epochs` (whole epochs), `--learning-rate`,
+`--batch-size`, `--seed` and, on a text split, `--max-seq-length` set those values; it refuses
+`--method`
 ([Decisions on an embedding model](#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 A robot policy trains through LeRobot: full, the default, or `--method lora`, merged
 ([Robot actions](#robot-actions-a-vla-policy)).
@@ -69,8 +75,8 @@ well have a field called `name`. Every row gives the same schema: a split is one
 contract, and `prepare` refuses rows that give two. The prompt is yours, as
 for any text task: litetune does not put the schema into it.
 
-- **`prepare`** takes the keywords of a design flutter_edge_ai proposes for
-  structured output (not implemented): `type`, `properties`, `required`,
+- **`prepare`** takes the keywords of flutter_edge_ai's
+  `ResponseFormat.jsonSchema`: `type`, `properties`, `required`,
   `additionalProperties: false`, `items`, `enum`, `const`,
   `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
   annotations `title`, `description` and `examples`, and, litetune's own
@@ -94,6 +100,12 @@ for any text task: litetune does not put the schema into it.
   195 ([#236](https://github.com/DenisovAV/litetune/pull/236)). `tune` records the
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
   give another schema.
+  `ResponseFormat.jsonSchema` takes them in a narrower form:
+  one name as a `type`, given at the root, up to 32 nested subschemas, and integers below
+  2^53. Where litetune can spell a row's schema that way, `bundle` writes it beside the schema
+  (`app_schema`, below). For any other, such as one with the `type` list `["string", "null"]`
+  or a root with no `type`, `prepare` and `tune` say before training which key it is, where,
+  and what the package takes there, and train on the schema as it is.
 - **`verify`** scores the rows with `json-schema`, chosen by the rows; a text
   `--scorer` is refused for them. An answer is the generation with its turn markers off, and it has
   to be one JSON value: a code fence or a sentence around it is not one.
@@ -138,7 +150,12 @@ for any text task: litetune does not put the schema into it.
   and the manifest records the constrained run as not applicable, with why.
 - **`bundle`** and `bundle --lora-file` write the schema, its digest, the scorer
   and what the constrained run measured into `structured_output` in the
-  contract (or the LoRA file's `generation`), and refuse `--declarations`.
+  contract (or the LoRA file's `generation`), and refuse `--declarations`. `schema` is the
+  text the model was trained and measured with. Where flutter_edge_ai's
+  `ResponseFormat.jsonSchema` takes it in another form, without `$schema` and `$comment` for
+  one, the contract and the LoRA file have that form too, as `app_schema`: pass it there.
+  A LoRA file's metadata holds 1 MiB. Where a second copy of a long schema does not fit, the
+  file carries `schema` alone, and the report of `bundle --lora-file` says so.
 
 ## Tool calling through the runtime
 
@@ -418,12 +435,13 @@ passes the declarations to onnxruntime-genai and reads the calls out of the repl
 
 A decision model answers a question about a text with one of a fixed list of
 options: which emotion, which support issue, yes or no. It is an ordinary
-`.litertlm`, made for flutter_edge_ai's `InferenceModel.createDecider`, which
-is to score every option's log-probability through the runtime instead of
-letting the model generate (a proposal; see below). litetune trains it,
-measures it the way `createDecider` is to use it, and writes the question, the
-options and the calibration into the `.litertlm` itself. Nothing ships beside
-it.
+`.litertlm`. litetune trains it, measures it by scoring every option's
+log-probability through the runtime, and writes the question, the options, the
+calibration and how the options were scored into the `.litertlm` itself. Nothing
+ships beside it. An app makes its decider from a file scored by `rewind` with
+flutter_edge_ai's `InferenceModel.createDecider` (2.9.6, experimental), which scores
+the options the same way. With a `fresh_engine` file, such as Qwen 3.5's or LFM2's, it
+runs the call `bundle` prints, and the model writes the option's id.
 
 Rows carry the text and the option it should get; `questions.json` names the
 question and the options, in the order the prompt lists them:
@@ -476,8 +494,13 @@ What each stage does differently for a decision:
   calibration rows, too few in scope to certify a threshold (the message names
   the `--calibration-size` that can, or says to add rows where none can).
   The prompt is pinned by golden strings that litetune's renderer tests against
-  and that flutter_edge_ai's proposed renderer is to test against too
-  (`tests/fixtures/decision-contract-v1.json`).
+  (`tests/fixtures/decision-contract-v1.json`). The control text a state, the
+  question or an option may not hold is listed, in order, in
+  `tests/fixtures/decision-control-text-v1.json`. `prepare`, `tune`, `verify`,
+  `convert` and `bundle` each refuse a decision that holds one, and a state that
+  holds one among the rows that stage reads: `tune` and `verify` read the
+  split's rows, and `convert` the rows it compares or calibrates on. Rewrite
+  that state, question or option, then `prepare` and `tune` again.
 - **tune** checks every row against `decision.json` and records the decision
   beside the checkpoint, where the later stages read it.
 - **convert litertlm** names `--prefill_lengths=128`, the exporter's own default, so a
@@ -543,19 +566,38 @@ What each stage does differently for a decision:
   section, and one whose error-budget threshold was not certified, or was
   verified before thresholds were certified, has none it may ship: bundle
   refuses both whatever their status, bundling nothing (exit 4). With the
-  section, it prints the call:
+  section, `bundle` prints the call for the file. For one scored by `rewind`, as
+  Gemma 3's is, the app makes its decider from it:
 
   ```dart
+  // ignore_for_file: experimental_member_use
   final decider = await model.createDecider(
-    options: [DeciderOption('sadness'), DeciderOption('joy'), DeciderOption('anger')],
+    question: 'Which emotion does the text express?',
+    options: [
+      DeciderOption('sadness'),
+      DeciderOption('joy'),
+      DeciderOption('anger', description: 'cross or annoyed'),
+    ],
+    calibration: const InferenceDeciderCalibration.fromModel(),
   );
+  final answer = await decider.choose(
+    DeciderInput(EmbeddingInput.text('i finally got the job and cannot stop smiling')),
+  );
+  print(answer.choice);
   ```
 
-The app passes every trained option, in any order, and never the
-`none_option`: the prompt lists them in the trained order, and the question,
-the `none_option` and the calibration come from the section.
-flutter_edge_ai's `createDecider` for a `.litertlm` is a proposal at the time
-of writing; until it ships, that call throws `DeciderUnsupportedException`.
+The app passes the trained question and every trained option with its
+description, in any order; the prompt lists them in the trained order. The
+temperature, the threshold and the `none_option` come from the section, through
+`InferenceDeciderCalibration.fromModel()`, so the `none_option` may be left out.
+`createDecider` for a `.litertlm` is experimental in flutter_edge_ai 2.9.6: with
+`flutter_edge_ai_litertlm` it scores natively, on the CPU and the GPU, a file whose
+section's `method` is `rewind`
+([Decision models and prompt modes](apps.md#decision-models-and-prompt-modes)). Load the
+model with `PreferredBackend.cpu` for the calibration as it was fitted. For a
+`fresh_engine` file, use the call `bundle` prints: it sends the same prompt and the model
+writes the option's id. That reply carries no probability, so the abstain threshold is not
+applied.
 
 What has and has not been measured:
 
@@ -724,12 +766,103 @@ What has and has not been measured
   the candidate; the previous litetune, embedding one after the other on the
   same machine, took 76 and 62.
 
+## Speech to text: a Whisper
+
+A speech-to-text model writes down what a clip says. litetune takes OpenAI's Whisper tiny, base
+and small (`openai/whisper-tiny`, `openai/whisper-base`, `openai/whisper-small`, each at a
+pinned commit) through the same four commands, with no flag of its own: each stage recognises a
+Whisper, or a split of speech rows, by what it is given. It tunes and measures with the decoding
+[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech)'s Whisper profile uses: a 30-second window, at most 128
+tokens, greedy, the transcript's language named in the prompt.
+
+```bash
+# 1. Split speech rows: {"audio": "clip.wav", "completion": "what it says", "language": "sw"}.
+#    Every clip is a 16 kHz mono 16-bit PCM WAV of at most 30 s; "language" is optional and
+#    "group" keeps rows of one recording or speaker on one side.
+litetune prepare --data rows.jsonl --base-model openai/whisper-tiny --output-dir split
+
+# 2. Fine-tune: LoRA on the encoder and the decoder, merged into a plain Whisper checkpoint.
+#    Chooses CUDA, then MPS on a Mac, then the CPU.
+litetune tune --model openai/whisper-tiny --data split/split.json --output-dir tuned
+
+# 3. Convert: the .litertlm the app is given (a LiteRT graph with encode and decode, and the
+#    tokenizer) at fp32, fp16, int8 and int4, int4 trained on the split's training clips on a
+#    CUDA GPU or a Mac's GPU when there is one (LITETUNE_DEVICE=cpu: the CPU),
+#    or with `convert onnx` onnxruntime-genai folders for the CPU, CUDA and WebGPU.
+litetune convert litertlm --model tuned --output-dir conv
+#    or ONNX:  litetune convert onnx --model tuned --output-dir onnx
+
+# 4. Compare the file with the tuned checkpoint: word error rate on the held-out clips.
+litetune verify --model conv/int8 --reference tuned --data split/split.json
+#    an ONNX folder the same way:  litetune verify --model onnx/cpu-int8 --reference tuned \
+#                                  --data split/split.json
+```
+
+Before you start:
+
+- **The clips.** `prepare` copies each clip into the split and refuses, naming the row, a file
+  that is not a 16 kHz mono 16-bit PCM WAV, one shorter than 161 samples or longer than 30 s, and
+  a row with a `"prompt"` (Whisper takes none). Convert other audio with ffmpeg first:
+  `ffmpeg -i in.mp3 -ar 16000 -ac 1 -c:a pcm_s16le out.wav`.
+- **The transcripts.** The app decodes at most 128 tokens, the four prompt tokens and the end
+  token included. `tune` counts each training transcript with the checkpoint's tokenizer and
+  refuses the run, naming every row that does not fit; shorten or split those clips.
+- **The language.** A row's `"language"` is a Whisper language code. Rows without one are
+  trained with the language the base checkpoint detects on them (the most common answer). The
+  tuned checkpoint's language, recorded in `tuned/litetune.json`, is the most common one over
+  all training rows; `verify` decodes every held-out row with it, a row in another language
+  too, as an app given the checkpoint would. A checkpoint `tune` did not make (the Hub's own
+  `openai/whisper-*`, with no `litetune.json`) is decoded in each row's own language, a row
+  without one in English, litetune's default.
+- **What `tune` does by default.** LoRA rank 32, alpha 64, dropout 0.05, on every attention and
+  MLP projection of the encoder and the decoder, learning rate 1e-3, batch 16, 5 epochs, seed 0;
+  `--method full` trains every weight at 1e-5. `--lora-rank`, `--lora-alpha`, `--lora-dropout`,
+  `--learning-rate`, `--batch-size`, `--epochs` and `--seed` set those values. The loss is taken on the transcript and the end token, the
+  prompt being what the app writes. `--batch-size` lowers the memory a run needs, and so does
+  `--micro-batch-size`, which keeps the batch: each pass of that many clips counts by its share of
+  the batch's transcript tokens, so a step's gradient is the whole batch's. `--dtype float32` is
+  the dtype it trains in; `--max-seq-length` is refused, because the 128 tokens the app decodes
+  bound a transcript.
+- **What `tune` writes.** `tuned/model/` is a plain Hugging Face Whisper checkpoint (weights,
+  config, tokenizer, feature extractor), read back and compared tensor by tensor before it is
+  moved into place; `tuned/litetune.json` records the run and `tuned/tune.json` is the report.
+  `convert` and `verify` take `tuned` itself.
+
+`convert litertlm` writes one folder per precision, `conv/<precision>/`, each a `model.litertlm`
+(the graph, its speech-to-text metadata and the tokenizer) beside the checkpoint's tokenizer and
+processor files, what the app is given
+([A Whisper](formats.md#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx)). `convert tflite` writes
+the same folders with the graph alone, a bare `model.tflite`, for an app that loads it with
+LiteRT's CompiledModel. `convert onnx` writes `onnx/<provider>-<precision>/` for `cpu`, `cuda`
+and `webgpu`.
+
+`verify` decodes the held-out clips on both sides with the app's policy and scores corpus word
+error rate (WER) after one language-neutral normalisation (NFKC, case folded, punctuation and
+symbols replaced with spaces), character error rate beside it. The conversion cost is the file's WER minus
+the tuned checkpoint's, with a 95 % interval over clips, and a cost whose interval lies above
+zero is printed under the status. `--with-base` also decodes the checkpoint `tune` started from,
+so the report says what tuning gained. A LiteRT file runs on `--backend cpu` or `gpu` with no
+CPU fallback; an ONNX folder runs on the provider it was built for.
+
+What was measured, on FLEURS Swahili with litetune 0.13.3's files (each LiteRT graph a bare
+`model.tflite`, fp16 with an int8 embedding table, int4 by GPTQ): tuning took word error rate on
+485 held-out clips from 1.0973 to 0.3720 (tiny), 1.1454 to 0.3099 (base) and 0.8066 to 0.2298
+(small). The fp32 LiteRT files wrote the tuned checkpoint's tokens on every clip; no fp16 or int8
+file lost more word error rate than noise on the CPU except base's LiteRT fp16 file, +0.0021;
+the GPTQ int4 files lost more than noise on the CPU and on CUDA
+([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fleurs-swahili)). Untuned, on
+FLEURS in eight languages, no fp32, fp16 or int8 `.litertlm` or ONNX CPU folder lost more than
+noise over the eight together
+([MEASUREMENTS.md](../MEASUREMENTS.md#whisper-tiny-base-and-small-on-fleurs-in-eight-languages)).
+Its conditions are under [Whisper](limitations.md#whisper).
+
 ## Robot actions: a VLA policy
 
 A vision-language-action policy turns camera images, the robot's state and a language
 instruction into a chunk of actions. litetune takes LeRobot's SmolVLA (`lerobot/smolvla_base`,
-or a policy fine-tuned from it such as `lerobot/smolvla_libero`) and LeRobot's GR00T N1.7
-(a local policy directory such as `nvidia/gr00t17-lerobot-libero_spatial-640`) through the same
+or a policy fine-tuned from it such as `lerobot/smolvla_libero`), LeRobot's GR00T N1.7
+(a local policy directory such as `nvidia/gr00t17-lerobot-libero_spatial-640`) and LeRobot's π0.5
+(a local policy directory such as `lerobot/pi05_libero_finetuned_v044`) through the same
 four commands, with no flag of its own: each stage recognises a VLA input, and which policy it
 is, by what it is given.
 
@@ -746,14 +879,15 @@ litetune tune --model lerobot/smolvla_base --data split/split.json --output-dir 
 
 # 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4), or with `convert onnx` one
 #    ONNX graph per recipe. SmolVLA's int4 is computed on frames of the training episodes: tuned
-#    on a GPU where there is one, with some layers at int8 where there is not. With
+#    on a GPU where there is one, and every linear layer is four bits either way. With
 #    `--npu QCS8275`, a SmolVLA policy is compiled in float16 for that robot board's
 #    NPU.
 litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe int8
 #    or ONNX:  litetune convert onnx --model tuned --output-dir onnx --recipe fp32 --recipe int8
 
 # 4. Compare with the float policy: actions offline on held-out episodes, then task
-#    success in LIBERO's simulator, paired episode by episode (Linux x86-64 only).
+#    success in LIBERO's simulator, paired episode by episode (Linux x86-64; on a Mac with
+#    Docker, a smoke run of one episode per suite and side in a container).
 litetune verify --model conv/int8 --reference tuned --data split/split.json
 #    an ONNX folder the same way:  litetune verify --model onnx/int8 --reference tuned \
 #                                  --data split/split.json
@@ -787,9 +921,18 @@ Before you start:
   and LeRobot trains from that snapshot's folder; `litetune.json` records the Hub id as
   `base_model`, the snapshot's commit as `base_revision` and where it came from as
   `base_revision_source`. The dataset is fetched as on any run.
-- **How long `tune` runs.** By default 20,000 steps at batch 64; `--epochs` sets the steps
-  instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
+- **How long `tune` runs.** A SmolVLA policy by default for 20,000 steps at batch 64;
+  `--epochs` sets the steps instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
   seconds (24 h) by default. It chooses CUDA, then MPS, then the CPU.
+- **The recipe flags.** `--learning-rate`, `--batch-size`, `--seed`, and with `--method lora`
+  `--lora-rank` and `--lora-alpha`, set LeRobot's values. `--micro-batch-size`, a divisor of the
+  batch, splits it: LeRobot accumulates the gradient over batch ÷ micro-batch passes, and litetune
+  counts LeRobot's steps, its warmup and its decay in micro-batches, so each update sees a batch
+  of frames on the same schedule. `--dtype float32` or `--dtype bfloat16` sets a GR00T or
+  π0.5 policy's dtype; SmolVLA's modeling reads none. `--max-seq-length` and `--lora-dropout` are
+  refused with the reason: LeRobot 0.7.1 trains SmolVLA and π0.5 at the tokenizer width saved
+  with the base and GR00T has no token limit, and its LoRA settings have no dropout. A LoRA run
+  in bfloat16 is merged in float32.
 - **What `tune` writes.** `tuned/policy/` is a plain LeRobot policy directory (`config.json`,
   `model.safetensors` and the pre- and post-processor files), loaded back with
   `SmolVLAPolicy.from_pretrained` before `tune` finishes; `tuned/litetune.json` records the run
@@ -815,8 +958,9 @@ each episode's noise drawn from a generator seeded by its suite, task and seed, 
 sides — and pairs the episodes. The task-success difference is the conversion cost
 `--max-conversion-cost` gates, and a resolved cost is printed under the status
 ([What verify checks](verify.md#what-verify-checks-and-what-litetune-checks-for-you)). Where the
-closed loop cannot run (not Linux x86-64, or a dataset that is not LIBERO) the run ends
-`unmeasured`, never `passed`, and exits 3. On your own LeRobot dataset that is always the
+closed loop cannot run (not Linux x86-64, or a dataset that is not LIBERO), and where it runs as
+the smoke run in a container on a Mac, the run ends `unmeasured`, never `passed`, and exits 3
+(`failed_harness` with `--max-conversion-cost`). On your own LeRobot dataset that is always the
 outcome: the offline |Δ| is the result, and it has no threshold.
 
 The float side of the closed loop is the slow half, and it is the same for every recipe: litetune
@@ -837,3 +981,16 @@ use and the reference key records. What was measured, on
 `nvidia/gr00t17-lerobot-libero_spatial-640`:
 [A robot policy: GR00T N1.7 in LIBERO](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero);
 its conditions are under [GR00T N1.7](limitations.md#gr00t-n17).
+
+A π0.5 policy goes the GR00T way: `convert litertlm` writes four graphs per recipe (`embed`,
+`vision`, `prefix`, `head`) and `convert onnx` four (`embed`, `vision`, `prefix`, `step`), and
+`verify` chains them in place of the policy's `sample_actions`, both sides loading the policy
+from its own weights in float32. The closed loop asks for 10 of each chunk's 50 actions, as
+LeRobot's LIBERO evaluation of π0.5 does. `tune` uses LeRobot's π0.5 LIBERO recipe (batch 64,
+30,000 steps) with PI05Config's schedule (learning rate 2.5e-5 after 1,000 warmup steps,
+decaying to 2.5e-6 over the whole run rather than over the checkpoint's own decay steps), with LoRA on LeRobot's own targets for π0.5:
+the action expert's query and value projections and the action and time projections, rank 16.
+The policy's tokenizer, `google/paligemma-3b-pt-224`, is gated on the Hub. What was measured,
+on `lerobot/pi05_libero_finetuned_v044`:
+[A robot policy: π0.5 in LIBERO](../MEASUREMENTS.md#a-robot-policy-π05-in-libero); its conditions
+are under [π0.5](limitations.md#π05).

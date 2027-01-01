@@ -2,7 +2,7 @@
 /// the only one that renders anything: `jaspr build` runs this once and writes
 /// one HTML file per route -- `build/jaspr/index.html`,
 /// `build/jaspr/models/index.html`, `build/jaspr/models/embeddings/index.html`,
-/// one `build/jaspr/models/[embeddings/|robots/]<slug>/index.html` per card,
+/// one `build/jaspr/models/[embeddings/|robots/|speech/]<slug>/index.html` per card,
 /// `build/jaspr/changelog/index.html` and
 /// `build/jaspr/measurements/index.html`, `build/jaspr/docs/index.html`,
 /// `build/jaspr/docs/quickstart/index.html` (README.md's quickstart),
@@ -196,6 +196,7 @@ void main() {
           kEmbeddingsDescription,
         ),
         _modelsRoute(ModelsTab.robots, kRobotsTitle, kRobotsDescription),
+        _modelsRoute(ModelsTab.speech, kSpeechTitle, kSpeechDescription),
         for (final entry in kModelPages) _modelRoute(entry),
         Route(
           path: '/changelog',

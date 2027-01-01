@@ -39,16 +39,18 @@ import logging
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, Literal
 
-from litetune import envs, jsonfile, owned, structured, wheels
+from litetune import envs, jsonfile, llm_video, owned, structured, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_section import (
+    METHOD_FRESH_ENGINE,
     SECTION_NAME,
     dart_call,
     payload_bytes,
@@ -215,6 +217,10 @@ class Contract:
     # whether a constrained reply was measured. `None` for every other model,
     # whose contract keeps the keys it always had.
     structured_output: Mapping[str, Any] | None = None
+    # How a model trained on video is sent one (`video_section`): its recipe, the text between
+    # the frames and what the runtime needs. `None` for every other model, whose contract
+    # keeps the keys it always had.
+    video: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.prompt_mode is None:
@@ -261,6 +267,16 @@ class Contract:
                     f"contract.structured_output: the schema hashes to {digest}, and the "
                     f"contract records {section.get('schema_sha256')}"
                 )
+            # Compared as text: the order of `properties` is the order of the answer.
+            form = structured.with_app_schema({"schema": schema})
+            if "app_schema" in section and (
+                "app_schema" not in form
+                or json.dumps(section["app_schema"]) != json.dumps(form["app_schema"])
+            ):
+                raise ContractError(
+                    "contract.structured_output: app_schema is not the form of the schema beside "
+                    "it that flutter_edge_ai's ResponseFormat.jsonSchema takes"
+                )
         object.__setattr__(self, "established_against", dict(self.established_against))
         object.__setattr__(self, "stop_tokens", tuple(self.stop_tokens))
         object.__setattr__(self, "notes", tuple(self.notes))
@@ -286,11 +302,17 @@ class Contract:
                 "must not apply a template of its own (litert-lm: --no-template)"
             )
         if self.decision is not None:
-            return (
-                "the serving runtime applies its own chat template to the one user turn the "
-                "decider renders from the decision section (the input, the question and one "
-                "option per line), then scores each option; no tools are declared"
+            turn = (
+                "the serving runtime applies its own chat template to one user turn: the input, "
+                "then the decision section's question and one option per line"
             )
+            payload = self.decision.get("payload") or {}
+            if payload.get("method") == METHOD_FRESH_ENGINE:
+                return (
+                    f"{turn}; the model answers with the option's id, generated as the contract's "
+                    "decision.dart does, and no tools are declared"
+                )
+            return f"{turn}; the decider scores each option, and no tools are declared"
         if self.structured_output is not None:
             return (
                 "the serving runtime applies its own chat template to the conversation; no tools "
@@ -340,6 +362,7 @@ class Contract:
                 if self.structured_output is not None
                 else {}
             ),
+            **({"video": dict(self.video)} if self.video is not None else {}),
         }
 
     @classmethod
@@ -373,9 +396,242 @@ class Contract:
                 WireConvention(data["wire_convention"]) if data.get("wire_convention") else None
             ),
             notes=data.get("notes") or (),
-            decision=data.get("decision"),
+            decision=_with_decision_calls(data.get("decision")),
             structured_output=data.get("structured_output"),
+            video=data.get("video"),
         )
+
+
+def _decision_calls(payload: Mapping[str, Any]) -> dict[str, str]:
+    """The Dart an app runs the decision with, by its keys in the contract.
+
+    `create_decider` is the key litetune 0.13.3 wrote, for every decision. It stays
+    where the call is `createDecider`, for a reader of that contract.
+    """
+    call = dart_call(dict(payload))
+    if payload.get("method") == METHOD_FRESH_ENGINE:
+        return {"dart": call}
+    return {"dart": call, "create_decider": call}
+
+
+def _with_decision_calls(decision: Any) -> Any:
+    """A contract's decision, its calls written from the payload where it records no `dart`.
+
+    litetune 0.13.3 wrote `create_decider` alone, without the question, and wrote it
+    for a `fresh_engine` decision too.
+    """
+    if not isinstance(decision, Mapping) or "create_decider" not in decision or "dart" in decision:
+        return decision
+    kept = {key: value for key, value in decision.items() if key != "create_decider"}
+    try:
+        return {**kept, **_decision_calls(kept["payload"])}
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ContractError(
+            f"contract.decision.payload is not a decision litetune wrote: {exc!r}"
+        ) from exc
+
+
+# -- a model trained on video -----------------------------------------------------------------
+
+# What the bundled model is, for what its runtime needs of a video: a `.litertlm` for LiteRT-LM,
+# an ONNX folder for onnxruntime-genai, or neither (a checkpoint).
+VideoRuntime = Literal["litertlm", "onnx"]
+
+# A frame is a picture to every runtime litetune converts for: the turn the model was trained
+# on (`llm_video.VIDEO_TURN_SOURCE`'s `video_turn`) is the recipe's text parts with one image
+# part a frame between them, then the question.
+VIDEO_FRAMES_AS: Final = (
+    "each frame is one image part of the user turn, its picture's bytes as any picture this "
+    "model takes, in the order the frames were sampled, with the recipe's text parts between "
+    "them (parts) and the question after them (order)"
+)
+
+# LiteRT-LM 0.21.0 refuses a `{"type": "video"}` content item for every processor that is not
+# given a video expander (`multimodal_processor_helper.cc:219-224`); only its Qwen4 processor
+# is, and the `fast_vlm` processor of SmolVLM2's bundles is not
+# (`fastvlm_data_processor.cc:46-72`).
+VIDEO_LITERTLM: Final = (
+    "the bundle's LiteRT-LM processor ({processor}) has no video type: litert-lm 0.21.0 refuses a "
+    '{{"type": "video"}} content item for it ("Video input is not supported by this model.", '
+    "multimodal_processor_helper.cc:219-224), so a video is sent as its frames, as image parts"
+)
+
+# `engine_settings.cc` at v0.21.0: a `max_num_tokens` the caller passes is the session's on
+# every backend, the bundle's metadata read only when it passes none (:477). With none, a build
+# outside Apple platforms takes the metadata on the GPU only up to 4096 (`#if
+# !defined(__APPLE__)`) and above it sizes the session from the prompt the engine is given as a
+# hint (:459-470), 4096 when it is given none (:477-495). A video of the recipe's most frames is
+# more than 4096 tokens (`models._SMOLVLM2_CACHE_REASON`).
+VIDEO_MAX_NUM_TOKENS: Final = (
+    "an application that passes max_num_tokens to litert-lm 0.21.0 must pass at least {tokens}: "
+    "the value it passes is the session's on every backend, in place of the bundle's {tokens} "
+    "(engine_settings.cc:477). One that passes none gets the bundle's {tokens}, except on the "
+    "GPU outside Apple platforms, where the runtime takes it only up to 4096 and otherwise sizes "
+    "the session from the prompt it was given when the engine was created, 4096 for none "
+    "(engine_settings.cc:477-495), so there it must pass {tokens}. Fewer is too few for a video "
+    "of the recipe's {frames} frames"
+)
+
+VIDEO_ONNX: Final = (
+    "onnxruntime-genai is given the turn rendered by the folder's template, one image "
+    "placeholder a frame, and the frames as that prompt's images in order (og.Images.open), "
+    "all through vision.onnx in one run of at most {bound} pictures, the bound the folder's "
+    "convert.json records"
+)
+
+# What reading a bundle's LlmMetadata is given: a choice, for a read of the file's header and
+# one section, and the environment's provisioning is outside it.
+MAX_NUM_TOKENS_TIMEOUT_S: Final = 600
+
+
+class VideoArtifactError(ContractError):
+    """The bundled model does not hold what its video record says it was built for."""
+
+
+def video_runtime(model: Path | None) -> VideoRuntime | None:
+    """What `model` is, for what its runtime needs of a video: a `.litertlm`, an ONNX folder,
+    or neither."""
+    from litetune.onnx_convert import is_onnx_folder
+
+    if model is None:
+        return None
+    if model.suffix == ".litertlm":
+        return "litertlm"
+    return "onnx" if is_onnx_folder(model) else None
+
+
+def bundle_max_num_tokens(
+    artifact: Path, env: envs.StageEnv = envs.RUNTIME, auto_provision: bool = True
+) -> int | None:
+    """The `max_num_tokens` the `.litertlm` at `artifact` declares in its LlmMetadata, read in
+    `env` by verify's own reading (`evaluate.BUNDLE_MAX_NUM_TOKENS_SOURCE`); None where it
+    declares none. `VideoArtifactError` where it cannot be read."""
+    from litetune.evaluate import BUNDLE_MAX_NUM_TOKENS_SOURCE
+
+    if auto_provision:
+        try:
+            env.provision()
+        except (RuntimeError, OSError) as exc:
+            logger.exception("could not provision environment %r", env.name)
+            raise VideoArtifactError(
+                f"{artifact}: its LlmMetadata could not be read, the {env.name} environment "
+                f"could not be provisioned: {exc}"
+            ) from exc
+    with tempfile.TemporaryDirectory(prefix="litetune-bundle-tokens-") as tmp:
+        script = Path(tmp) / "max_num_tokens.py"
+        answer = Path(tmp) / "max_num_tokens.json"
+        script.write_text(
+            "import json\nimport sys\n"
+            + BUNDLE_MAX_NUM_TOKENS_SOURCE
+            + "\n\nwith open(sys.argv[2], 'w', encoding='utf-8') as out:\n"
+            "    json.dump({'max_num_tokens': bundle_max_num_tokens(sys.argv[1])}, out)\n",
+            encoding="utf-8",
+        )
+        try:
+            proc = env.run(
+                ["python", str(script), str(Path(artifact).absolute()), str(answer)],
+                timeout=MAX_NUM_TOKENS_TIMEOUT_S,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.exception("could not read the LlmMetadata of %s", artifact)
+            raise VideoArtifactError(
+                f"{artifact}: its LlmMetadata could not be read: {type(exc).__name__}: {exc}"
+            ) from exc
+        if proc.returncode != 0 or not answer.is_file():
+            last = next(
+                (ln for ln in reversed((proc.stderr or "").splitlines()) if ln.strip()),
+                "no stderr",
+            )
+            raise VideoArtifactError(
+                f"{artifact}: its LlmMetadata could not be read: the reading exited "
+                f"{proc.returncode}: {envs.redact_text(last)}"
+            )
+        try:
+            read = json.loads(answer.read_text(encoding="utf-8")).get("max_num_tokens")
+        except (OSError, ValueError, AttributeError) as exc:
+            raise VideoArtifactError(
+                f"{artifact}: its LlmMetadata's reading could not be read: {exc}"
+            ) from exc
+    if read is not None and (not isinstance(read, int) or isinstance(read, bool)):
+        raise VideoArtifactError(f"{artifact}: its LlmMetadata's reading gave {read!r}")
+    return read
+
+
+def video_section(
+    record: Any,
+    base_model: str,
+    model: Path | None,
+    read_max_num_tokens: Callable[[Path], int | None] | None = None,
+) -> dict[str, Any] | None:
+    """The contract's `video` block for a model `tune` trained on rows with a video, read from
+    its training record's `video` (`llm_video.RECORD_KEY`), or None where the record has none.
+
+    Held to the video spec of `base_model` as `convert` and `verify` hold it
+    (`llm_video.record_problem`): a record of another recipe, or for a model litetune does not
+    train on video, is a `ContractError`, since an application would be told to sample and
+    render frames this model was not trained on. `model` is the bundled model
+    (`video_runtime`): what LiteRT-LM or onnxruntime-genai needs of a video is said for it, from
+    the artifact itself, and nothing for a checkpoint. A `.litertlm` whose LlmMetadata
+    `max_num_tokens` (`read_max_num_tokens`, `bundle_max_num_tokens` unless given) is not the
+    spec's `cache_length`, and an ONNX folder
+    whose convert.json does not record its vision graph taking the spec's `max_frames` in one
+    run (`onnx_convert.folder_frames_problem`), are a `VideoArtifactError`: the contract would
+    promise a video the artifact cannot hold.
+    """
+    if record is None:
+        return None
+    runtime = video_runtime(model)
+    spec = llm_video.video_spec_named(base_model)
+    if spec is None:
+        raise ContractError(
+            f"the training record says the model was trained on video, and --base-model "
+            f"{base_model} is not {llm_video.video_models()}, the models litetune trains on video"
+        )
+    problem = llm_video.record_problem(record, spec)
+    if problem is not None:
+        raise ContractError(f"the training record's video: {problem}")
+    grammar = llm_video.PARTS_GRAMMAR[spec.recipe]
+    section: dict[str, Any] = {
+        "recipe": spec.recipe,
+        "revision": spec.revision,
+        "sampling": dict(spec.sampling),
+        "max_frames": spec.max_frames,
+        "order": spec.order,
+        "frame_tokens": spec.picture.vision_tokens,
+        "frames_as": "image parts",
+        "frames_as_meaning": VIDEO_FRAMES_AS,
+        "parts": dict(grammar),
+        "trained_frames": dict(record["frames"]),
+    }
+    if runtime == "litertlm" and model is not None:
+        tokens = (read_max_num_tokens or bundle_max_num_tokens)(model)
+        if tokens != spec.cache_length:
+            raise VideoArtifactError(
+                f"{model} holds a session to max_num_tokens {tokens} in its LlmMetadata, where "
+                f"{spec.model}'s video ({spec.recipe}, up to {spec.max_frames} frames) is built "
+                f"for {spec.cache_length}: the contract would promise a video the bundle cannot "
+                "hold. Convert the checkpoint again with this litetune"
+            )
+        section["runtime"] = VIDEO_LITERTLM.format(processor=spec.picture.bundle_model_type)
+        section["context_length"] = tokens
+        section["max_num_tokens"] = VIDEO_MAX_NUM_TOKENS.format(
+            tokens=tokens, frames=spec.max_frames
+        )
+    elif runtime == "onnx" and model is not None:
+        from litetune.onnx_convert import folder_vision_batch, onnx_folder
+
+        folder = onnx_folder(model)
+        if folder is None:
+            raise VideoArtifactError(f"{model} is not an ONNX folder onnxruntime-genai loads")
+        try:
+            bound = folder_vision_batch(folder, spec.max_frames)
+        except ValueError as exc:
+            raise VideoArtifactError(
+                f"{model}: {exc}; the contract would promise a video of {spec.max_frames} "
+                "frames the folder is not shown to take"
+            ) from exc
+        section["runtime"] = VIDEO_ONNX.format(bound=bound)
+    return section
 
 
 # ---------------------------------------------------------------------------
@@ -563,10 +819,9 @@ class BundleResult:
             "checks": self.checks.as_dict(),
             "limitations": list(self.limitations),
             # Only once the section is in the file: a model without it is an
-            # ordinary chat model, which the 2026-10-16 design has createDecider
-            # refuse.
+            # ordinary chat model, which createDecider refuses.
             "use": (
-                {"dart": self.request.contract.decision["create_decider"]}
+                {"dart": self.request.contract.decision["dart"]}
                 if self.request.contract.decision is not None
                 else None
             ),
@@ -1002,7 +1257,7 @@ def _bundle_manifest(request: BundleRequest, result: BundleResult) -> RunManifes
 def _sorted_keys(value: Any) -> Any:
     """`value` with every mapping's keys sorted, as `sort_keys=True` writes it -- but a schema.
 
-    A structured-output schema keeps its key order: its `properties` order is
+    A structured-output schema, and its `app_schema`, keeps its key order: its `properties` order is
     the order the model writes its answer in, and its digest is taken over that
     order (`structured.schema_digest`). Sorted, the shipped schema would hash to
     another digest than the one beside it, and an application handing it to
@@ -1012,7 +1267,7 @@ def _sorted_keys(value: Any) -> Any:
         return {
             str(k): (
                 {
-                    kk: vv if kk == "schema" else _sorted_keys(vv)
+                    kk: vv if kk in ("schema", "app_schema") else _sorted_keys(vv)
                     for kk, vv in sorted(value[k].items())
                 }
                 if k == "structured_output" and isinstance(value[k], Mapping)
@@ -1179,8 +1434,8 @@ def _build(
     # recorded, so the member and the check below name the bytes that ship, in
     # the event stream and in `report.json` alike. Into the copy, never the
     # caller's file: the question, the trained options and the calibration travel
-    # inside the `.litertlm`, where the 2026-10-16 design has flutter_edge_ai's
-    # `createDecider` read them. When verify's status withholds the section, any
+    # inside the `.litertlm`, where flutter_edge_ai's `createDecider` reads
+    # them. When verify's status withholds the section, any
     # section the file already carries is taken out instead.
     section_check: Check | None = None
     withheld: Check | None = None
@@ -1437,9 +1692,9 @@ def _section_target(request: BundleRequest, copied: Path | None) -> Check | None
     if copied.is_dir() or copied.suffix != ".litertlm":
         return Check.failed(
             name,
-            f"{copied.name} is not a .litertlm; the decision section is part of the bundle "
-            "file the 2026-10-16 design has createDecider load, so a decision model is bundled "
-            "as its converted file",
+            f"{copied.name} is not a .litertlm; the decision section is part of the "
+            "file flutter_edge_ai's createDecider loads, so a decision model is bundled as its "
+            "converted file",
         )
     if request.verified_sha256 is None:
         return Check.failed(
@@ -1517,7 +1772,7 @@ def _write_decision_section(request: BundleRequest, copied: Path, events: EventS
         # Of the section's bytes in the file, in the order verify wrote the keys;
         # `payload` above is the same object, written sorted with the contract.
         "section_sha256": hash_bytes(data),
-        "create_decider": dart_call(payload),
+        **_decision_calls(payload),
     }
     report = written.report
     return Check.passed(

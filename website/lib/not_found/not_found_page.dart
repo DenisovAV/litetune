@@ -38,6 +38,7 @@ class NotFoundPage extends StatelessComponent {
     (ModelsTab.llm.path, 'Language models'),
     (ModelsTab.embeddings.path, 'Embedding models'),
     (ModelsTab.robots.path, 'Robot policies'),
+    (ModelsTab.speech.path, 'Speech-to-text models'),
     ('/measurements', 'Measurements'),
     ('/changelog', 'Changelog'),
   ];

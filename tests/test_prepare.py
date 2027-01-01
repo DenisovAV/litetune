@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any
 
 import pytest
 from stage_fakes import spec_mapping
+from test_decisions import ADDED_MARKERS
 
 from litetune.checks import Outcome
 from litetune.decisions import NOUL_IDS
@@ -1644,6 +1646,20 @@ def test_a_decision_row_that_cannot_be_trained_is_refused_by_line(
         prepare(request_for(write_jsonl([*decision_rows(), extra]), questions=questions()))
 
 
+@pytest.mark.parametrize("marker", ADDED_MARKERS)
+def test_each_familys_structural_marker_in_a_decision_is_refused(
+    write_jsonl, request_for, questions, marker
+):
+    extra = {"prompt": f"x {marker} y", "label": "joy"}
+    with pytest.raises(PrepareError, match=rf":13: the prompt contains {re.escape(repr(marker))}"):
+        prepare(request_for(write_jsonl([*decision_rows(), extra]), questions=questions()))
+
+    obj = {"question": "Which emotion?", "options": [{"id": e} for e in EMOTIONS]}
+    obj["options"][1]["description"] = f"happy {marker}"
+    with pytest.raises(PrepareError, match="control token"):
+        prepare(request_for(write_jsonl(decision_rows()), questions=questions(obj)))
+
+
 def test_a_null_label_trains_the_none_option(write_jsonl, request_for, questions):
     path = questions(
         {
@@ -2330,11 +2346,11 @@ def test_a_decision_without_a_none_option_has_no_thin_calibration_limitation(
 
 # Special in Qwen/Qwen3.5-0.8B's tokenizer_config.json at 2fc0636, and in no
 # hand list `decisions.CONTROL_TEXT` holds.
-QWEN35_VISION = ("<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>")
+QWEN35_AUDIO = ("<|audio_start|>", "<|audio_end|>", "<|audio_pad|>", "<tts_pad>")
 
 
-def _vision_counter(**kwargs) -> FakeTokenCounter:
-    return FakeTokenCounter(specials=(*FakeTokenCounter().specials, *QWEN35_VISION), **kwargs)
+def _audio_counter(**kwargs) -> FakeTokenCounter:
+    return FakeTokenCounter(specials=(*FakeTokenCounter().specials, *QWEN35_AUDIO), **kwargs)
 
 
 def test_a_state_holding_a_special_token_only_the_tokenizer_knows_is_refused(
@@ -2343,13 +2359,13 @@ def test_a_state_holding_a_special_token_only_the_tokenizer_knows_is_refused(
     from litetune.decisions import state_problem
 
     data = decision_rows()
-    data[5]["prompt"] = "look <|image_pad|> here"
+    data[5]["prompt"] = "look <|audio_pad|> here"
     assert state_problem(data[5]["prompt"]) is None  # the hand list lets it through
 
     with pytest.raises(
-        PrepareError, match=r"data.jsonl:6: the decision prompt holds '<\|image_pad\|>'"
+        PrepareError, match=r"data.jsonl:6: the decision prompt holds '<\|audio_pad\|>'"
     ):
-        prepare(request_for(write_jsonl(data), questions=questions(), tokens=_vision_counter()))
+        prepare(request_for(write_jsonl(data), questions=questions(), tokens=_audio_counter()))
 
 
 def test_an_option_description_holding_a_special_token_is_refused(
@@ -2359,15 +2375,15 @@ def test_an_option_description_holding_a_special_token_is_refused(
         "question": "Which emotion?",
         "options": [
             {"id": "sadness"},
-            {"id": "joy", "description": "<|vision_start|>happy"},
+            {"id": "joy", "description": "<|audio_start|>happy"},
             {"id": "anger"},
         ],
     }
 
-    with pytest.raises(PrepareError, match=r"holds '<\|vision_start\|>'.*reads as a special"):
+    with pytest.raises(PrepareError, match=r"holds '<\|audio_start\|>'.*reads as a special"):
         prepare(
             request_for(
-                write_jsonl(decision_rows()), questions=questions(obj), tokens=_vision_counter()
+                write_jsonl(decision_rows()), questions=questions(obj), tokens=_audio_counter()
             )
         )
 
@@ -2375,7 +2391,7 @@ def test_an_option_description_holding_a_special_token_is_refused(
 def test_the_first_special_token_asked_for_is_of_every_decision_prompt_and_answer(
     write_jsonl, request_for, questions
 ):
-    counter = _vision_counter()
+    counter = _audio_counter()
 
     result = prepare(
         request_for(write_jsonl(decision_rows()), questions=questions(), tokens=counter)
@@ -2392,7 +2408,7 @@ def test_a_tokenizer_that_cannot_say_leaves_the_hand_list_and_a_limitation(
 ):
     from litetune.prepare import SPECIALS_UNCHECKED, TokenCountUnavailable
 
-    counter = _vision_counter(special_raises=TokenCountUnavailable("no tokenizer here"))
+    counter = _audio_counter(special_raises=TokenCountUnavailable("no tokenizer here"))
 
     result = prepare(
         request_for(write_jsonl(decision_rows()), questions=questions(), tokens=counter)
@@ -2402,7 +2418,7 @@ def test_a_tokenizer_that_cannot_say_leaves_the_hand_list_and_a_limitation(
 
 
 def test_rows_that_are_not_a_decision_are_not_asked_about_special_tokens(write_jsonl, request_for):
-    counter = _vision_counter()
+    counter = _audio_counter()
 
     prepare(request_for(write_jsonl(rows(40)), tokens=counter))
 
@@ -3328,10 +3344,11 @@ def test_cjk_values_are_quoted_without_spaces():
 def test_an_empty_prompt_beside_a_picture_the_model_does_not_read_is_refused(
     write_jsonl, request_for
 ):
+    # The row asks nothing the model reads; the split is refused for its pictures first.
     records = [{"prompt": f"q{i}", "image": "x.png", "completion": f"a{i}"} for i in range(20)]
     records[2]["prompt"] = ""
 
-    with pytest.raises(PrepareError, match=r":3: the prompt is empty"):
+    with pytest.raises(PrepareError, match=r"20 row\(s\) carry an 'image'"):
         prepare(request_for(write_jsonl(records), base_model="Qwen/Qwen2.5-0.5B-Instruct"))
 
 

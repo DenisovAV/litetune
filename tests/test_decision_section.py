@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from litetune import decision_section
+from litetune.calibration import Fit
 from litetune.decision_section import (
     SECTION_NAME,
     dart_call,
@@ -30,7 +32,7 @@ from litetune.decision_section import (
     remove_section,
     write_section,
 )
-from litetune.decision_verify import SCORER, decision_of_section
+from litetune.decision_verify import SCORER, decision_of_section, section_payload
 from litetune.events import EventStream
 
 TOY_BUILDER = r"""
@@ -277,9 +279,33 @@ PAYLOAD = {
     "options": [{"id": "joy"}, {"id": "anger", "description": "cross"}],
     "none_option": "none_of_these",
     "scoring": "unique_prefix",
+    "terminator": "<end_of_turn>",
+    "scored_lengths": [1, 1, 1],
     "temperature": 1.37,
+    "abstain_rule": "reject_target",
     "abstain_below": 0.78,
 }
+
+
+def test_the_payload_has_every_key_flutter_edge_ai_requires_of_a_section():
+    """`_sectionKeys` and `_optionalSectionKeys` in flutter_edge_ai 2.9.6's
+    lib/src/decision/option_scoring_decider.dart."""
+    required = {
+        *("contract_version", "type", "question", "options", "none_option", "scoring"),
+        *("terminator", "scored_lengths", "temperature", "abstain_rule", "abstain_below"),
+    }
+    written = section_payload(
+        decision_of_section(PAYLOAD),
+        Fit(
+            1.37, "reject_target", 0.78, in_scope_rows=9, out_of_scope_rows=9, nll=0.1, nll_at_1=0.2
+        ),
+        PAYLOAD["scored_lengths"],
+        PAYLOAD["terminator"],
+        "rewind",
+    )
+
+    assert set(PAYLOAD) == required
+    assert written == {**PAYLOAD, "method": "rewind"}
 
 
 def test_the_section_is_written_and_reads_back_byte_for_byte(toy):
@@ -396,9 +422,110 @@ def test_the_payload_is_compact_utf8_json_in_the_order_written():
 def test_the_dart_call_lists_the_trained_options_in_order_without_the_none_option():
     assert dart_call(PAYLOAD) == (
         "final decider = await model.createDecider(\n"
+        "  question: 'Which emotion?',\n"
         "  options: [DeciderOption('joy'), DeciderOption('anger')],\n"
+        "  calibration: const InferenceDeciderCalibration.fromModel(),\n"
         ");"
     )
+
+
+def test_a_section_scored_by_rewinding_prints_create_decider_as_one_without_a_method_does():
+    assert dart_call({**PAYLOAD, "method": "rewind"}) == dart_call(PAYLOAD)
+
+
+def test_a_section_scored_on_fresh_engines_prints_a_call_that_does_not_create_a_decider():
+    """flutter_edge_ai 2.9.6's `DecisionSection.parse` refuses method `fresh_engine`."""
+    call = dart_call({**PAYLOAD, "question": "Does it's $5 fit?", "method": "fresh_engine"})
+
+    assert "createDecider" not in call
+    assert "\n".join(line for line in call.splitlines() if not line.startswith("//")) == (
+        "final session = await model.openSession(topK: 1);\n"
+        "final String answer;\n"
+        "try {\n"
+        "  await session.addQueryChunk(\n"
+        "    Message.text(\n"
+        "      text:\n"
+        "          '$text\\n\\n'\n"
+        "          'Question: Does it\\'s \\$5 fit?\\n'\n"
+        "          'Options:\\n'\n"
+        "          '- joy\\n'\n"
+        "          '- anger: cross\\n'\n"
+        "          '- none_of_these\\n'\n"
+        "          'Answer with the id of one option.',\n"
+        "      isUser: true,\n"
+        "    ),\n"
+        "  );\n"
+        "  answer = (await session.getResponse()).trim();\n"
+        "} finally {\n"
+        "  await session.close();\n"
+        "}"
+    )
+
+
+def dart_text(call, state):
+    """What the adjacent string literals of a printed message hold, `$text` being `state`."""
+
+    def unescaped(match):
+        code, other = match.groups()
+        return chr(int(code, 16)) if code else {"n": "\n"}.get(other, other)
+
+    literals = re.findall(r"^          '((?:[^'\\]|\\.)*)',?$", call, re.M)
+    assert literals[0].startswith("$text")
+    assert not any(re.search(r"(?<!\\)(?:\\\\)*\$", x) for x in literals[1:]), "interpolates"
+    literals[0] = literals[0].removeprefix("$text")
+    return state + "".join(
+        re.sub(r"\\(?:u\{([0-9A-F]+)\}|(.))", unescaped, literal) for literal in literals
+    )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {},
+        {
+            "question": 'Where\'s "$5" \\ caf\u00e9?',
+            "options": [
+                {"id": "it's"},
+                {"id": "$x \\n \u00e9", "description": "a ${b} 'c' \\ \U0001f600"},
+                {"id": "x\u00a0y"},
+            ],
+            "none_option": "none'$",
+        },
+    ],
+    ids=["plain", "characters Dart reads"],
+)
+def test_the_generating_call_holds_the_prompt_the_decision_renders(changed):
+    payload = {**PAYLOAD, **changed, "method": "fresh_engine"}
+    call = dart_call(payload)
+
+    assert call.isascii()
+    assert dart_text(call, "a state") == decision_of_section(payload).render("a state")
+
+
+def test_the_call_in_the_docs_is_the_one_printed_for_the_question_beside_it():
+    """docs/tasks.md writes the call over more lines and gives an option's description."""
+    page = (Path(__file__).parent.parent / "docs" / "tasks.md").read_text(encoding="utf-8")
+    question = json.loads(
+        re.search(r'^\{"type": "choice", "question": .*?\}$', page, re.M | re.S).group()
+    )
+    shown = re.search(r"final decider = await model\.createDecider\(.*?\n  \);", page, re.S).group()
+
+    printed = dart_call(question)
+    for option in question["options"]:
+        if "description" in option:
+            literal = dart_string(option["id"])
+            described = f"{literal}, description: {dart_string(option['description'])}"
+            assert printed.count(f"({literal})") == 1
+            printed = printed.replace(f"({literal})", f"({described})")
+
+    def laid_out(code):
+        """The code without its layout, and every string literal as written."""
+        literal = r"('(?:[^'\\]|\\.)*')"
+        between = [re.sub(r"\s+", "", part) for part in re.split(literal, code)[::2]]
+        joined = "'".join(between)
+        return re.sub(r",(?=[\])])", "", joined), re.findall(literal, code)
+
+    assert laid_out(shown) == laid_out(printed)
 
 
 @pytest.mark.parametrize(
@@ -455,6 +582,7 @@ def test_a_decision_bundle_carries_the_section_in_its_copy_and_says_how_to_call_
     contract = json.loads((tmp_path / "bundle" / "contract.json").read_text())
     assert contract["decision"]["section"] == SECTION_NAME
     assert contract["decision"]["payload"] == PAYLOAD
+    assert contract["decision"]["dart"] == dart_call(PAYLOAD)
     assert contract["decision"]["create_decider"] == dart_call(PAYLOAD)
     assert contract["declarations_sha256"] is None
     assert not (tmp_path / "bundle" / "declarations.json").exists()
@@ -588,6 +716,97 @@ def test_the_cli_bundles_a_decision_model_without_declarations(toy, tmp_path, mo
     assert "  use it with:" in out
     assert "    options: [DeciderOption('joy'), DeciderOption('anger')]," in out
     assert "--wire-convention was not given" not in out
+
+
+def test_a_bundle_scored_on_fresh_engines_says_how_to_have_the_model_answer(
+    toy, tmp_path, monkeypatch, capsys
+):
+    from litetune import envs
+    from litetune.cli import main
+
+    shim, model = toy
+    runner = ShimEnv(shim)
+    monkeypatch.setattr(
+        envs.StageEnv, "run", lambda self, argv, timeout=None, env=None: runner.run(argv, timeout)
+    )
+    monkeypatch.setattr(envs.StageEnv, "provision", lambda self, events=None, force=False: None)
+    payload = {**PAYLOAD, "method": "fresh_engine"}
+    manifest = _decision_manifest(tmp_path, sha_of(model), payload=payload)
+
+    code = main(_bundle_argv(tmp_path, model, manifest))
+
+    out = capsys.readouterr().out
+    assert code == 0, out
+    call = dart_call(payload)
+    printed = "\n".join(f"    {line}" for line in call.splitlines())
+    assert f"  use it with:\n{printed}\n" in out
+    assert "createDecider" not in printed
+    report = json.loads((tmp_path / "bundle" / "report.json").read_text())
+    assert report["use"] == {"dart": call}
+    contract = json.loads((tmp_path / "bundle" / "contract.json").read_text())
+    assert contract["decision"]["dart"] == call
+    assert "create_decider" not in contract["decision"]
+    assert "scores each option" not in contract["prompt_mode_meaning"]
+    assert "decision.dart" in contract["prompt_mode_meaning"]
+
+
+def contract_0133(payload):
+    """A contract as litetune 0.13.3 wrote it: one call, `create_decider`, for every method."""
+    return {
+        "schema": "litetune.contract/1",
+        "prompt_mode": "runtime_rendered",
+        "established_against": {"litert-lm": "0.21.0"},
+        "base_model": "google/gemma-3-270m-it",
+        "base_model_revision": "ac82b4e8",
+        "decision": {
+            "section": SECTION_NAME,
+            "payload": payload,
+            "section_sha256": "sha256:" + "0" * 64,
+            "create_decider": "final decider = await model.createDecider(\n"
+            "  options: [DeciderOption('joy'), DeciderOption('anger')],\n);",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("method", "keys"),
+    [("rewind", ["dart", "create_decider"]), ("fresh_engine", ["dart"])],
+)
+def test_a_contract_of_0_13_3_is_read_with_the_calls_its_payload_gives(method, keys):
+    from litetune.bundle import Contract
+
+    payload = {**PAYLOAD, "method": method}
+    old = contract_0133(payload)
+    read = Contract.read(old).as_dict()
+
+    assert {k: v for k, v in read["decision"].items() if k not in old["decision"]} == {
+        "dart": dart_call(payload)
+    }
+    assert [k for k in ("dart", "create_decider") if k in read["decision"]] == keys
+    assert all(read["decision"][k] == dart_call(payload) for k in keys)
+    assert ("decision.dart" in read["prompt_mode_meaning"]) == (method == "fresh_engine")
+    assert Contract.read(read).as_dict() == read
+
+
+def test_a_contract_that_records_its_calls_keeps_them_as_written():
+    from litetune.bundle import Contract
+
+    written = contract_0133({**PAYLOAD, "method": "rewind"})
+    written["decision"] = {
+        **written["decision"],
+        "dart": "the call it was written with",
+        "create_decider": "the call it was written with",
+    }
+
+    assert Contract.read(written).as_dict()["decision"] == written["decision"]
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"method": "fresh_engine"}])
+def test_an_old_contract_without_a_decision_in_it_is_refused_by_name(payload):
+    from litetune.bundle import Contract, ContractError
+
+    with pytest.raises(ContractError, match=r"contract\.decision\.payload"):
+        Contract.read(contract_0133(payload))
 
 
 def test_the_cli_refuses_declarations_beside_a_decision_manifest(toy, tmp_path, capsys):
@@ -1555,10 +1774,11 @@ def test_a_character_that_is_not_printable_ascii_is_written_as_a_dart_code_point
 
 def test_the_printed_call_survives_splitlines_whatever_the_ids_hold():
     payload = {
+        "question": "Où\u2028?",
         "options": [
             {"id": "café", "description": "a b"},
             {"id": "x y\u0085z"},
-        ]
+        ],
     }
 
     call = dart_call(payload)
@@ -1566,6 +1786,8 @@ def test_the_printed_call_survives_splitlines_whatever_the_ids_hold():
     assert call.isascii()
     assert call.splitlines() == [
         "final decider = await model.createDecider(",
+        "  question: 'O\\u{F9}\\u{2028}?',",
         "  options: [DeciderOption('caf\\u{E9}'), DeciderOption('x\\u{2028}y\\u{85}z')],",
+        "  calibration: const InferenceDeciderCalibration.fromModel(),",
         ");",
     ]

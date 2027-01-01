@@ -1655,18 +1655,12 @@ def base_media_flags(audio: bool) -> tuple[str, ...]:
     encoder too.
 
     Pictures alone are `convert`'s picture flags (`llm_images.EXPORT_FLAGS`). With
-    audio: the audio task and encoder of `llm_audio.EXPORT_FLAGS`, but with
-    `--export_vision_encoder=True` where `convert` turns it off for an audio
-    checkpoint, and the picture budget of `llm_images.EXPORT_FLAGS`.
+    audio: `llm_images.MULTIMODAL_EXPORT_FLAGS`, both encoders at the picture budget of
+    `llm_images.EXPORT_FLAGS`, which `convert` exports an audio checkpoint with too.
     """
     if not audio:
         return llm_images.EXPORT_FLAGS
-    return (
-        "--task=multimodal_lm",
-        "--export_audio_encoder=True",
-        "--export_vision_encoder=True",
-        f"--gemma4_vision_max_soft_tokens={llm_images.VISION_TOKENS}",
-    )
+    return llm_images.MULTIMODAL_EXPORT_FLAGS
 
 
 def _through_export_hf(
@@ -2384,6 +2378,10 @@ def convert_adapter(
     # Refusals of the input -- `LoraError`, which `convert` exits 4 on -- come before anything
     # runs: the wrong directory, an adapter with no record, a merged delivery.
     record, record_path = adapter_record(adapter_dir)
+    # Its decision, checked as a plain convert checks a checkpoint's, before anything runs.
+    from litetune.export import check_recorded_decision
+
+    check_recorded_decision(record, record_path)
     if not Path(base_artifact).is_file():
         raise lora.LoraError(
             f"--for-base {base_artifact} is not a file: pass the .litertlm convert litertlm "
@@ -2572,7 +2570,11 @@ def _generation_of(manifest: Mapping[str, Any]) -> dict[str, Any]:
         "prompt_mode": harness.get("prompt_mode"),
         "declarations_sha256": harness.get("declarations_sha256"),
         "scorer": scorer.get("name"),
-        **({"structured_output": section} if section is not None else {}),
+        **(
+            {"structured_output": structured.with_app_schema(section)}
+            if section is not None
+            else {}
+        ),
         "twin": lora_record.get("twin"),
         "gates": [
             {"name": g.get("name"), "outcome": g.get("outcome")}
@@ -2591,6 +2593,28 @@ def tensors_sha256(adapter_path: Path, adapter: lora.AdapterFile) -> str:
             digest.update(tensor.name.encode() + b"\0" + json.dumps(list(tensor.shape)).encode())
             digest.update(fh.read(tensor.size))
     return digest.hexdigest()
+
+
+def _decision_section_problems(manifest: dict[str, Any], section: dict[str, Any]) -> list[str]:
+    """Why a verify manifest's decision section cannot go into an adapter's metadata.
+
+    The merged bundle parses the same section (`cli._check_decision`); a
+    copy of the adapter carries it as the decision the application asks.
+    """
+    from litetune.decision_verify import decision_of_section
+    from litetune.decisions import DecisionError
+
+    try:
+        digest = decision_of_section(section).digest()
+    except DecisionError as exc:
+        return [f"the decision section in the verify manifest is not a decision: {exc}"]
+    recorded = (manifest.get("decision") or {}).get("decision_sha256")
+    if recorded != digest:
+        return [
+            f"the verify manifest records the decision as {recorded}, and its section "
+            f"holds {digest}"
+        ]
+    return []
 
 
 def bundle_adapter(
@@ -2625,7 +2649,10 @@ def bundle_adapter(
     status = str(manifest.get("status"))
     measured = manifest.get("lora") if isinstance(manifest.get("lora"), dict) else None
     model: dict[str, Any] = manifest["model"] if isinstance(manifest.get("model"), dict) else {}
-    section = ((manifest.get("decision") or {}).get("section") or {}).get("payload")
+    # Read by type, so a malformed manifest is a failed check below rather than a crash.
+    decision_entry = manifest.get("decision")
+    section_entry = decision_entry.get("section") if isinstance(decision_entry, dict) else None
+    section = section_entry.get("payload") if isinstance(section_entry, dict) else None
     # A decision manifest carries `decision` once verify read the decision; a
     # generative one (text, tool calls, pictures, audio) carries the prompt mode
     # it generated in (`harness.prompt_mode`, written once the answers were
@@ -2637,6 +2664,11 @@ def bundle_adapter(
         not is_decision and isinstance(harness, dict) and harness.get("prompt_mode") is not None
     )
     problems = []
+    # Present and not an object: neither a decision manifest nor a generative one.
+    if decision_entry is not None and not isinstance(decision_entry, dict):
+        problems.append(
+            f"the verify manifest's decision is a {type(decision_entry).__name__}, not an object"
+        )
     if status not in {s.value for s in Status}:
         problems.append(
             f"the verify manifest's status is {manifest.get('status')!r}, not one verify writes"
@@ -2668,6 +2700,8 @@ def bundle_adapter(
             structured.bundle_section(manifest)
         except structured.SchemaError as exc:
             problems.append(str(exc))
+    if status in DECISION_STATUSES and is_decision and isinstance(section, dict) and section:
+        problems.extend(_decision_section_problems(manifest, section))
     if problems:
         checks.add(Check.failed(check_name, "; ".join(problems)))
         return result, status
@@ -2714,7 +2748,23 @@ def bundle_adapter(
         source_sha256=source.get("source_sha256"),
         generation=generation,
     )
+    notes: list[str] = []
+    answers = (generation or {}).get("structured_output")
+    if answers is not None and (note := structured.schema_note(answers["schema"])) is not None:
+        notes.append(note)
     text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if (
+        answers is not None
+        and "app_schema" in answers
+        and len(text.encode("utf-8")) > lora.ADAPTER_METADATA_MAX
+    ):
+        # The copy is not lost for the second text of its schema.
+        del answers["app_schema"]
+        notes.append(
+            "the schema's form for flutter_edge_ai's ResponseFormat.jsonSchema is not in the "
+            f"file: with it the metadata is over {lora.ADAPTER_METADATA_MAX} bytes"
+        )
+        text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(text.encode("utf-8")) > lora.ADAPTER_METADATA_MAX:
         checks.add(
             Check.failed(
@@ -2782,6 +2832,7 @@ def bundle_adapter(
         "decision_written": with_decision,
         "generation_written": generation is not None,
         "metadata": metadata,
+        **({"limitations": notes} if notes else {}),
     }
     _record_artifact(output_dir, final, result.record, BUNDLE_MARKER)
     checks.add(

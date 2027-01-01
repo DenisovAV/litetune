@@ -155,6 +155,7 @@ final Map<String, List<String>> pageSources = {
   '/models': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/embeddings': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/robots': ['website/lib/models', 'website/lib/seo.dart'],
+  '/models/speech': ['website/lib/models', 'website/lib/seo.dart'],
   // A model's page renders sections of MEASUREMENTS.md: the whole file dates
   // it, since which part of the file is a section is the file's to say, and
   // so does README.md, whose table its capability block reads.

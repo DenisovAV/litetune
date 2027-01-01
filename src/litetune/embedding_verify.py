@@ -92,6 +92,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -138,7 +139,11 @@ from litetune.embedding_tune import (
     pictures_in_both,
     processor_digests,
     read_image_split,
+    refuse_audio_rows,
+    refuse_video_rows,
+    single_decision_problem,
     states_of,
+    texts_in_both,
 )
 from litetune.evaluate import (
     GPU_IDLE_READING,
@@ -167,6 +172,7 @@ from litetune.metrics import (
     rows_to_resolve,
     warning_lines,
 )
+from litetune.ort_gpu import ORT_GPU_SOURCE
 from litetune.prepare import (
     PrepareError,
     read_objects,
@@ -869,17 +875,9 @@ def session_for(ort, spec, options=None):
     if spec["backend"] != "gpu":
         options.intra_op_num_threads = spec["threads"]
         return ort.InferenceSession(spec["model"], options, providers=["CPUExecutionProvider"])
-    import onnxruntime_ep_webgpu
-
-    name = onnxruntime_ep_webgpu.get_ep_name()
-    # Once per process: onnxruntime refuses a library registered already (the placement
-    # session and the measured one both come here).
-    if not any(d.ep_name == name for d in ort.get_ep_devices()):
-        ort.register_execution_provider_library(name, onnxruntime_ep_webgpu.get_library_path())
-    devices = [d for d in ort.get_ep_devices() if d.ep_name == name]
-    if not devices:
-        raise RuntimeError(f"onnxruntime lists no device for {name}")
-    options.add_provider_for_devices(devices, {})
+    # Registered once per process (`webgpu_devices`): the placement session and the measured
+    # one both come here.
+    options.add_provider_for_devices(webgpu_devices(ort), {})
     session = ort.InferenceSession(spec["model"], options)
     session.disable_fallback()
     return session
@@ -893,20 +891,6 @@ def feeds_of(row):
 
 # The operators that hold the graph's weights: on the GPU, every one must run on WebGPU.
 WEIGHT_OPS = ("MatMul", "MatMulNBits")
-
-
-def placement_of(events):
-    """Per provider, the operators onnxruntime's profiler saw it run, counted: its "Node" events
-    whose name ends in "_kernel_time", by their `provider` and `op_name`."""
-    by = {}
-    for event in events:
-        args = event.get("args") or {}
-        if event.get("cat") != "Node" or not str(event.get("name", "")).endswith("_kernel_time"):
-            continue
-        ops = by.setdefault(str(args.get("provider")), {})
-        op = str(args.get("op_name"))
-        ops[op] = ops.get(op, 0) + 1
-    return {k: dict(sorted(v.items())) for k, v in sorted(by.items())}
 
 
 def off_gpu(placed):
@@ -950,6 +934,7 @@ def placement(ort, spec, row):
     return placement_of(json.loads(path.read_text(encoding="utf-8")))
 
 '''
+    + ORT_GPU_SOURCE
     + RUNTIME_ENGINE_SOURCE
     + r"""
 
@@ -1490,8 +1475,9 @@ accuracy of every decider, the k-shot decider's crossFit abstention (the
 app's default calibration, fitted on the same k examples), and, per held-out
 row, whether each centroid decider was right; and the per-row cosine between
 each pair of sides on the held-out rows.
-A side with too few or too many vectors, or with a vector that has a
-non-finite value or a zero norm, is {"error": ...} and exit 3.
+A side with too few or too many vectors, with a vector that has a
+non-finite value or a zero norm, or with a label whose training vectors
+cancel out (`centroids`), is {"error": ...} and exit 3.
 """
 import json
 import sys
@@ -1517,9 +1503,9 @@ def kshot_picks(ytr, n_labels, k, draw):
 
 
 def centroid_correct(xtr, ytr, xte, yte, n_labels):
-    """Per held-out row, whether the nearest normalised label mean is its label."""
-    c = np.stack([xtr[ytr == k].mean(0) for k in range(n_labels)])
-    c /= np.linalg.norm(c, axis=1, keepdims=True)
+    """Per held-out row, whether the nearest normalised label mean is its label. A label whose
+    rows cancel out is refused as `centroids` refuses it: its NaN column would win every row."""
+    c = centroids(xtr, ytr, n_labels)
     return (xte @ c.T).argmax(1) == yte
 
 
@@ -1718,8 +1704,14 @@ def main():
         return linear_correct(torch, xtr, ytr_, xte, yte_, n, spec["decay"])
 
     for name, v in vectors.items():
-        out["accuracy"][name], out["correct"][name] = evaluate(
-            v, ytr, yte, n, spec["ks"], spec["draws"], linear, spec["keep"])
+        try:
+            out["accuracy"][name], out["correct"][name] = evaluate(
+                v, ytr, yte, n, spec["ks"], spec["draws"], linear, spec["keep"])
+        except Uncalibrated as exc:
+            # A label whose rows cancel out has no centroid (`centroid_correct`).
+            Path(spec["report"]).write_text(
+                json.dumps({"error": f"{name}: {exc}"}), encoding="utf-8")
+            return 3
     for a, b in spec["pairs"]:
         out["cosine"][f"{a}|{b}"] = cosine_rows(vectors[a][ntr:], vectors[b][ntr:])
     Path(spec["report"]).write_text(json.dumps(out), encoding="utf-8")
@@ -1756,11 +1748,11 @@ SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
         "flatbuffers", "google",
         "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_quantizer",
         "litert_torch",
-        "lerobot", "libero", "litetune", "mujoco", "numpy", "onnx", "onnxruntime",
-        "onnxruntime_ep_webgpu", "onnxruntime_genai", "openvino",
+        "lerobot", "libero", "litetune", "mujoco", "num2words", "numpy", "onnx", "onnxruntime",
+        "onnxruntime_ep_webgpu", "onnxruntime_genai", "onnxscript", "openvino",
         "packaging", "peft", "psutil", "pyarrow", "safetensors",
         "sentence_transformers", "tokenizers",
-        "torch",
+        "torch", "torchcodec",
         "transformers", "yaml",
     }
 )  # fmt: skip
@@ -2002,10 +1994,12 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
         raise ValueError("no draws to gate")
     observed = {
         "threshold": threshold,
-        "draws": [{"value": d.value, "ci95": d.ci95} for d in costs],
+        "draws": [
+            {"value": d.value, "ci95": d.ci95, "low": d.lower, "high": d.upper} for d in costs
+        ],
     }
-    shown = ", ".join(f"{d.value:+.4f} ±{d.ci95:.4f}" for d in costs)
-    above = [i for i, d in enumerate(costs) if d.value - d.ci95 > threshold]
+    shown = ", ".join(f"{d.value:+.4f} [{d.lower:+.4f}, {d.upper:+.4f}]" for d in costs)
+    above = [i for i, d in enumerate(costs) if d.lower > threshold]
     if above:
         return "failed_gate", Check.failed(
             GATE_CHECK,
@@ -2013,7 +2007,7 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
             f"{threshold:.4f} in draw(s) {above} ({shown})",
             observed=observed,
         )
-    if all(d.value + d.ci95 <= threshold for d in costs):
+    if all(d.upper <= threshold for d in costs):
         return "passed", Check.passed(
             GATE_CHECK,
             f"the conversion cost on the {GATED_K}-shot centroid decider is within "
@@ -2023,11 +2017,17 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
     rows = min(d.n_a for d in costs)
     need = rows_to_resolve(threshold)
     short = (
-        f": with no row on which the two sides disagree the interval is still 3/n wide (the "
-        f"rule of three), so a gate of {threshold:.4f} needs at least {need} held-out rows to "
+        f": with no row on which the two sides disagree the interval still reaches "
+        f"z²/(n + z²), so a gate of {threshold:.4f} needs at least {need} held-out rows to "
         f"pass a file that costs nothing, and this split has {rows}"
         if need is not None and rows < need
-        else ""
+        else (
+            f": no finite number of agreeing held-out rows passes a gate of {threshold:.1e}; only "
+            "a file measurably better than the fine-tune can"
+            # NaN passes no gate at all, better file or not (`spec` lets one through).
+            if need is None and not math.isnan(threshold)
+            else ""
+        )
     )
     return "inconclusive", Check.unchecked(
         GATE_CHECK,
@@ -2353,6 +2353,8 @@ def _read_states(path: Path, decision: Decision, what: str) -> list[LabelledText
         rows = read_rows(Path(path))
     except PrepareError as exc:
         raise EmbeddingTuneError(str(exc)) from exc
+    refuse_audio_rows(Path(path), what)
+    refuse_video_rows(Path(path), what)
     states = states_of(rows, decision, Path(path))
     if not states:
         raise EmbeddingTuneError(f"the {what} split {path} has no rows")
@@ -2598,29 +2600,13 @@ def verify_embedding(
             mirror_swap=task.mirror_swap,
             tasks=(),
         )
-    try:
-        decision = decision_from(record.decision, "the reference's litetune.json")
-    except DecisionError as exc:
-        return refuse(RECORD_CHECK, str(exc))
-    if record.decision_sha256 != decision.digest():
-        return refuse(
-            RECORD_CHECK,
-            f"the reference's litetune.json records a decision whose digest is not its own: "
-            f"{record.decision_sha256} against {decision.digest()}",
-        )
-    if decision.type != "choice" or decision.none_option is not None:
-        return refuse(
-            RECORD_CHECK,
-            "the embedding decider is measured for a choice question without a none_option; "
-            f"this decision is a {decision.type} question"
-            + (f" with none_option {decision.none_option!r}" if decision.none_option else ""),
-        )
+    problem = single_decision_problem(
+        record.decision, record.decision_sha256, record.labels, "the reference's litetune.json"
+    )
+    if problem is not None:
+        return refuse(RECORD_CHECK, problem)
+    decision = decision_from(dict(record.decision), "the reference's litetune.json")
     labels = list(record.labels)
-    if sorted(labels) != sorted(decision.ids):
-        return refuse(
-            RECORD_CHECK,
-            f"the checkpoint's labels {labels[:6]} are not the decision's options",
-        )
     if not Path(job.model).is_file():
         return refuse(CANDIDATE_CHECK, f"--model {job.model}: no such file")
     bound = npu_binding_of(job.model)
@@ -2873,6 +2859,16 @@ def verify_embedding(
             ROWS_CHECK,
             f"the training split {job.train_path} and the held-out split {job.heldout} are the "
             f"same content ({train_sha256}); the decider would be measured on its own examples",
+        )
+    texts = [row for row in train if isinstance(row, LabelledText)]
+    held_texts = [row for row in heldout if isinstance(row, LabelledText)]
+    if both := texts_in_both(texts, held_texts):
+        return refuse(
+            ROWS_CHECK,
+            f"{len(both)} text(s) are in both the training split {job.train_path} and the "
+            f"held-out split {job.heldout} (sha256 of the text, whitespace collapsed: "
+            f"{', '.join(both[:3])}); the decider "
+            "would be scored on states it was fitted on. Split them with prepare",
         )
     if record.train_sha256 is not None and record.train_sha256 != train_sha256:
         detail = (

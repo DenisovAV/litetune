@@ -32,18 +32,30 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import IO, Any, NoReturn
+from typing import IO, Any, NamedTuple, NoReturn
 
-from litetune import calibration, envs, jsonfile, models, structured, verify_rows
+from litetune import (
+    calibration,
+    envs,
+    jsonfile,
+    llm_video,
+    models,
+    structured,
+    stt_dataset,
+    verify_rows,
+)
 from litetune._version import __version__
 from litetune.bundle import (
     BundleError,
     BundleRequest,
     BundleResult,
     Contract,
+    ContractError,
+    VideoArtifactError,
     WireConvention,
     build_bundle,
     versions_from,
+    video_section,
 )
 from litetune.checks import Outcome, worst
 from litetune.decision_verify import (
@@ -70,7 +82,7 @@ from litetune.embedding_export import (
 )
 from litetune.embedding_export import REPORT_NAME as EMBEDDING_REPORT_NAME
 from litetune.embedding_export import summarise as summarise_embedding_convert
-from litetune.embedding_models import BGE_SMALL_EN_V15, family_of
+from litetune.embedding_models import BGE_SMALL_EN_V15, ENCODER_EXPORT_UNREAD_FLAGS, family_of
 from litetune.embedding_npu import NPU_SOCS, NPU_TIMEOUT_S
 from litetune.embedding_tune import (
     APP_VISION_TOKENS,
@@ -85,6 +97,7 @@ from litetune.embedding_tune import (
     is_embedding_model,
     model_dir_hint,
     run_embedding_tune,
+    single_decision_problem,
 )
 from litetune.embedding_tune import summarise as summarise_embedding_tune
 from litetune.embedding_tune import write_report as write_embedding_report
@@ -109,6 +122,7 @@ from litetune.export import (
     SizeComparison,
     default_export_timeout_s,
     describe_gpu_activation,
+    recorded_decision,
     run_export,
 )
 from litetune.llm_npu import (
@@ -129,7 +143,7 @@ from litetune.lora_export import (
     export_lora_base,
 )
 from litetune.manifest import RunStatus, worst_status
-from litetune.metrics import SCORERS, cost_warnings, warning_lines
+from litetune.metrics import SCORERS, cost_warnings, interval_text, warning_lines
 from litetune.npu_intel import INTEL_SOCS
 from litetune.onnx_convert import (
     ACCEPTED as ONNX_ACCEPTED,
@@ -160,10 +174,11 @@ from litetune.prepare import (
 from litetune.prompt_mode import PromptMode, parse_prompt_mode
 from litetune.quantized_base import CHOICES as QUANTIZED_BASE_CHOICES
 from litetune.recipes import ALIASES as RECIPE_ALIASES
-from litetune.recipes import DEFINED_RECIPES, readback_recipe
+from litetune.recipes import DEFINED_RECIPES, readback_recipe, tuned_int4_problem
 from litetune.recipes import tuned as recipe_tuned
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
 from litetune.storage import hash_file
+from litetune.stt_dataset import SCORER as STT_SCORER
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
 from litetune.towers import summarise as summarise_towers
 from litetune.tune import (
@@ -184,6 +199,8 @@ from litetune.vla_groot import DEFAULT_TIMEOUT_S as GROOT_TIMEOUT_S
 from litetune.vla_groot_onnx import DEFAULT_TIMEOUT_S as GROOT_ONNX_TIMEOUT_S
 from litetune.vla_npu import DEFAULT_TIMEOUT_S as VLA_NPU_TIMEOUT_S
 from litetune.vla_npu import NPU_SOCS as VLA_NPU_SOCS
+from litetune.vla_pi05 import DEFAULT_TIMEOUT_S as PI05_TIMEOUT_S
+from litetune.vla_pi05_onnx import DEFAULT_TIMEOUT_S as PI05_ONNX_TIMEOUT_S
 from litetune.vla_verify import OFFLINE_THREADS
 from litetune.vla_verify import SCORER as VLA_SCORER
 from litetune.vla_verify import summarise as summarise_vla_verify
@@ -216,11 +233,18 @@ class BundleInputError(BundleError):
     """
 
 
+class TfliteConvertError(ValueError):
+    """`convert tflite` of a checkpoint whose family has no bare .tflite form."""
+
+
 REFUSALS = (
     models.FlagRefused,
     # A VLA (LeRobot) dataset, split, policy or export litetune cannot use, or an LLM flag
     # given on that path (`vla_dataset.VlaError` and its subclasses in vla_*.py).
     VlaError,
+    # A speech split, checkpoint or folder litetune cannot use, or a text flag given on that
+    # path (`stt_dataset.SttError` and its subclasses in stt_*.py).
+    stt_dataset.SttError,
     NoRecipesRequested,
     BundleError,
     TuneError,
@@ -247,6 +271,8 @@ REFUSALS = (
     # that is not plain LoRA on attention (or on the seven projections, for a
     # base with MLP slots), or that does not fit the base's slots.
     LoraError,
+    # `convert tflite` of a checkpoint whose family writes no bare .tflite folder.
+    TfliteConvertError,
 )
 
 # `verify` can return all five; the stage commands map an outcome through
@@ -311,7 +337,8 @@ def _finite(text: str) -> float:
 CONVERT_FORMATS = (
     "`litetune convert litertlm` writes the .litertlm bundles LiteRT-LM loads; "
     "`litetune convert onnx` writes the folders onnxruntime-genai loads, one per execution "
-    "provider and recipe"
+    "provider and recipe; `litetune convert tflite` writes a bare .tflite folder per precision "
+    "for the families that have one"
 )
 CONVERT_FORMAT_REQUIRED = f"convert needs a format, named as a subcommand: {CONVERT_FORMATS}"
 FORMAT_FLAG_GONE = f"`--format` is not a flag; the format is the subcommand: {CONVERT_FORMATS}"
@@ -405,9 +432,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Fine-tune a small language or embedding model, convert it for LiteRT-LM on native "
             "devices -- a whole model or a LoRA file on a shared base -- or for onnxruntime-genai "
             "(onnxruntime for an embedding model), and compare it with the model it came from, "
-            "on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
+            "on CPU, GPU or NPU. A SmolVLA, GR00T N1.7 or π0.5 robot "
             "policy goes the same way, to LiteRT or ONNX, compared on its actions and in a "
-            "simulator."
+            "simulator, and so does a Whisper (tiny, base or small), compared on word error rate."
         ),
     )
     # A real `--version`, because argparse's prefix matching gave it away.
@@ -463,7 +490,8 @@ def _add_verify(sub) -> None:
         description=(
             "Evaluate a converted .litertlm model or `convert onnx` folder against a float "
             "reference on held-out data, or a robot policy's converted folder against the "
-            f"policy (scored by action). {EXIT_CODE_HELP}"
+            "policy (scored by action), or a Whisper's .litertlm, .tflite or ONNX folder against "
+            f"the checkpoint it was converted from (scored by word error rate). {EXIT_CODE_HELP}"
         ),
     )
     verify.add_argument(
@@ -475,8 +503,10 @@ def _add_verify(sub) -> None:
             "genai_config.json, as `convert onnx` writes): measured through onnxruntime-genai on "
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
             "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
-            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA or GR00T N1.7), "
-            "scored by action"
+            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA, GR00T N1.7 or "
+            "π0.5), scored by action, or one `convert litertlm`, `convert tflite` or "
+            "`convert onnx` wrote for a Whisper (one precision's folder, or its "
+            "model.litertlm or model.tflite), scored by word error rate"
         ),
     )
     verify.add_argument(
@@ -508,7 +538,9 @@ def _add_verify(sub) -> None:
     verify.add_argument(
         "--scorer",
         # `json-schema` is chosen by rows that give a `schema`, never by this flag.
-        choices=sorted({*(name for name in SCORERS if name != structured.SCORER), VLA_SCORER}),
+        choices=sorted(
+            {*(name for name in SCORERS if name != structured.SCORER), VLA_SCORER, STT_SCORER}
+        ),
         help=(
             "what counts as correct. Without it, verify chooses from what it is given: rows "
             "whose targets are calls (objects with a 'name') are scored tool-call, rows whose "
@@ -521,7 +553,9 @@ def _add_verify(sub) -> None:
             "repeats, and any terminator beyond that is ignored — for any task with one right "
             "answer and no structure inside it. action: a robot policy's "
             "LiteRT or ONNX export against the float policy -- action error offline, and task "
-            "success in LIBERO's simulator in closed loop (Linux x86-64)"
+            "success in LIBERO's simulator in closed loop (Linux x86-64; on a Mac with Docker, "
+            "for a SmolVLA policy, a smoke run of one episode per suite and side in a "
+            "container, which adds that run to verify's time and measures no conversion cost)"
         ),
     )
     verify.add_argument(
@@ -532,7 +566,8 @@ def _add_verify(sub) -> None:
             "threshold finer than "
             "the split's confidence interval returns inconclusive, not a verdict. For an "
             "embedding checkpoint: accuracy of the 10-shot centroid decider, every draw "
-            "(default 0.01 there)"
+            "(default 0.01 there). A VLA smoke run that completed cannot apply it and ends "
+            "failed_harness; one Docker could not run before its first episode ends unmeasured"
         ),
     )
     verify.add_argument(
@@ -588,11 +623,13 @@ def _add_verify(sub) -> None:
         help=(
             "backend for the converted model (default cpu). A robot policy's LiteRT file runs "
             "through LiteRT's CompiledModel on the accelerator named, with no CPU fallback, gpu "
-            "in float32; its ONNX folder on the CPU. A folder `convert onnx` wrote runs on "
-            "the provider it was built for: cpu for a cpu-* folder, gpu for a cuda-* or webgpu-* "
-            "one; litetune reads its GPU work from the kernel on macOS and from nvidia-smi on "
-            "Linux, and refuses a WebGPU folder on a Linux host whose Vulkan lists no GPU. The "
-            "rest is about a .litertlm. On gpu litetune passes "
+            "in float32 (a π0.5 policy's on cpu or gpu); its ONNX folder on the "
+            "CPU, a π0.5 one also on gpu, through ONNX Runtime's CUDA provider on Linux and its "
+            "WebGPU plugin elsewhere, with no CPU fallback. A folder `convert onnx` wrote for a "
+            "language model runs on the provider it was built for: cpu for a cpu-* folder, gpu "
+            "for a cuda-* or webgpu-* one; litetune reads its GPU work from the kernel on macOS "
+            "and from nvidia-smi on Linux, and runs a WebGPU folder on Linux where Vulkan lists "
+            "a GPU. The rest is about a .litertlm. On gpu litetune passes "
             "--activation-data-type=fp32 itself (an option upstream calls experimental) and "
             "records what the bundle alone declares, since an app that passes no override gets "
             "that instead. litert-lm reports no device back; litetune reads whether its process "
@@ -748,8 +785,9 @@ def _add_prepare(sub) -> None:
         help="split a dataset and report every reason it might not be measurable",
         description=(
             "Read a raw JSONL dataset, profile it, and write a content-keyed train/held-out "
-            "split; or split a LeRobot dataset by episode for a robot policy. Runs before anyone "
-            f"books a GPU. {STAGE_EXIT_CODE_HELP}"
+            "split; or split a LeRobot dataset by episode for a robot policy; or, with "
+            "--base-model a Whisper, split speech rows (a 16 kHz WAV clip and its transcript) by "
+            f"group or clip. Runs before anyone books a GPU. {STAGE_EXIT_CODE_HELP}"
         ),
     )
     prep.add_argument(
@@ -835,9 +873,10 @@ def _add_prepare(sub) -> None:
             "the decision the rows are trained for: one question, its type (choice, noul or "
             "score), its options in order with optional descriptions, and an optional "
             'none_option for rows labelled null. Each row is {"prompt": <the state>, '
-            '"label": <option id>}, rendered into the prompt createDecider is to '
-            "score (the 2026-10-16 design). Rows with labels and no completions are decisions "
-            "without it too, asked a generic question about their sorted labels. For --base-model "
+            '"label": <option id>}, rendered into the prompt flutter_edge_ai\'s '
+            "createDecider (2.9.6, experimental) scores. Rows with labels and no completions "
+            "are decisions without it too, asked a generic question about their sorted labels. "
+            "For --base-model "
             f"{EMBEDDING_MODEL} a row may instead be an image row, "
             '{"image": <a PNG or JPEG file, relative to --data or absolute>, "label": <option '
             "id>}; the file is checked and copied into the split, and a rows file is all image "
@@ -875,13 +914,17 @@ def _add_tune(sub) -> None:
             f"evidence: a run that scored nine times worse than its base finished cleanly with a "
             f"lower loss. --model {EMBEDDING_MODEL} or {BGE_SMALL_EN_V15.model} trains an "
             "embedding model for a choice "
-            "--decision instead, with none of the LLM flags: on text rows with its measured "
+            "--decision instead: on text rows with its measured "
             f"recipe, on image rows ({EMBEDDING_MODEL}) with a recipe litetune has measured on "
-            "one dataset; "
+            "one dataset; --epochs, --learning-rate, --batch-size, --seed and (text rows "
+            "only) --max-seq-length set those recipes' values, and the other LLM flags are "
+            "refused; "
             "--tasks trains several image decisions into one fine-tune, one head each. "
             "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy, "
-            "or a local GR00T N1.7 policy directory given as --model, with LeRobot's "
+            "or a local GR00T N1.7 or π0.5 policy directory given as --model, with LeRobot's "
             "lerobot-train, full or LoRA (merged). "
+            "--data a split.json prepare wrote with a Whisper as --base-model trains that "
+            "Whisper on the speech rows, LoRA merged by default. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -928,7 +971,8 @@ def _add_tune(sub) -> None:
         "--method",
         choices=list(METHODS),
         help="default full, which refuses --lora-rank, --lora-alpha, --lora-dropout and "
-        "--adapter-targets; lora on CUDA holds the base in 4 bits (QLoRA) per --quantized-base",
+        "--adapter-targets; lora on CUDA or a Mac's GPU holds the base in 4 bits (QLoRA) per "
+        "--quantized-base",
     )
     tune.add_argument("--revision", help="pin the base checkpoint's revision")
     tune.add_argument(
@@ -980,36 +1024,54 @@ def _add_tune(sub) -> None:
         "--learning-rate",
         type=float,
         help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 for full; for lora, "
-        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7)",
+        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7; π0.5: 2.5e-5 for both; Whisper: 1e-5 for full, "
+        "1e-3 for lora; an embedding model: 2e-5)",
     )
     tune.add_argument(
         "--epochs",
         type=float,
         help="default 1; a part of an epoch is rounded up to whole optimiser steps "
-        "(VLA: 20,000 steps; GR00T N1.7: 10,000)",
+        "(VLA: 20,000 steps; GR00T N1.7: 10,000; π0.5: 30,000; Whisper: 5; an embedding model: "
+        "2, whole epochs only, 3 with --tasks)",
     )
-    tune.add_argument("--batch-size", type=int, help="default 8 (VLA: 64; GR00T N1.7: 32)")
+    tune.add_argument(
+        "--batch-size",
+        type=int,
+        help="default 8 (VLA: 64; GR00T N1.7: 32; π0.5: 64; Whisper: 16; an embedding model: 8, "
+        "16 on an image split)",
+    )
     tune.add_argument(
         "--micro-batch-size",
         type=int,
         help=(
             "examples per forward pass while accumulating one optimiser batch; defaults to "
-            "--batch-size on CPU/CUDA and 1 on MPS"
+            "--batch-size on CPU/CUDA and 1 on MPS (VLA and Whisper: the whole batch; a VLA "
+            "micro-batch divides the batch)"
         ),
     )
-    tune.add_argument("--max-seq-length", type=int, help="default 1024")
+    tune.add_argument(
+        "--max-seq-length",
+        type=int,
+        help=(
+            "default 1024 (an embedding model: 128, text splits only; a VLA or Whisper run "
+            "refuses it and says why)"
+        ),
+    )
     tune.add_argument("--seed", type=int, help="default 0")
-    tune.add_argument("--lora-rank", type=int, help="default 16 (VLA: 64)")
-    tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64)")
-    tune.add_argument("--lora-dropout", type=float, help="default 0.05")
+    tune.add_argument("--lora-rank", type=int, help="default 16 (VLA: 64; π0.5: 16)")
+    tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64; π0.5: 8)")
+    tune.add_argument(
+        "--lora-dropout", type=float, help="default 0.05 (a VLA run refuses it and says why)"
+    )
     tune.add_argument(
         "--quantized-base",
         choices=QUANTIZED_BASE_CHOICES,
         help=(
-            "with --method lora on CUDA: hold the frozen base in 4 bits (NF4, as QLoRA does) "
-            "while the adapter trains. auto, the default, does so only when the base's bfloat16 "
-            "weights do not fit the GPU; nf4 always, for a base that fits and runs out of memory "
-            "on long rows; none never. Measured where both fit, 4 bits scored lower"
+            "with --method lora on CUDA or a Mac's GPU: hold the frozen base in 4 bits (NF4, as "
+            "QLoRA does) while the adapter trains. auto, the default, does so only when the "
+            "base's weights do not fit the GPU in the dtype the run trains in (on a Mac, "
+            "Metal's recommended working set); nf4 always, for a base that fits and runs out of "
+            "memory on long rows; none never. Measured where both fit, 4 bits scored lower"
         ),
     )
     tune.add_argument(
@@ -1055,7 +1117,8 @@ def _add_tune(sub) -> None:
             "default bfloat16, or float32 when training on Apple's GPU (mps): the dtype the "
             "float reference loads at; only that default has had a guarded MPS training run, "
             "and neither dtype has an MPS quality result. The report records what was declared "
-            "and what the run trained in"
+            "and what the run trained in. GR00T and π0.5: float32 or bfloat16, default the "
+            "policy's; Whisper and an embedding model: float32 only"
         ),
     )
     tune.add_argument("--attn-implementation", help="default eager")
@@ -1135,6 +1198,11 @@ def _onnx_recipe(value: str) -> str:
     return value
 
 
+# A Whisper's whole convert, `stt_litert.DEFAULT_TIMEOUT_S` and `stt_onnx.DEFAULT_TIMEOUT_S`,
+# written out so the help does not import either (`tests/test_cli.py` ties them).
+WHISPER_TIMEOUT_S = 28800
+
+
 def _add_convert_onnx(formats) -> None:
     convert = formats.add_parser(
         "onnx",
@@ -1143,12 +1211,15 @@ def _add_convert_onnx(formats) -> None:
                 "path of a local checkpoint directory (a Hub id is not downloaded here)",
                 f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}; a SmolVLA "
                 f"policy's export {VLA_ONNX_TIMEOUT_S}, a GR00T N1.7 policy's "
-                f"{GROOT_ONNX_TIMEOUT_S}). When given, it also bounds int4-tuned's GPTQ step and "
-                "its tuning, each; without it they have no time limit. Provisioning an "
+                f"{GROOT_ONNX_TIMEOUT_S}, a π0.5 policy's {PI05_ONNX_TIMEOUT_S}; a Whisper's "
+                f"whole build, its int4 training included, {WHISPER_TIMEOUT_S}). When given, it "
+                "also bounds int4-tuned's GPTQ step and its tuning, each; without it they have no "
+                "time limit. Provisioning an "
                 f"environment has its own budget, {PROVISION_TIMEOUT_S} s",
                 "do not build the pinned onnx-export environment (vla for a SmolVLA policy, "
-                "vla-groot for a GR00T N1.7 one); use it as it is. Without it the "
-                "first run installs the toolchain, which takes minutes and needs the network",
+                "vla-groot for a GR00T N1.7 one, vla-pi05 for a π0.5 one); use it as it is. "
+                "Without it the first run installs the toolchain, which takes minutes and needs "
+                "the network",
                 "the `metrics.json` a `tune` run wrote: the base model it names is the "
                 "checkpoint's identity, checked against its config.json. Pass `--base-model` "
                 "instead if you did not train here",
@@ -1162,15 +1233,25 @@ def _add_convert_onnx(formats) -> None:
             "loads (genai_config.json, model.onnx -- for a picture model also vision.onnx and "
             "embeddings.onnx -- the tokenizer files and a convert.json), built by "
             "onnxruntime-genai 0.20.0's model builder (for SmolVLM2 and InternVL3 its decoder, "
-            "the rest in litetune's own layout) for each --recipe and each execution "
+            "the rest in litetune's own layout; for Gemma 4 and Nemotron 3.5 Bolt, Microsoft's "
+            "mobius exporter, whose folder holds decoder/, embedding/, vision_encoder/ and, for a "
+            "checkpoint that takes audio, audio_encoder/) for each --recipe and each execution "
             "provider it works on -- the CPU, CUDA and WebGPU -- into <output-dir>/<provider>-"
             "<recipe>/; its genai_config.json opens the session on that provider. "
             "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
             "webgpu-* folder. A robot policy's directory (SmolVLA) is exported instead as one "
             "ONNX graph per recipe -- fp32, fp16 (float16 weights), int8 (8-bit MatMulNBits "
             "weights, computed in int8 at accuracy_level 4) or int4 (MatMulNBits, by GPTQ on the "
-            "split a tune output records) -- into <output-dir>/<recipe>/; a GR00T N1.7 "
-            "policy's as five graphs per recipe, embed, vision, llm, head_prefix and head_step. "
+            "split a tune output records, else on prepare's default split of the training dataset "
+            "the policy names) -- into "
+            "<output-dir>/<recipe>/; a GR00T N1.7 policy's as five graphs per recipe, embed, "
+            "vision, llm, head_prefix and head_step; a π0.5 policy's as four, embed, vision, "
+            "prefix and step, the denoising loop run by the host; a GR00T or π0.5 policy's int4 "
+            "by GPTQ graph by graph, each graph calibrated on the activations of the graphs "
+            "before it already quantized. "
+            "A Whisper's (tiny, base or small) is exported as an encoder and a decoder per "
+            "provider and precision, fp32, fp16, int8 or int4, into <output-dir>/<provider>-"
+            "<precision>/. "
             "A bge-small-en-v1.5 fine-tune is exported as one graph per recipe, token ids and "
             "attention mask to the normalised sentence_embedding, with its tokenizer files and a "
             "convert.json, into <output-dir>/<recipe>/. "
@@ -1199,14 +1280,20 @@ def _add_convert(sub) -> None:
     formats = sub.add_parser(
         "convert",
         help="checkpoint to .litertlm bundles (convert litertlm) or onnxruntime-genai folders "
-        "(convert onnx); a robot policy to LiteRT or ONNX files",
+        "(convert onnx); a Whisper to .litertlm, bare .tflite or onnxruntime-genai folders; a "
+        "robot policy "
+        "to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
             f"{CONVERT_FORMATS}. A robot policy takes both: SmolVLA as one LiteRT file for "
             "LiteRT's CompiledModel or one ONNX graph per recipe, GR00T N1.7 as four LiteRT "
-            "graphs or five ONNX graphs per recipe."
+            "graphs or five ONNX graphs per recipe, π0.5 as four of either. A Whisper takes "
+            "all three: one .litertlm per precision, holding a LiteRT graph with two "
+            "signatures, encode and decode; that graph as a bare model.tflite per precision "
+            "(convert tflite); or an "
+            "onnxruntime-genai folder per provider and precision."
         ),
-    ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
+    ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx,tflite}")
     no_provision = (
         "do not build the pinned export environment (and, with --npu, the NPU compiler's: "
         "npu-llm, npu-qualcomm, npu-intel or npu-vla); use them as they are. Without it the "
@@ -1224,7 +1311,9 @@ def _add_convert(sub) -> None:
         f"each SoC's compile (default {NPU_TIMEOUT_S}); for an LLM checkpoint it bounds the whole "
         f"run, the export and every SoC's compile (default {NPU_LLM_TIMEOUT_S}). A SmolVLA "
         f"policy's export and its NPU compile: default {VLA_NPU_TIMEOUT_S} each; a GR00T N1.7 "
-        f"policy's export: default {GROOT_TIMEOUT_S}. Provisioning an "
+        f"policy's export: default {GROOT_TIMEOUT_S}; a π0.5 policy's: default "
+        f"{PI05_TIMEOUT_S}; a Whisper's whole conversion, its int4 training included: default "
+        f"{WHISPER_TIMEOUT_S}. Provisioning an "
         f"environment has its own budget, {PROVISION_TIMEOUT_S} s"
     )
     train_metrics = (
@@ -1257,7 +1346,12 @@ def _add_convert(sub) -> None:
             "recipe for LiteRT's CompiledModel, model.tflite in <output-dir>/<recipe>/, where "
             "fp16, int8 and int4 stand for the policy path's own recipes (docs/formats.md); a "
             "GR00T N1.7 policy's as four graphs per recipe, embed.tflite, vision.tflite, "
-            "llm.tflite and head.tflite. "
+            "llm.tflite and head.tflite; a π0.5 policy's as embed.tflite, vision.tflite, "
+            "prefix.tflite and head.tflite. "
+            "A Whisper's (tiny, base or small) is exported per precision, fp32, fp16, int8 or "
+            "int4, as <output-dir>/<precision>/model.litertlm: one LiteRT graph with two "
+            "signatures, encode and decode, its speech-to-text metadata and the checkpoint's "
+            "tokenizer, with the tokenizer and processor files beside it. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1359,7 +1453,8 @@ def _add_convert(sub) -> None:
             "text-vision file for the SoC in place of its text encoder, everything else of "
             "that file kept; no such file has run on a device. "
             f"One of {', '.join(NPU_SOCS)}. {', '.join(VLA_NPU_SOCS)} (a SmolVLA policy, on Linux "
-            "x86-64): the policy compiled in float16 for that robot board's NPU, into "
+            "x86-64, or on a Mac in a Linux x86-64 container where Docker runs): the policy "
+            "compiled in float16 for that robot board's NPU, into "
             "<output-dir>/npu-<SOC>/model.tflite with its own convert.json. PTL or LNL (an "
             "embedding checkpoint, on Windows x86-64 with Python 3.12 to 3.14): the int8 graft's "
             "text encoder compiled for that Intel NPU -- RMSNorm rewritten to stay inside "
@@ -1390,9 +1485,14 @@ def _add_convert(sub) -> None:
             "nothing, and with fewer than 16 its int4 is rounded to nearest and int4-tuned is "
             "not made. With --lora-slots (recipe dynamic_wi4b32_afp32): the rows the shared "
             "base is calibrated on, best the union of the training splits of the tasks its "
-            "adapters are for; without it, rows the model writes itself. VLA policies, for "
-            "int4: the split.json `prepare` wrote, whose training episodes give the 256 frames "
-            "GPTQ calibrates on; by default the split `tune` recorded"
+            "adapters are for; without it, rows the model writes itself. A VLA policy (SmolVLA, "
+            "pi0.5, GR00T N1.7), for int4: the split.json `prepare` wrote, whose training "
+            "episodes give the frames GPTQ calibrates on. Without it, the split `tune` recorded "
+            "beside a tune output; for a policy that is no tune output, the split `prepare` "
+            "makes with its defaults from the dataset the policy's train_config.json names. "
+            "Where none of these gives a split, int4 is not written and the other recipes are. "
+            "A split given here that cannot be read is an error: the run stops before it "
+            "converts anything"
         ),
     )
     convert.add_argument(
@@ -1478,6 +1578,50 @@ def _add_convert(sub) -> None:
         ),
     )
     _add_convert_onnx(formats)
+    _add_convert_tflite(formats)
+
+
+def _add_convert_tflite(formats) -> None:
+    names = _tflite_family_names()
+    convert = formats.add_parser(
+        "tflite",
+        parents=[
+            _convert_shared(
+                "HF id or path of the checkpoint",
+                "seconds the conversion may run (default: the family's own, as for "
+                f"`convert litertlm`; a Whisper's whole conversion, its int4 training included, "
+                f"{WHISPER_TIMEOUT_S})",
+                "do not build the pinned export environment; use it as it is. Without it the "
+                "first run installs the toolchain, which takes minutes and needs the network",
+                "the `metrics.json` a `tune` run wrote. Pass `--base-model` instead if you did "
+                "not train here",
+                "one directory per precision, <precision>/model.tflite",
+            )
+        ],
+        help=f"checkpoint to a bare .tflite folder per precision ({names})",
+        description=(
+            "Write a checkpoint as bare LiteRT files, one folder per precision holding "
+            "model.tflite and what the family's runtime reads beside it, for an app that loads "
+            f"a .tflite with LiteRT's CompiledModel rather than a .litertlm. Families: {names}. "
+            "A Whisper is written at fp32, fp16, int8 or int4 as <output-dir>/<precision>/"
+            "model.tflite, the graph `convert litertlm` packs into its .litertlm, from the same "
+            "export and the same trained int4 weights, with the checkpoint's tokenizer and "
+            "processor files beside it. "
+            "Any other checkpoint is refused before anything runs. `litetune verify --model "
+            f"<folder>` measures what it wrote. {STAGE_EXIT_CODE_HELP}"
+        ),
+    )
+    convert.add_argument(
+        "--recipe",
+        action="append",
+        metavar="NAME",
+        help="a precision to write; repeat it. Which ones a family takes is the family's",
+    )
+    convert.add_argument(
+        "--calibration-data",
+        type=Path,
+        help="the rows a family's int4 calibrates on, where it reads any",
+    )
 
 
 def _add_bundle(sub) -> None:
@@ -1766,7 +1910,59 @@ def _report(payload: dict[str, Any], render: Callable[[], Sequence[str]], as_jso
 # ---------------------------------------------------------------------------
 
 
+# `verify`'s flags a Whisper run does not read: recorded as not applied, as the VLA path does.
+_NOT_FOR_STT_VERIFY = (
+    ("prompt_mode", "--prompt-mode"),
+    ("contract", "--contract"),
+    ("declarations", "--declarations"),
+    ("calibration", "--calibration"),
+    ("float_twin", "--float-twin"),
+    ("lora_file", "--lora-file"),
+    ("train_data", "--train-data"),
+    ("base_litertlm", "--base-litertlm"),
+    ("max_tokens", "--max-tokens"),
+)
+
+
+def _verify_stt(args: argparse.Namespace) -> int:
+    """`verify` of a converted Whisper against its checkpoint (`stt_verify`), chosen by what
+    --model and --reference are, not by a flag."""
+    from litetune import stt_verify
+
+    if args.scorer not in (None, stt_verify.SCORER):
+        raise stt_verify.SttVerifyError(
+            f"--scorer {args.scorer}: a Whisper's transcripts are scored by {stt_verify.SCORER}"
+        )
+    if args.reference_role != ReferenceRole.FLOAT_TWIN.value:
+        raise stt_verify.SttVerifyError(
+            "--reference-role: a Whisper run compares the file with the checkpoint it was "
+            "converted from (float_twin)"
+        )
+    request = stt_verify.SttVerifyRequest(
+        model=args.model,
+        reference=args.reference,
+        data=args.data,
+        backend=args.backend,
+        limit=args.limit,
+        max_conversion_cost=args.max_conversion_cost,
+        with_base=args.with_base,
+        threads=args.threads,
+        dump_rows=args.dump_rows,
+        not_applicable=tuple(
+            flag for name, flag in _NOT_FOR_STT_VERIFY if getattr(args, name, None) is not None
+        ),
+    )
+    run = stt_verify.run_stt_verify(request, _stream())
+    code = EXIT_CODES[Status(run.status)]
+    delivered = _report(run.manifest, lambda: stt_verify.summarise(run.manifest), args.json)
+    return code if delivered else EXIT_CODES[Status.ERROR]
+
+
 def _verify(args: argparse.Namespace) -> int:
+    from litetune import stt_verify
+
+    if stt_verify.is_stt_run(args.model, args.reference):
+        return _verify_stt(args)
     events = _stream()
     request = VerifyRequest(
         model=args.model,
@@ -1982,7 +2178,7 @@ def summarise(manifest: dict) -> list[str]:
             f"  constrained to the schema: exact match {_num(exact.get('value'))} "
             f"±{_num(exact.get('ci95'))} (n={exact.get('n', '?')}), schema-valid "
             f"{_num(valid.get('value'))}; against the reference {_num(cost.get('value'))} "
-            f"±{_num(cost.get('ci95'))}"
+            f"{interval_text(cost) or '±' + _num(cost.get('ci95'))}"
         )
         if constrained.get("held_all") is False:
             lines.append(f"  {'':<9}  did not hold — {constrained.get('held')}")
@@ -2037,7 +2233,10 @@ def summarise(manifest: dict) -> list[str]:
         else:
             moved = "did not change the score"
         lines.append(
-            f"  grammar_effect: the grammar {moved} ±{_num(grammar.get('ci95'))}{resolved}"
+            f"  grammar_effect: the grammar {moved} "
+            # Raised is stated as minus the value, so its interval is the negated one.
+            f"{interval_text(grammar, negated=value < 0) or '±' + _num(grammar.get('ci95'))}"
+            f"{resolved}"
         )
 
     for name, value in _mapping(manifest.get("attribution")).items():
@@ -2047,7 +2246,7 @@ def summarise(manifest: dict) -> list[str]:
             resolved = "" if value.get("resolved") else "  (unresolved at this sample size)"
             lines.append(
                 f"  {name}: {_num(value.get('value'), signed=True)} "
-                f"±{_num(value.get('ci95'))}{resolved}"
+                f"{interval_text(value) or '±' + _num(value.get('ci95'))}{resolved}"
             )
         else:
             lines.append(f"  {name}: unavailable — {value.get('reason')}")
@@ -2156,6 +2355,8 @@ def _token_counter(args: argparse.Namespace) -> HuggingFaceTokenCounter | None:
 def _prepare(args: argparse.Namespace) -> int:
     if looks_like_lerobot_dataset(args.data):
         return _prepare_vla(args)
+    if args.base_model is not None and stt_dataset.is_stt_model(args.base_model):
+        return _prepare_stt(args)
     events = _stream()
     counter = _token_counter(args)
     request = PrepareRequest(
@@ -2223,6 +2424,46 @@ def _prepare_vla(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
+def _prepare_stt(args: argparse.Namespace) -> int:
+    """`prepare --base-model <Whisper>`: speech rows split by group or clip (`stt_prepare`).
+
+    Chosen by the base model, not by a flag. The text-only flags are refused by name.
+    """
+    from litetune import stt_prepare
+
+    given = [
+        flag
+        for name, flag in (
+            ("context_length", "--context-length"),
+            ("tokenizer", "--tokenizer"),
+            ("tokenizer_revision", "--tokenizer-revision"),
+            ("declarations", "--declarations"),
+            ("questions", "--questions"),
+            ("calibration_fraction", "--calibration-fraction"),
+            ("calibration_size", "--calibration-size"),
+        )
+        if getattr(args, name) is not None
+    ]
+    if given:
+        raise stt_dataset.SttError(
+            f"{', '.join(given)}: --base-model is a Whisper, which takes speech rows; "
+            "these flags apply to text rows only"
+        )
+    request = stt_prepare.SttPrepareRequest(
+        data=args.data,
+        output_dir=args.output_dir,
+        base_model=args.base_model,
+        seed=args.seed,
+        heldout_fraction=args.heldout_fraction,
+        heldout_size=args.heldout_size,
+        min_heldout_examples=args.min_heldout_examples,
+    )
+    result = stt_prepare.run_stt_prepare(request, _stream())
+    if not _report(result.as_dict(), lambda: stt_prepare.summarise(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
 def summarise_prepare(result: PrepareResult) -> list[str]:
     lines = [f"outcome: {result.outcome.value}"]
     if result.train is not None and result.heldout is not None:
@@ -2274,8 +2515,9 @@ def summarise_prepare(result: PrepareResult) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-# The `tune` flags only the LLM recipe reads, by `argparse` dest, with how they
-# are typed. Each is None (False for the switch) unless it was given.
+# The `tune` flags of the LLM recipe, by `argparse` dest; an embedding run reads
+# `_EMBEDDING_RECIPE_FLAGS` of them and refuses the rest. Each is None (False
+# for the switch) unless it was given.
 _LLM_ONLY_TUNE_FLAGS = (
     ("method", "--method"),
     ("prompt_mode", "--prompt-mode"),
@@ -2295,6 +2537,19 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("adapter_targets", "--adapter-targets"),
     ("quantized_base", "--quantized-base"),
 )
+
+
+def _given(value: object) -> bool:
+    """Whether a flag was given: None, or False for a switch, is not; a given 0 is.
+
+    `0 in (None, False)` is true, so that test let `--lora-rank 0` through unread.
+    """
+    return value is not None and value is not False
+
+
+# The flags above that an embedding run reads, over its recipe's values
+# (`EmbeddingTuneRequest.overrides`); the rest of them it refuses by name.
+_EMBEDDING_RECIPE_FLAGS = ("learning_rate", "epochs", "batch_size", "seed", "max_seq_length")
 
 # The flags above that configure a LoRA adapter, which `--method full` refuses.
 _LORA_ONLY_TUNE_FLAGS = (
@@ -2327,6 +2582,8 @@ def _tune(args: argparse.Namespace) -> int:
         return _tune_embedding(args)
     if args.data is not None and is_vla_split(args.data):
         return _tune_vla(args)
+    if args.data is not None and stt_dataset.is_stt_split(args.data):
+        return _tune_stt(args)
     if args.heldout is not None:
         raise TuneError(f"--heldout is read only with --model {EMBEDDING_MODEL}")
     if args.tasks is not None:
@@ -2455,11 +2712,14 @@ def summarise_tune(result: TuneResult) -> list[str]:
 
 
 def _tune_embedding(args: argparse.Namespace) -> int:
-    """`tune --model <an embedding model>`: the measured embedding recipe, nothing else.
+    """`tune --model <an embedding model>`: the measured embedding recipe.
 
-    Every LLM flag that was given is refused by name rather than ignored: the
-    recipe takes no overrides (`embedding_tune.RECIPE`), and a flag that
-    silently changed nothing reads as one that took effect.
+    Without a flag the run is the recipe as measured (`embedding_tune.RECIPE`,
+    the image ones for an image split). `--learning-rate`, `--epochs`,
+    `--batch-size`, `--seed` and `--max-seq-length` set the recipe's own values
+    (`_EMBEDDING_RECIPE_FLAGS`); every other LLM flag that was given is refused
+    by name rather than ignored, as a flag that silently changed nothing reads
+    as one that took effect.
     """
     if args.resume:
         # Refused by name rather than folded into the list below: it is not a
@@ -2469,13 +2729,19 @@ def _tune_embedding(args: argparse.Namespace) -> int:
             "there is nothing to resume; run it again without the flag to start from the beginning"
         )
     given = [
-        flag for name, flag in _LLM_ONLY_TUNE_FLAGS if getattr(args, name) not in (None, False)
+        flag
+        for name, flag in _LLM_ONLY_TUNE_FLAGS
+        if name not in _EMBEDDING_RECIPE_FLAGS and _given(getattr(args, name))
     ]
     if given:
         raise EmbeddingTuneError(
             f"{', '.join(given)}: --model {args.model} trains with the measured embedding "
-            "recipe (full fine-tune with a classifier head, lr 2e-5, batch 8, 2 epochs, at most "
-            "128 tokens, seed 0, float32), which these flags do not apply to"
+            "recipe (full fine-tune with a classifier head), which these flags do not apply to; "
+            "--learning-rate, --epochs, --batch-size, --seed and --max-seq-length set its values"
+        )
+    if args.epochs is not None and not (math.isfinite(args.epochs) and args.epochs.is_integer()):
+        raise EmbeddingTuneError(
+            f"--epochs {args.epochs:g}: an embedding run trains whole epochs; pass a whole number"
         )
     if args.dtype not in (None, "float32"):
         raise EmbeddingTuneError(
@@ -2522,6 +2788,11 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         timeout_s=args.timeout_s if args.timeout_s is not None else TuneRequest.timeout_s,
         auto_provision=not args.no_provision,
         vision_tokens=args.vision_tokens,
+        learning_rate=args.learning_rate,
+        batch_size=args.batch_size,
+        epochs=int(args.epochs) if args.epochs is not None else None,
+        seed=args.seed,
+        max_seq_length=args.max_seq_length,
     )
     result = run_embedding_tune(request, events=events)
     if result.run_id is not None:
@@ -2538,19 +2809,21 @@ def _tune_embedding(args: argparse.Namespace) -> int:
 def _tune_vla(args: argparse.Namespace) -> int:
     """`tune --data <VLA split.json>`: a LeRobot policy trained with `lerobot-train` (`vla_tune`).
 
-    Chosen by the split prepare wrote, not by a flag. Every LLM flag that was given is
-    refused by name rather than ignored.
+    Chosen by the split prepare wrote, not by a flag. Every LLM flag this path does not read
+    that was given is refused by name rather than ignored; a recipe flag LeRobot gives it no way
+    to set (`vla_tune.UNSET_RECIPE_FLAGS`), with the reason.
     """
     from litetune import vla_tune
 
-    given = [
-        flag for name, flag in vla_tune.LLM_ONLY_FLAGS if getattr(args, name) not in (None, False)
-    ]
+    given = [flag for name, flag in vla_tune.LLM_ONLY_FLAGS if _given(getattr(args, name))]
     if given:
         raise vla_tune.VlaTuneError(
             f"{', '.join(given)}: --data is a VLA split, which trains a LeRobot policy; "
             "these flags apply to the LLM path only"
         )
+    for name, flag, why in vla_tune.UNSET_RECIPE_FLAGS:
+        if _given(getattr(args, name)):
+            raise vla_tune.VlaTuneError(f"{flag}: a VLA run cannot set it: {why}")
     request = vla_tune.VlaTuneRequest(
         model=args.model,
         data=args.data,
@@ -2560,8 +2833,10 @@ def _tune_vla(args: argparse.Namespace) -> int:
         lora_alpha=args.lora_alpha,
         learning_rate=args.learning_rate,
         batch_size=args.batch_size,
+        micro_batch_size=args.micro_batch_size,
         epochs=args.epochs,
         seed=args.seed,
+        dtype=args.dtype,
         revision=args.revision,
         timeout_s=args.timeout_s if args.timeout_s is not None else vla_tune.DEFAULT_TIMEOUT_S,
         auto_provision=not args.no_provision,
@@ -2574,6 +2849,51 @@ def _tune_vla(args: argparse.Namespace) -> int:
         events.artifact(str(report), name="tune.json")
     if not _report(
         jsonfile.finite(result.as_dict()), lambda: vla_tune.summarise(result), args.json
+    ):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _tune_stt(args: argparse.Namespace) -> int:
+    """`tune --data <speech split.json>`: a Whisper checkpoint trained and merged (`stt_tune`).
+
+    Chosen by the split prepare wrote, not by a flag. Every flag this path does not read is
+    refused by name rather than ignored; `--max-seq-length` with the reason
+    (`stt_tune.UNSET_RECIPE_FLAGS`).
+    """
+    from litetune import stt_tune
+
+    given = [flag for name, flag in stt_tune.OTHER_FLAGS if _given(getattr(args, name, None))]
+    if given:
+        raise stt_tune.SttTuneError(
+            f"{', '.join(given)}: --data is a speech split, which trains a Whisper checkpoint; "
+            "these flags apply to the LLM path only"
+        )
+    for name, flag, why in stt_tune.UNSET_RECIPE_FLAGS:
+        if _given(getattr(args, name, None)):
+            raise stt_tune.SttTuneError(f"{flag}: a Whisper run has no value to set: {why}")
+    request = stt_tune.SttTuneRequest(
+        model=args.model,
+        data=args.data,
+        output_dir=args.output_dir,
+        method=args.method or stt_tune.DEFAULT_METHOD,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
+        learning_rate=args.learning_rate,
+        batch_size=args.batch_size,
+        micro_batch_size=args.micro_batch_size,
+        epochs=args.epochs,
+        seed=args.seed,
+        dtype=args.dtype,
+        revision=args.revision,
+        timeout_s=args.timeout_s if args.timeout_s is not None else stt_tune.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    events = _stream()
+    result = stt_tune.run_stt_tune(request, events)
+    if not _report(
+        jsonfile.finite(result.as_dict()), lambda: stt_tune.summarise(result), args.json
     ):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
@@ -2689,9 +3009,19 @@ def _embedding_record(model: str) -> EmbeddingRecord | None:
     if read is None or read[0].get("direction") != DIRECTION:
         return None
     try:
-        return EmbeddingRecord.from_dict(read[0], str(read[1]))
+        record = EmbeddingRecord.from_dict(read[0], str(read[1]))
     except ValueError as exc:
         raise EmbeddingExportError(str(exc)) from exc
+    # The single decision is parsed as `verify` parses it, so a record `verify`
+    # would refuse is refused before anything runs (a multi-task record's
+    # decisions are parsed by `from_dict`).
+    if not record.tasks:
+        problem = single_decision_problem(
+            record.decision, record.decision_sha256, record.labels, str(read[1])
+        )
+        if problem is not None:
+            raise EmbeddingExportError(problem)
+    return record
 
 
 # `convert`'s flags for an LLM, which an embedding checkpoint's graft does not read.
@@ -2773,6 +3103,10 @@ def _convert_lora(args: argparse.Namespace) -> int:
         return OUTCOME_EXIT_CODES[written.checks.outcome]
     if not args.recipe:
         raise NoRecipesRequested("--lora-slots needs --recipe; there is no default recipe")
+    # The recorded decision is checked as a plain convert checks it, before the exporter
+    # provisions anything or runs a script (`--for-base` checks the adapter's record in
+    # `convert_adapter`).
+    recorded_decision(args.model)
     if args.calibration_data is not None and not any(
         readback_recipe(r) is not None for r in args.recipe
     ):
@@ -2839,6 +3173,8 @@ def _convert_onnx(args: argparse.Namespace) -> int:
     graph per recipe (`vla_convert`). Its parser takes none of `convert litertlm`'s flags."""
     if is_vla_policy(Path(args.model)):
         return _convert_vla_onnx(args)
+    if stt_dataset.is_stt_model(args.model):
+        return _convert_stt_onnx(args)
     record = _embedding_record(args.model)
     if record is not None and _exported_family(record):
         return _convert_encoder(args, record, "onnx")
@@ -2853,6 +3189,34 @@ def _convert_onnx(args: argparse.Namespace) -> int:
     )
     result = run_onnx_export(request, events=_stream())
     if not _report(result.as_dict(), lambda: summarise_onnx(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _convert_stt_onnx(args: argparse.Namespace) -> int:
+    """`convert onnx --model <Whisper>`: one onnxruntime-genai Whisper folder per provider and
+    precision (`stt_onnx`), chosen by what the checkpoint is, not by a flag."""
+    from litetune import stt_onnx
+
+    given = [
+        flag
+        for name, flag in (("base_model", "--base-model"), ("train_metrics", "--train-metrics"))
+        if getattr(args, name) is not None
+    ]
+    if given:
+        raise stt_onnx.SttOnnxError(
+            f"{', '.join(given)}: {args.model} is a Whisper, which records its own base; "
+            "these flags apply to LLM checkpoints only"
+        )
+    request = stt_onnx.SttOnnxRequest(
+        model=args.model,
+        output_dir=args.output_dir,
+        recipes=tuple(args.recipe or ()),
+        timeout_s=args.timeout_s if args.timeout_s is not None else stt_onnx.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    result = stt_onnx.run_stt_onnx(request, events=_stream())
+    if not _report(result.as_dict(), lambda: stt_onnx.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 
@@ -2890,6 +3254,26 @@ def _convert_vla_onnx(args: argparse.Namespace) -> int:
         if not _report(grooted.as_dict(), lambda: vla_groot_onnx.summarise(grooted), args.json):
             return EXIT_CODES[Status.ERROR]
         return OUTCOME_EXIT_CODES[grooted.outcome]
+    from litetune import vla_pi05
+
+    if vla_pi05.is_pi05_policy(Path(args.model)):
+        # π0.5: four graphs, the denoising loop on the host, its own environment and report
+        # (`vla_pi05_onnx`).
+        from litetune import vla_pi05_onnx
+
+        prequest = vla_pi05_onnx.Pi05OnnxExportRequest(
+            model=args.model,
+            output_dir=args.output_dir,
+            recipes=tuple(args.recipe or ()),
+            timeout_s=(
+                args.timeout_s if args.timeout_s is not None else vla_pi05_onnx.DEFAULT_TIMEOUT_S
+            ),
+            auto_provision=not args.no_provision,
+        )
+        pied = vla_pi05_onnx.run_pi05_onnx_export(prequest, events=_stream())
+        if not _report(pied.as_dict(), lambda: vla_pi05_onnx.summarise(pied), args.json):
+            return EXIT_CODES[Status.ERROR]
+        return OUTCOME_EXIT_CODES[pied.outcome]
     request = vla_convert.VlaOnnxExportRequest(
         model=args.model,
         output_dir=args.output_dir,
@@ -2939,18 +3323,19 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
             "--recipe, --output-dir, --npu, --calibration-data, --timeout-s and --no-provision; "
             "these flags apply to LLM and embedding checkpoints"
         )
-    from litetune import vla_groot
+    from litetune import vla_groot, vla_pi05
 
     groot = vla_groot.is_groot_policy(Path(args.model))
+    pi05 = vla_pi05.is_pi05_policy(Path(args.model))
     if args.npu:
-        return _convert_vla_npu(args, groot)
-    if groot and args.calibration_data is not None:
-        # Refused rather than ignored: GR00T's int4 is rounded to nearest, GPTQ runs for SmolVLA.
-        raise vla_litert.VlaLitertConvertError(
-            f"--calibration-data: {args.model} is a GR00T N1.7 policy, whose int4 weights are "
-            "rounded to nearest; GPTQ, which reads it, runs for a SmolVLA policy's int4"
-        )
-    default_timeout = vla_groot.DEFAULT_TIMEOUT_S if groot else vla_litert.DEFAULT_TIMEOUT_S
+        return _convert_vla_npu(args, groot, pi05)
+    default_timeout = (
+        vla_pi05.DEFAULT_TIMEOUT_S
+        if pi05
+        else vla_groot.DEFAULT_TIMEOUT_S
+        if groot
+        else vla_litert.DEFAULT_TIMEOUT_S
+    )
     request = vla_litert.VlaLitertExportRequest(
         model=args.model,
         output_dir=args.output_dir,
@@ -2965,13 +3350,58 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
         if not _report(grooted.as_dict(), lambda: vla_groot.summarise(grooted), args.json):
             return EXIT_CODES[Status.ERROR]
         return OUTCOME_EXIT_CODES[grooted.outcome]
+    if pi05:
+        # π0.5: four graphs, its own environment and report (`vla_pi05`).
+        pied = vla_pi05.run_pi05_litert_export(request, events=_stream())
+        if not _report(pied.as_dict(), lambda: vla_pi05.summarise(pied), args.json):
+            return EXIT_CODES[Status.ERROR]
+        return OUTCOME_EXIT_CODES[pied.outcome]
     result = vla_litert.run_vla_litert_export(request, events=_stream())
     if not _report(result.as_dict(), lambda: vla_litert.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
-def _convert_vla_npu(args: argparse.Namespace, groot: bool) -> int:
+def _convert_stt_litert(args: argparse.Namespace, fmt: str = "litertlm") -> int:
+    """`convert litertlm --model <Whisper>`: one `.litertlm` per precision (`stt_litert`),
+    chosen by what the checkpoint is, not by a flag; with `fmt` "tflite", `convert tflite`'s
+    bare `model.tflite` per precision from the same export."""
+    from litetune import stt_litert
+
+    given = [
+        flag
+        for name, flag in (*_NOT_FOR_VLA_LITERT, ("npu", "--npu"))
+        # `False` is `--no-externalize-embedder` given, and 0 a count given; `[]` is no `--flag`.
+        if getattr(args, name, None) is not None and getattr(args, name) != []
+    ]
+    if given:
+        raise stt_litert.SttConvertError(
+            f"{', '.join(given)}: {args.model} is a Whisper, whose LiteRT export "
+            f"(`litetune convert {fmt}`) reads only --recipe, --output-dir, --calibration-data, "
+            "--timeout-s and --no-provision"
+        )
+    request = stt_litert.SttConvertRequest(
+        model=args.model,
+        output_dir=args.output_dir,
+        recipes=tuple(args.recipe or ()),
+        calibration_data=args.calibration_data,
+        timeout_s=args.timeout_s if args.timeout_s is not None else stt_litert.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+        fmt=fmt,
+    )
+    result = stt_litert.run_stt_convert(request, events=_stream())
+    if not _report(result.as_dict(), lambda: stt_litert.summarise(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _convert_stt_tflite(args: argparse.Namespace) -> int:
+    """`convert tflite --model <Whisper>`: one bare `model.tflite` per precision, the graph
+    `convert litertlm` packs, with the checkpoint's tokenizer beside it (`stt_litert`)."""
+    return _convert_stt_litert(args, fmt="tflite")
+
+
+def _convert_vla_npu(args: argparse.Namespace, groot: bool, pi05: bool = False) -> int:
     """`convert litertlm --npu` of a VLA policy: the policy compiled per SoC, nothing else."""
     from litetune import vla_npu
 
@@ -2988,6 +3418,7 @@ def _convert_vla_npu(args: argparse.Namespace, groot: bool) -> int:
             timeout_s=args.timeout_s if args.timeout_s is not None else vla_npu.DEFAULT_TIMEOUT_S,
             auto_provision=not args.no_provision,
             groot=groot,
+            pi05=pi05,
         ),
         events=_stream(),
     )
@@ -3001,31 +3432,64 @@ def _tuned_int4_problem(args: argparse.Namespace) -> str | None:
     language model path's (`int4_tune`), for a checkpoint of one task."""
     if not any(recipe_tuned(r) for r in args.recipe or ()):
         return None
+    # In this order: each later question reads the checkpoint further.
     if is_vla_policy(Path(args.model)):
-        return (
-            "--recipe int4-tuned is for language models; a VLA policy's int4 is tuned already "
-            "where the export environment sees a GPU: --recipe int4"
-        )
+        return tuned_int4_problem(policy=True)
     if args.lora_slots is not None or args.for_base is not None:
-        return (
-            "--recipe int4-tuned tunes a checkpoint to its own float answers on its task's rows; "
-            "a LoRA base is shared by adapters of other tasks, and is not tuned"
-        )
+        return tuned_int4_problem(lora_base=True)
     if args.npu:
-        return "--recipe int4-tuned is block-32 int4, which --npu does not build"
-    if _embedding_record(args.model) is not None:
-        return "--recipe int4-tuned is for language models, not an embedding checkpoint"
-    return None
+        return tuned_int4_problem(npu=True)
+    return tuned_int4_problem(embedding=_embedding_record(args.model) is not None)
+
+
+class _TfliteFamily(NamedTuple):
+    """A family `convert tflite` writes: what it is called in help and refusals, how its
+    checkpoint is recognised from `--model`, and the handler that writes its folders."""
+
+    name: str
+    accepts: Callable[[str], bool]
+    convert: Callable[[argparse.Namespace], int]
+
+
+# The families with a bare .tflite form, tried in order; the first whose `accepts` takes
+# `--model` writes it. A family adds one row here and its own handler.
+TFLITE_FAMILIES: tuple[_TfliteFamily, ...] = (
+    _TfliteFamily(
+        "a Whisper (tiny, base or small)",
+        stt_dataset.is_stt_model,
+        _convert_stt_tflite,
+    ),
+)
+
+
+def _tflite_family_names() -> str:
+    return "; ".join(family.name for family in TFLITE_FAMILIES)
+
+
+def _convert_tflite(args: argparse.Namespace) -> int:
+    """`convert tflite`: the checkpoint's family writes it, or it is refused."""
+    for family in TFLITE_FAMILIES:
+        if family.accepts(args.model):
+            return family.convert(args)
+    raise TfliteConvertError(
+        f"{args.model} is not of a family convert tflite writes ({_tflite_family_names()}); "
+        "`litetune convert litertlm` writes its .litertlm bundles and `litetune convert onnx` "
+        "its ONNX folders"
+    )
 
 
 def _convert(args: argparse.Namespace) -> int:
     if args.format == "onnx":
         return _convert_onnx(args)
+    if args.format == "tflite":
+        return _convert_tflite(args)
     tuned_problem = _tuned_int4_problem(args)
     if tuned_problem is not None:
         raise EmbeddingExportError(tuned_problem)
     if is_vla_policy(Path(args.model)):
         return _convert_vla_litert(args)
+    if stt_dataset.is_stt_model(args.model):
+        return _convert_stt_litert(args)
     if args.lora_slot_targets is not None and args.lora_slots is None:
         # Refused rather than ignored: a plain convert or `--for-base` would
         # otherwise run as if the MLP slots had been asked for and not given.
@@ -3161,18 +3625,7 @@ def _exported_family(record: EmbeddingRecord) -> bool:
 # `convert`'s flags that an exported embedding family's export does not read: it writes the
 # checkpoint's own graphs, so there is no published file to name or quantize by --weights, no
 # NPU build, and no LLM option. `--recipe` picks its precisions.
-_NOT_FOR_ENCODER_EXPORT = (
-    ("calibration_data", "--calibration-data"),
-    ("cache_length", "--cache-length"),
-    ("flag", "--flag"),
-    ("externalize_embedder", "--externalize-embedder"),
-    ("train_metrics", "--train-metrics"),
-    ("base_model", "--base-model"),
-    ("weights", "--weights"),
-    ("npu", "--npu"),
-    ("base_litertlm", "--base-litertlm"),
-    ("base_litertlm_440m", "--base-litertlm-440m"),
-)
+_NOT_FOR_ENCODER_EXPORT = ENCODER_EXPORT_UNREAD_FLAGS
 
 
 def _convert_encoder(args: argparse.Namespace, record: EmbeddingRecord, fmt: str) -> int:
@@ -3629,6 +4082,7 @@ def _bundle_lora(args: argparse.Namespace) -> int:
         events=_stream(),
     )
     lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in result.checks.checks]
+    lines += [f"  note: {text}" for text in result.record.get("limitations", ())]
     _report({"checks": result.checks.as_dict(), "adapter": result.record}, lambda: lines, args.json)
     if result.artifact is None:
         # Nothing was bundled: the exit code is the check's.
@@ -3790,6 +4244,10 @@ def _bundle(args: argparse.Namespace) -> int:
         structured_output = structured.bundle_section(manifest)
     except structured.SchemaError as exc:
         raise BundleInputError(f"{args.verify_manifest}: {exc}") from exc
+    schema_note = None
+    if structured_output is not None:
+        schema_note = structured.schema_note(structured_output["schema"])
+        structured_output = structured.with_app_schema(structured_output)
     if structured_output is not None and args.declarations is not None:
         raise BundleInputError(
             "--verify-manifest measured a structured-output model, which answers with a JSON "
@@ -3807,6 +4265,25 @@ def _bundle(args: argparse.Namespace) -> int:
             "calls no tools; drop --declarations"
         )
     established_against, runtime_notes = _runtime_established(manifest, versions_from(envs.RUNTIME))
+    # A model trained on rows with a video: how an application sends it one, from the training
+    # record that says so.
+    try:
+        video = video_section(recorded.get(llm_video.RECORD_KEY), args.base_model, Path(args.model))
+    except VideoArtifactError as exc:
+        raise BundleInputError(str(exc)) from exc
+    except ContractError as exc:
+        raise BundleInputError(f"{args.train_metrics}: {exc}") from exc
+    if video is None and _measured_video(manifest):
+        raise BundleInputError(
+            f"{args.verify_manifest} measured rows with a video (harness.pictures.video), and "
+            + (
+                "no --train-metrics gives the training record"
+                if args.train_metrics is None
+                else f"{args.train_metrics} records no training on video"
+            )
+            + ": the contract's video block, how an application samples and sends the frames, "
+            "is read from that record, and a bundle without it would not say"
+        )
     contract = Contract(
         prompt_mode=prompt_mode,
         wire_convention=(WireConvention(args.wire_convention) if args.wire_convention else None),
@@ -3825,6 +4302,7 @@ def _bundle(args: argparse.Namespace) -> int:
         stop_tokens=stop_tokens,
         notes=tuple(args.note) + terminator_notes + (prompt_mode_note,),
         structured_output=structured_output,
+        video=video,
     )
     request = BundleRequest(
         output_dir=args.output_dir,
@@ -3841,6 +4319,7 @@ def _bundle(args: argparse.Namespace) -> int:
         attribution=manifest.get("attribution") or {},
         limitations=tuple(manifest.get("limitations") or ())
         + runtime_notes
+        + ((schema_note,) if schema_note is not None else ())
         + tuple(models.limitations_for(args.base_model))
         # Only when there are declarations to order. A model called without
         # tools cannot be affected by this, and a limitation that does not
@@ -3951,6 +4430,13 @@ def _decision_payload(manifest: dict[str, Any]) -> dict[str, Any] | None:
     return payload
 
 
+def _measured_video(manifest: Any) -> bool:
+    "Whether a verify manifest records rows with a video (`PictureInputs.as_dict`'s `video`)."
+    harness = manifest.get("harness") if isinstance(manifest, Mapping) else None
+    pictures = harness.get("pictures") if isinstance(harness, Mapping) else None
+    return isinstance(pictures, Mapping) and pictures.get("video") is not None
+
+
 def _check_decision(
     payload: dict[str, Any],
     manifest: dict[str, Any],
@@ -4014,7 +4500,7 @@ def summarise_bundle(result: BundleResult) -> list[str]:
             f"{str(contract.decision.get('section_sha256', '')).split(':')[-1][:16]}"
         )
         lines.append("  use it with:")
-        call = str(contract.decision.get("create_decider", ""))
+        call = str(contract.decision.get("dart", ""))
         lines.extend(f"    {line}" for line in call.splitlines())
     for check in result.checks.checks:
         if check.outcome is not Outcome.PASSED:

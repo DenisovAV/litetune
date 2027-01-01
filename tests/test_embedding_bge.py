@@ -30,6 +30,7 @@ from test_embedding_verify import GPU_WORKED, _checks, _setup, _verify
 from litetune import cli, embedding_encoder, embedding_tokenizer, embedding_verify, envs, recipes
 from litetune.checks import Outcome
 from litetune.cli import main
+from litetune.decisions import decision_from
 from litetune.embedding_export import EMBEDDING_CONVERT_SCHEMA, EXPORT_KIND, REPORT_NAME
 from litetune.embedding_models import (
     BGE_SMALL_EN_V15,
@@ -387,6 +388,12 @@ def test_prepare_counts_bges_split_with_its_own_tokenizer_and_specials():
 # ---------------------------------------------------------------------------
 
 
+# A decision as `tune` records it beside the checkpoint, with its own digest.
+RECORDED_DECISION = decision_from(
+    {"question": "Which one?", "options": [{"id": "a"}, {"id": "b"}]}, "test"
+)
+
+
 def _record(**changes: Any) -> EmbeddingRecord:
     fields: dict[str, Any] = {
         "base_model": BGE,
@@ -401,7 +408,8 @@ def _record(**changes: Any) -> EmbeddingRecord:
         "recipe": {},
         "labels": ("a", "b"),
         "rows": {"train": 4, "heldout": 2},
-        "decision_sha256": "sha256:" + "d" * 64,
+        "decision": RECORDED_DECISION.as_dict(),
+        "decision_sha256": RECORDED_DECISION.digest(),
     }
     fields.update(changes)
     return EmbeddingRecord(**fields)
@@ -456,6 +464,23 @@ def test_parity_texts_are_the_first_held_out_rows_beside_the_checkpoint(tmp_path
     rows.write_text(json.dumps({"label": "a"}) + "\n")
     with pytest.raises(embedding_encoder.EncoderExportError, match="has no 'text'"):
         embedding_encoder.parity_texts(model)
+
+
+@pytest.mark.parametrize("rows", ["HELDOUT_ROWS", "TRAIN_ROWS"])
+def test_a_row_state_holding_control_text_is_refused_by_line(tmp_path, rows):
+    model = tmp_path / "tuned" / "model"
+    model.mkdir(parents=True)
+    path = model.parent / getattr(embedding_encoder, rows)
+    lines = [{"text": "t0", "label": "a"}, {"text": "x<img>", "label": "a"}]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    read = {
+        "HELDOUT_ROWS": embedding_encoder.parity_texts,
+        "TRAIN_ROWS": embedding_encoder.calibration_texts,
+    }[rows]
+    with pytest.raises(
+        embedding_encoder.EncoderExportError, match=r":2: the prompt contains '<img>'"
+    ):
+        read(model)
 
 
 @pytest.mark.parametrize(
@@ -1974,9 +1999,10 @@ def test_onnx_ids_other_than_the_checkpoints_fail_the_run(fake, tmp_path):
     result = _verify(s)
     assert result.status is Status.FAILED_HARNESS
     detail = _checks(result.manifest)["candidate embeddings"]["detail"]
-    assert "for 335 of 336 texts only" in detail and ("candidate", envs.ONNX_RUNTIME.name) not in (
-        fake.runs
-    )
+    # Every training and held-out text of the fixture, one of them given other ids.
+    texts = 12 * len(verify_tests.OPTIONS) + verify_tests.HELDOUT_ROWS
+    assert f"for {texts - 1} of {texts} texts only" in detail
+    assert ("candidate", envs.ONNX_RUNTIME.name) not in fake.runs
 
 
 def _onnx_folder(tmp_path: Path, fake: Any) -> Any:
@@ -2810,3 +2836,33 @@ def test_a_bundle_giving_a_vector_of_another_width_is_refused(monkeypatch, tmp_p
     }
     with pytest.raises(ValueError, match=r"shaped \[1, 2\], not \[1, 3\]"):
         run_bundle(np, tmp_path / "m", ["a"], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
+
+
+def test_a_recipe_flag_on_bge_keeps_its_own_embedding_width():
+    request = EmbeddingTuneRequest(
+        data=Path("/d/train.jsonl"),
+        heldout=Path("/d/heldout.jsonl"),
+        decision=Path("/d/decision.json"),
+        output_dir=Path("/o/tuned"),
+        model=BGE,
+        epochs=3,
+        max_seq_length=512,
+    )
+    assert request.recipe.as_dict() == {
+        **RECIPE.as_dict(),
+        "embedding_dim": 384,
+        "epochs": 3,
+        "max_seq_length": 512,
+    }
+
+
+def test_a_token_limit_past_bges_position_table_is_refused():
+    with pytest.raises(EmbeddingTuneError, match="positions for 512 tokens"):
+        EmbeddingTuneRequest(
+            data=Path("/d/train.jsonl"),
+            heldout=Path("/d/heldout.jsonl"),
+            decision=Path("/d/decision.json"),
+            output_dir=Path("/o/tuned"),
+            model=BGE,
+            max_seq_length=513,
+        )

@@ -12,11 +12,11 @@ conversion cost, with an interval, before you ship it.
 
 | | |
 |---|---|
-| **In** | your rows as JSONL (`prompt` and `target`), or a LeRobot dataset for a robot policy, and a Hugging Face checkpoint |
-| **Out** | a `.litertlm` for LiteRT-LM (a whole model, or a LoRA file on a shared base) or a folder for ONNX Runtime GenAI; a robot policy to LiteRT or ONNX; the tuned Hugging Face checkpoint stays in `tuned/model` |
+| **In** | your rows as JSONL (`prompt` and `target`; a WAV clip and its transcript for speech to text), or a LeRobot dataset for a robot policy, and a Hugging Face checkpoint |
+| **Out** | a `.litertlm` for LiteRT-LM (a whole model, or a LoRA file on a shared base) or a folder for ONNX Runtime GenAI; a Whisper to a `.litertlm`, a bare `.tflite` or ONNX; a robot policy to LiteRT or ONNX; the tuned Hugging Face checkpoint stays in `tuned/model` |
 | **Checked on** | CPU, GPU and NPU, against the float model it came from |
-| **Tasks** | text answers, JSON by a schema, tool calls through the runtime, decisions among options, images (Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) and audio (Gemma 4 E2B), robot actions |
-| **Models** | Gemma 3 and 4, FunctionGemma, EmbeddingGemma 2, bge-small-en-v1.5, Qwen 2.5, 3 and 3.5, LFM2 and LFM2.5, MiniCPM5, Granite 4.1, Nemotron 3.5 Bolt, SmolVLM2, InternVL3; robot policies SmolVLA and GR00T N1.7 ([full list][models]) |
+| **Tasks** | text answers, JSON by a schema, tool calls through the runtime, decisions among options, images (Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) audio (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B) and video (SmolVLM2-500M), speech to text (Whisper), robot actions |
+| **Models** | Gemma 3 and 4, FunctionGemma, EmbeddingGemma 2, bge-small-en-v1.5, Qwen 2.5, 3 and 3.5, LFM2 and LFM2.5, MiniCPM5, Granite 4.1, Nemotron 3.5 Bolt, SmolVLM2, InternVL3; Whisper tiny, base and small; robot policies SmolVLA, GR00T N1.7 and π0.5 ([full list][models]) |
 | **Install** | `pip install litetune` or `brew install DenisovAV/tap/litetune` ([platforms](#install)) |
 | **License** | Apache-2.0 |
 
@@ -64,10 +64,12 @@ Where each stage runs:
 | `verify` of a `.litertlm` | yes | yes | yes | 3.12–3.14 |
 | `convert onnx` | yes | yes | yes | 3.12–3.14 |
 | `verify` of an ONNX folder | yes | yes; `cuda-*` folders refused | yes for `cpu-*` | 3.12–3.14 |
-| a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes; `--npu QCS8275` no | no | 3.12–3.14 (`--npu QCS8275`: 3.12–3.13); run on 3.12 |
+| a Whisper: `convert litertlm`, `convert tflite` | x86_64 only | yes | no | 3.12–3.14; run on 3.12 and 3.13 |
+| a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes; `--npu QCS8275` compiles in a Linux x86-64 container where Docker runs | no | 3.12–3.14 (`--npu QCS8275`: 3.12–3.13); run on 3.12 |
 | a robot policy (GR00T N1.7): `convert litertlm`, `verify` offline | x86_64 only | yes | no | 3.12–3.14; run on 3.12 |
+| a robot policy (π0.5): `tune`, `convert litertlm`, `convert onnx`, `verify` offline | x86_64 (`tune` on CUDA) | `convert`, `verify` | — | 3.12–3.14; run on 3.12 |
 | a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run (GR00T's `tune`: x86_64 only) | yes; `tune` not run there | not run (GR00T's `tune`: no) | 3.12–3.14; run on 3.12 |
-| a robot policy: `verify` in LIBERO's simulator | x86_64 only | no | no | 3.12–3.13; run on 3.12 |
+| a robot policy: `verify` in LIBERO's simulator | x86_64 only | SmolVLA on a Mac where Docker runs: a smoke run of one episode per suite and side in a Linux container | no | 3.12–3.13; run on 3.12 |
 
 No stage that builds an environment runs on an Intel Mac, a 32-bit Python or musl
 Linux (Alpine), and on an ARM64 Python on Windows only `towers`, which needs the runtime
@@ -80,7 +82,8 @@ On Linux some stages need system packages pip cannot install (Debian/Ubuntu name
 |---|---|
 | `convert litertlm` or `verify` of a language model's `.litertlm` | `libvulkan1`: `litert-lm` `dlopen()`s a Vulkan-linked library even for the CPU backend, and without it every `litert-lm` invocation, `--help` included, dies in under a second |
 | `convert litertlm --npu` for a Qualcomm SoC | `libc++1`, `libatomic1`, and `libvulkan1` for a language model |
-| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline, and GR00T's `convert litertlm` | `ffmpeg` |
+| `prepare` of rows with a video | `ffmpeg` |
+| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline, and GR00T's and π0.5's `convert litertlm` | `ffmpeg` |
 | a robot policy: `verify` in LIBERO's simulator | `libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0`, `ffmpeg` |
 
 ```bash
@@ -89,7 +92,7 @@ sudo apt-get install -y libvulkan1     # e.g. for a language model's .litertlm
 
 `tune` and `convert onnx` of a language model need none of these; `verify` of an ONNX folder
 for WebGPU needs a Vulkan driver that lists a GPU ([ONNX folders][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]).
-macOS needs nothing extra; Colab works out of the box.
+macOS needs nothing extra but Homebrew's `ffmpeg` for rows with a video ([why][reference/install-in-detail]); Colab works out of the box.
 
 ## From your data to a shippable bundle
 
@@ -104,8 +107,8 @@ model all five ([A tool-calling model, and the bundle step][formats/a-tool-calli
   with the wiring the export needs; a language model's merged Hugging Face checkpoint lands
   in `<output-dir>/model` ([what tune writes][verify/what-it-knows-that-a-shell-script-does-not])
 - **convert** — checkpoint to `.litertlm` (`convert litertlm`) or to an onnxruntime-genai
-  folder (`convert onnx`), across quantization recipes; a robot policy to LiteRT or ONNX
-  files
+  folder (`convert onnx`), across quantization recipes; a Whisper to a `.litertlm`, a bare
+  `.tflite` (`convert tflite`) or onnxruntime-genai folders, a robot policy to LiteRT or ONNX files
 - **verify** — compare the converted model with its float reference before you ship
 - **bundle** — package the artifact with what was measured about it
 
@@ -179,61 +182,64 @@ and its float checkpoint and run only `verify`.
 
 What each path accepts, as the code stands; the columns and the conditions are explained in [docs/models.md][models/language-models].
 
-| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | images | audio |
-|---|---|---|---|---|---|---|---|
-| FunctionGemma 270M | [yes][measurements/the-headline-numbers] | yes | yes | attention, MLP | refused ([why][limitations/not-built-yet]) | no | no |
-| Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no |
-| Gemma 3 1B | [yes][measurements/the-same-family-four-times-the-size] | yes | yes | attention, MLP | no | no | no |
-| Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
-| Gemma 4 E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no ([why][limitations/known-to-be-broken]) | no | no |
-| Gemma 4 31B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
-| Nemotron 3.5 Bolt E2B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no | no | no |
-| Nemotron 3.5 Bolt E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
-| Qwen3 0.6B | [yes][measurements/a-fourth-family-and-the-first-that-is-not-gemma] | yes | yes | attention, MLP | yes | no | no |
-| Qwen3 1.7B | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
-| Qwen3 8B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
-| Qwen2.5 0.5B Instruct | [yes][measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered] | yes | yes | attention, MLP | yes | no | no |
-| Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
-| Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35], [4B][measurements/qwen35-4b-with-thinking-off] | yes | 0.8B, 2B and 4B ([sizes][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
-| MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | yes | attention, MLP | yes | no | no |
-| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
-| LFM2.5 230M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
-| LFM2.5 350M | [yes][measurements/liquidai-lfm25] | yes | yes | attention only | no | no | no |
-| LFM2.5 1.2B Instruct | no | yes | yes | attention only | no | no | no |
-| LFM2.5 1.2B Thinking | no | yes | yes | attention only | no | no | no |
-| LFM2.5 1.2B JP | no | yes | yes | attention only | no | no | no |
-| LFM2.5 1.2B JP-202606 | no | yes | yes | attention only | no | no | no |
-| LFM2.5 2.6B | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
-| LFM2 700M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
-| LFM2 2.6B | no | yes | yes | attention only | no | no | no |
-| LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no |
-| LFM2.5 VL 450M | [yes][measurements/lfm25-vl-450m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
-| SmolVLM2 500M | [yes][measurements/smolvlm2-500m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` only | no |
-| InternVL3 1B | [yes][measurements/internvl3-1b-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `OpenGVLab/InternVL3-1B-hf` only | no |
+| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | images | audio | video |
+|---|---|---|---|---|---|---|---|---|
+| FunctionGemma 270M | [yes][measurements/the-headline-numbers] | yes | yes | attention, MLP | refused ([why][limitations/not-built-yet]) | no | no | no |
+| Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no | no |
+| Gemma 3 1B | [yes][measurements/the-same-family-four-times-the-size] | yes | yes | attention, MLP | no | no | no | no |
+| Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | yes | attention only | refused ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only | no |
+| Gemma 4 E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | refused ([why][limitations/known-to-be-broken]) | `google/gemma-4-E4B-it` only | `google/gemma-4-E4B-it` only | no |
+| Gemma 4 31B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `google/gemma-4-31B-it` only | no | no |
+| Nemotron 3.5 Bolt E2B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | yes | attention only | no | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` only | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` only | no |
+| Nemotron 3.5 Bolt E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` only | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` only | no |
+| Qwen3 0.6B | [yes][measurements/a-fourth-family-and-the-first-that-is-not-gemma] | yes | yes | attention, MLP | yes | no | no | no |
+| Qwen3 1.7B | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no | no |
+| Qwen3 8B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | no ([sizes][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no | no |
+| Qwen2.5 0.5B Instruct | [yes][measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered] | yes | yes | attention, MLP | yes | no | no | no |
+| Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no | no |
+| Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35], [4B][measurements/qwen35-4b-with-thinking-off] | yes | 0.8B, 2B and 4B ([sizes][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | refused ([why][limitations/known-to-be-broken]) | no | no | no |
+| MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | yes | attention, MLP | yes | no | no | no |
+| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | no | no | no |
+| LFM2.5 230M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no | no |
+| LFM2.5 350M | [yes][measurements/liquidai-lfm25] | yes | yes | attention only | no | no | no | no |
+| LFM2.5 1.2B Instruct | no | yes | yes | attention only | no | no | no | no |
+| LFM2.5 1.2B Thinking | no | yes | yes | attention only | no | no | no | no |
+| LFM2.5 1.2B JP | no | yes | yes | attention only | no | no | no | no |
+| LFM2.5 1.2B JP-202606 | no | yes | yes | attention only | no | no | no | no |
+| LFM2.5 2.6B | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no | no |
+| LFM2 700M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no | no |
+| LFM2 2.6B | no | yes | yes | attention only | no | no | no | no |
+| LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no | no |
+| LFM2.5 VL 450M | [yes][measurements/lfm25-vl-450m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no | no |
+| SmolVLM2 500M | [yes][measurements/smolvlm2-500m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` only | no | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` only |
+| InternVL3 1B | [yes][measurements/internvl3-1b-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `OpenGVLab/InternVL3-1B-hf` only | no | no |
 
 Tool calls through the runtime (`--declarations`): FunctionGemma, Gemma 4 E2B, E4B and 31B,
 Nemotron 3.5 Bolt E2B and E4B, Qwen3, Qwen2.5, Qwen 3.5 0.8B, 2B, 4B, 9B, 27B and 35B-A3B, LFM2.5 350M, 1.2B
 Instruct and 1.2B Thinking, LFM2 700M, 2.6B and 2.6B Exp, and LFM2.5 VL 450M on text rows. The other rows record no call
 format: [Tool calling through the runtime][tasks/tool-calling-through-the-runtime].
 
-A robot policy is not a language model: what each path takes is under
-[Robot policies: SmolVLA][models/robot-policies-smolvla] and
-[Robot policies: GR00T N1.7][models/robot-policies-gr00t-n17].
+A Whisper writes down speech: what each path takes is under
+[Speech to text: Whisper][models/speech-to-text-whisper]. A robot policy is not a language
+model: what each path takes is under
+[Robot policies: SmolVLA][models/robot-policies-smolvla],
+[Robot policies: GR00T N1.7][models/robot-policies-gr00t-n17] and
+[Robot policies: π0.5][models/robot-policies-π05].
 
 ## Docs
 
 - [Your data][data]: the row format, what `prepare` checks, and the held-out split
-- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, bge-small-en-v1.5, SmolVLA, GR00T N1.7, pictures, audio clips
-- [What the model does][tasks]: how to tune (full, LoRA, QLoRA, a LoRA file), text, structured output (JSON by a schema), tool calling, decisions, robot actions
-- [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, a SmolVLA policy for a robot board's NPU, Gemma 4 towers, a robot policy's LiteRT and ONNX files
+- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, bge-small-en-v1.5, Whisper, SmolVLA, GR00T N1.7, π0.5, pictures, audio clips, video
+- [What the model does][tasks]: how to tune (full, LoRA, QLoRA, a LoRA file), text, structured output (JSON by a schema), tool calling, decisions, speech to text, robot actions
+- [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, a SmolVLA policy for a robot board's NPU, Gemma 4 towers, a Whisper's `.litertlm`, bare `.tflite` and ONNX folders, a robot policy's LiteRT and ONNX files
 - [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, decision models, serving a tool-calling model
 - [What verify checks, and what litetune checks for you][verify]: the float model it compares with, which rows were wrong, and what litetune knows that a shell script does not
-- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on a LoRA on a 4-bit base, int4 by GPTQ, Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2, LFM2.5, SmolVLA and GR00T N1.7, what is not built yet
+- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on a LoRA on a 4-bit base, int4 by GPTQ, Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2, LFM2.5, Whisper, SmolVLA, GR00T N1.7 and π0.5, what is not built yet
 - [Reference][reference]: install in detail, stage environments, where litetune keeps things, runtime versions, device selection, a base held in 4 bits (QLoRA), `--resume`, flags, exit codes
 
 ## Status
 
-> Measured end to end on twenty-five language models and on two embedding models, EmbeddingGemma 2 and bge-small-en-v1.5; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
+> Measured end to end on twenty-five language models and on two embedding models, EmbeddingGemma 2 and bge-small-en-v1.5; three Whispers, tiny, base and small, tuned on FLEURS Swahili and measured by word error rate; three robot policies, SmolVLA, GR00T N1.7 and π0.5, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
 > which ones, and the conditions Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
@@ -279,7 +285,9 @@ Apache 2.0.
 [models]: https://litetune.dev/docs/models
 [models/language-models]: https://litetune.dev/docs/models#language-models
 [models/robot-policies-smolvla]: https://litetune.dev/docs/models#robot-policies-smolvla
+[models/speech-to-text-whisper]: https://litetune.dev/docs/models#speech-to-text-whisper
 [models/robot-policies-gr00t-n17]: https://litetune.dev/docs/models#robot-policies-gr00t-n17
+[models/robot-policies-π05]: https://litetune.dev/docs/models#robot-policies-π05
 [reference]: https://litetune.dev/docs/reference
 [reference/exit-codes]: https://litetune.dev/docs/reference#exit-codes
 [reference/install-in-detail]: https://litetune.dev/docs/reference#install-in-detail

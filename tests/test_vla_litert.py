@@ -65,6 +65,65 @@ CONFIG: dict[str, Any] = {
 }
 
 
+# A split as `prepare` writes one: what GPTQ calibrates int4 on.
+SPLIT: dict[str, Any] = {
+    "kind": "lerobot-episodes",
+    "schema": 1,
+    "dataset": {
+        "repo_id": "lerobot/libero",
+        "path": None,
+        "revision": "a" * 40,
+        "info_sha256": "1" * 64,
+        "episodes_meta_sha256": "2" * 64,
+        "task_source": "data",
+        "task_source_sha256": "3" * 64,
+    },
+    "seed": 0,
+    "heldout_rule": "per task",
+    "train_episodes": [0, 1, 3, 5],
+    "heldout_episodes": [2],
+    "tasks": {"pick": {"train": [0, 1, 3, 5], "heldout": [2]}},
+    "frames": {"train": 40, "heldout": 10},
+}
+
+
+def split_file(tmp_path: Path, name: str = "split.json") -> Path:
+    path = tmp_path / "data" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(SPLIT), encoding="utf-8")
+    return path
+
+
+def gptq_account() -> dict[str, Any]:
+    """What the script answers for SmolVLA's int4 by GPTQ, every weight held by the file."""
+    return {
+        "method": "gptq",
+        "episodes": 4,
+        "tasks": 1,
+        "frames": 40,
+        "layers_gptq": 3,
+        "layers_rounded": [],
+        "off_grid": {
+            "select": "off_grid",
+            "ops": [],
+            "weights": 0,
+            "not_multiple": 0,
+            "in_graph": [],
+            "tensors": [],
+            "regex": None,
+        },
+        "bundle_check": {
+            "shipped": 3,
+            "equal": 3,
+            "unmatched": [],
+            "duplicates": [],
+            "absent": [],
+            "not_int4_block32": [],
+            "by_other_rules": {"9": 66},
+        },
+    }
+
+
 def _policy_dir(folder: Path) -> Path:
     folder.mkdir(parents=True)
     (folder / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
@@ -132,16 +191,17 @@ AUDITS: dict[str, dict[str, Any]] = {
     "fp32": {"FLOAT32": 900, "INT32": 40},
     "fp16": {"FLOAT32": 500, "FLOAT16": 400, "INT32": 40},
     "int8": {"FLOAT32": 500, "INT8": 400, "INT32": 40},
-    # The VLA int4 as written for lerobot/smolvla_base: int4 in blocks where 32 divides the input
-    # dimension, int8 channelwise for the rest and for the embeddings.
-    "int4": {"FLOAT32": 133, "INT4": 231, "INT8": 68, "INT32": 73},
+    # The VLA int4: int4 in blocks where 32 divides the input dimension, int4 channelwise for the
+    # rest, int8 channelwise for the embeddings.
+    "int4": {"FLOAT32": 133, "INT4": 297, "INT8": 2, "INT32": 73},
 }
-QUANTIZED: dict[str, dict[str, int]] = {"int8": {"INT8": 400}, "int4": {"INT4": 231, "INT8": 68}}
+QUANTIZED: dict[str, dict[str, int]] = {"int8": {"INT8": 400}, "int4": {"INT4": 297, "INT8": 2}}
 BLOCKS: dict[str, dict[str, int]] = {"int4": {"INT4": 231}}
 
 
 # What `weight_audit` read off lerobot/smolvla_libero's files (Apple M5 Pro, the nine rewrites):
-# fp32, fp16 and int8 converted on 2026-12-10, int4 with the single-block rule on 2026-12-12.
+# fp32, fp16 and int8 converted on 2026-12-10, int4 with the single-block rule on 2026-12-12, its
+# 66 unaligned weights written as `VLA_INT4` now writes them, int4 channelwise.
 # [op, dtype, quantized, blockwise, unaligned, single_block, flattening, n].
 WEIGHTS: dict[str, list[list[Any]]] = {
     "fp32": [
@@ -173,8 +233,8 @@ WEIGHTS: dict[str, list[list[Any]]] = {
         ["FULLY_CONNECTED", "INT4", True, False, False, True, False, 2],
         ["FULLY_CONNECTED", "INT4", True, True, False, False, False, 209],
         ["FULLY_CONNECTED", "INT4", True, True, False, False, True, 20],
-        ["FULLY_CONNECTED", "INT8", True, False, True, False, False, 64],
-        ["FULLY_CONNECTED", "INT8", True, False, True, False, True, 2],
+        ["FULLY_CONNECTED", "INT4", True, False, True, False, False, 64],
+        ["FULLY_CONNECTED", "INT4", True, False, True, False, True, 2],
     ],
 }
 
@@ -253,6 +313,7 @@ class FakeRun:
                 continue
             answers[recipe] = {
                 "ok": True,
+                **({"int4_weights": gptq_account()} if entry.get("gptq") else {}),
                 "parity": _parity(interface, **self.parity_over.get(recipe, {})),
                 "dtype_audit": {**_audit(recipe), **self.audit_over.get(recipe, {})},
                 "seconds": 60.0,
@@ -337,7 +398,7 @@ def test_no_recipe_is_refused_with_the_precision_aliases(tmp_path):
         VlaLitertExportRequest(model="m", output_dir=tmp_path, recipes=())
     assert (
         "fp16 = weight_only_wf16_fc_afp32, int8 = dynamic_wi8_flat16_afp32, "
-        "int4 = dynamic_wi4b32_fb8_emb8_afp32" in str(caught.value)
+        "int4 = dynamic_wi4b32_fc4_emb8_afp32" in str(caught.value)
     )
 
 
@@ -362,7 +423,11 @@ def test_a_repeated_recipe_is_built_once_and_the_default_env_is_the_litert_expor
 
 def test_the_spec_resolves_each_recipe_as_the_llm_path_does(run, tmp_path):
     names = ("fp32", "fp16", "int8", "int4", "dynamic_wi4_afp32")
-    result = run_vla_litert_export(_request(_tune_output(tmp_path), tmp_path, recipes=names))
+    result = run_vla_litert_export(
+        _request(
+            _tune_output(tmp_path), tmp_path, recipes=names, calibration_data=split_file(tmp_path)
+        )
+    )
     assert result.outcome is Outcome.PASSED, result.as_dict()
     entries = {e["name"]: e for e in run.spec["recipes"]}
     assert [e["name"] for e in run.spec["recipes"]] == list(names)
@@ -386,9 +451,9 @@ def test_the_spec_resolves_each_recipe_as_the_llm_path_does(run, tmp_path):
     assert flat["select"] == "flattening" and flat["rule"]["algorithm_key"] == "float_casting"
     assert flat["rule"]["operation"] == "FULLY_CONNECTED"
     assert flat["rule"]["op_config"]["weight_tensor_config"] == {"num_bits": 16, "dtype": "FLOAT"}
-    # int4 is the LLM's int4 rules file made total: int8 channelwise where 32 does not divide,
-    # then int4 channelwise where a weight's input is one block of 32.
-    assert entries["int4"]["resolved"] == vla_litert.VLA_INT4 == "dynamic_wi4b32_fb8_emb8_afp32"
+    # int4 is the LLM's int4 rules file made total: int4 channelwise where 32 does not divide,
+    # then int4 channelwise where a weight's input is one block of 32. No linear weight is int8.
+    assert entries["int4"]["resolved"] == vla_litert.VLA_INT4 == "dynamic_wi4b32_fc4_emb8_afp32"
     assert entries["int4"]["quantizer"].endswith("dynamic_wi4b32_emb8_afp32.json")
     extra, single = entries["int4"]["generated"]
     assert single["select"] == "single_block" and single["block"] == 32
@@ -403,20 +468,26 @@ def test_the_spec_resolves_each_recipe_as_the_llm_path_does(run, tmp_path):
     assert extra["select"] == "unaligned" and extra["block"] == 32
     assert extra["rule"]["operation"] == "FULLY_CONNECTED"
     assert extra["rule"]["op_config"]["weight_tensor_config"] == {
-        "num_bits": 8,
+        "num_bits": 4,
         "symmetric": True,
         "granularity": "CHANNELWISE",
         "dtype": "INT",
     }
     assert extra["rule"]["op_config"]["compute_precision"] == "INTEGER"
+    assert "protected" not in entries["int4"] and "protected_layers" not in run.spec
     assert run.spec["probe_inputs"] == vla_litert.PARITY_INPUTS and run.spec["seed"] == 0
 
 
 def test_the_llm_int4_stays_reachable_by_its_own_name(run, tmp_path):
     name = "dynamic_wi4b32_emb8_afp32"
-    run_vla_litert_export(_request(_tune_output(tmp_path), tmp_path, recipes=(name,)))
+    result = run_vla_litert_export(_request(_tune_output(tmp_path), tmp_path, recipes=(name,)))
     (entry,) = run.spec["recipes"]
     assert entry["resolved"] == name and entry["generated"] is None
+    # Rounded to nearest: its pass says so (`named_int4_caveat`).
+    built = {c.name: c for c in result.exports[0].checks.checks}[
+        vla_litert.BUILD_CHECK.format(recipe=name)
+    ]
+    assert built.caveat == vla_litert.named_int4_caveat(name)
 
 
 @pytest.mark.parametrize("name", ["weight_only_wf16_afp32", "dynamic_wi8_afp32"])
@@ -451,8 +522,16 @@ def test_the_int4_folder_records_the_rules_it_was_quantized_with(run, tmp_path):
         "seconds": 60.0,
         "quantize_seconds": 42.0,
         "generated": [unaligned, single],
+        "int4_weights": gptq_account(),
     }
-    result = run_vla_litert_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
+    result = run_vla_litert_export(
+        _request(
+            _tune_output(tmp_path),
+            tmp_path,
+            recipes=("int4",),
+            calibration_data=split_file(tmp_path),
+        )
+    )
     assert result.outcome is Outcome.PASSED, result.as_dict()
     built = _detail(result, "vla litert build int4")
     assert "2 fully connected weight(s) whose input dimension 32 does not divide" in built
@@ -463,8 +542,9 @@ def test_the_int4_folder_records_the_rules_it_was_quantized_with(run, tmp_path):
     assert report["recipe_name"] == vla_litert.VLA_INT4 and report["recipe_source"] == "litetune"
     assert report["generated_rule"] == [unaligned, single]
     rules = report["recipe_rules"]
-    assert rules[:-2] == recipes.definition_of("dynamic_wi4b32_emb8_afp32")
-    assert rules[-2] == {**vla_litert.UNALIGNED_INT8_RULE, "regex": unaligned["regex"]}
+    # GPTQ's weights are quantized with the rules that read them back.
+    assert rules[:-2] == vla_litert.definition_of("int4", readback=True)[:-2]
+    assert rules[-2] == {**vla_litert.UNALIGNED_INT4_RULE, "regex": unaligned["regex"]}
     assert rules[-1] == {**vla_litert.SINGLE_BLOCK_INT4_RULE, "regex": single["regex"]}
 
 
@@ -503,12 +583,12 @@ def test_int4_with_nothing_generated_records_only_the_llm_rules():
     rules = vla_litert.recipe_rules("int4", [none, {"ops": ["d"], "regex": "^(?:d);$"}])
     assert rules[-1] == {**vla_litert.SINGLE_BLOCK_INT4_RULE, "regex": "^(?:d);$"}
     assert (
-        vla_litert.UNALIGNED_INT8_RULE not in rules
+        vla_litert.UNALIGNED_INT4_RULE not in rules
         and len(rules) == len(recipes.definition_of("dynamic_wi4b32_emb8_afp32") or []) + 1
     )
     # A report that does not say: the placeholders stay.
     assert vla_litert.recipe_rules("int4", None)[-2:] == [
-        dict(vla_litert.UNALIGNED_INT8_RULE),
+        dict(vla_litert.UNALIGNED_INT4_RULE),
         dict(vla_litert.SINGLE_BLOCK_INT4_RULE),
     ]
     assert vla_litert.recipe_rules("dynamic_wi8_afp32", None) is None
@@ -622,7 +702,16 @@ def test_a_file_whose_weights_contradict_its_recipe_fails_and_is_not_published(
     run.audit_over[recipe] = audit
     if recipe not in AUDITS:
         run.audit_over[recipe] = {**audit, "quantized_constants_by_dtype": {}}
-    result = run_vla_litert_export(_request(_tune_output(tmp_path), tmp_path, recipes=(recipe,)))
+    result = run_vla_litert_export(
+        _request(
+            _tune_output(tmp_path),
+            tmp_path,
+            recipes=(recipe,),
+            calibration_data=split_file(tmp_path),
+        )
+        if recipe == "int4"
+        else _request(_tune_output(tmp_path), tmp_path, recipes=(recipe,))
+    )
     name = f"vla litert dtype audit {recipe}"
     assert _checks(result)[name] == "failed"
     assert said in _detail(result, name)
@@ -688,6 +777,66 @@ def test_each_weight_the_rules_select_is_audited(recipe, row, value, said):
     assert said in check.detail
 
 
+@pytest.mark.parametrize("op", ["CONV_2D", "DEPTHWISE_CONV_2D", "CONV_3D", "TRANSPOSE_CONV"])
+def test_a_robot_int4_with_a_quantized_convolution_kernel_fails_the_audit(op):
+    # Every linear weight int4 as the recipe writes it, and one convolution kernel int8: the
+    # robot int4 layout keeps convolutions float.
+    audit = _audit("int4")
+    audit["weights"] = [*audit["weights"], [op, "INT8", True, False, False, False, False, 1]]
+    check = audit_verdict("int4", audit)
+    assert check.outcome is Outcome.FAILED, check.detail
+    assert f"1 {op} weight(s) are INT8 quantized, not FLOAT32" in check.detail
+    # Its kernel float32: the file passes.
+    audit["weights"][-1] = [op, "FLOAT32", False, False, False, False, False, 1]
+    assert audit_verdict("int4", audit).outcome is Outcome.PASSED
+    # The other precisions' convolution kernels are not held by this table: their audit is what
+    # it was.
+    for recipe in ("fp16", "int8"):
+        other = _audit(recipe)
+        other["weights"] = [*other["weights"], [op, "INT8", True, False, False, False, False, 1]]
+        assert audit_verdict(recipe, other).outcome is Outcome.PASSED
+    fp32 = _audit("fp32")
+    fp32["weights"] = [*fp32["weights"], [op, "INT8", True, False, False, False, False, 1]]
+    assert audit_verdict("fp32", fp32).outcome is Outcome.FAILED
+
+
+@pytest.mark.parametrize("op", ["CONV_2D", "DEPTHWISE_CONV_2D", "CONV_3D", "TRANSPOSE_CONV"])
+def test_a_robot_int4_whose_convolution_kernel_is_computed_from_constants_fails_the_audit(op):
+    # A kernel `weight_audit` cannot read back to one constant (computed by an op that does more
+    # than move one): its dtype is not known, so the int4 layout's float kernel is not shown.
+    row = [op, "UNRESOLVED_CONSTANT", False, False, False, False, False, 1]
+    audit = _audit("int4")
+    audit["weights"] = [*audit["weights"], row]
+    check = audit_verdict("int4", audit)
+    assert check.outcome is Outcome.FAILED, check.detail
+    assert f"1 {op} weight(s) are UNRESOLVED_CONSTANT, not FLOAT32" in check.detail
+    # The other precisions do not hold their kernels to a dtype here.
+    for recipe in ("fp32", "fp16", "int8"):
+        other = _audit(recipe)
+        other["weights"] = [*other["weights"], row]
+        assert audit_verdict(recipe, other).outcome is Outcome.PASSED
+
+
+def test_the_tuned_files_check_in_the_script_wants_what_the_hosts_audit_wants():
+    # The script refuses a tuned int4 by `other_weights` before the host's audit would
+    # (`expected_weight`): over every op `weight_audit` reads, every dtype and flag, the two agree.
+    import itertools
+    import re
+
+    ns = _script()
+    body = EXPORT_SCRIPT[EXPORT_SCRIPT.index("def weight_audit(path, block, marked=None):") :]
+    ops = re.findall(r'schema\.BuiltinOperator\.\w+: \("(\w+)", \d\)', body)
+    assert {"FULLY_CONNECTED", "BATCH_MATMUL", "CONV_2D", "TRANSPOSE_CONV"} <= set(ops)
+    dtypes = ("INT4", "INT8", "FLOAT32", "FLOAT16", "UNRESOLVED_CONSTANT")
+    flags = list(itertools.product((False, True), repeat=5))
+    for op, dtype, (quantized, blockwise, unaligned, single, flattening) in itertools.product(
+        ops, dtypes, flags
+    ):
+        row = [op, dtype, quantized, blockwise, unaligned, single, flattening, 1]
+        host = vla_litert.weight_problems(vla_litert.VLA_INT4, [row])
+        assert (host == []) is (ns["other_weights"]([row]) == []), row
+
+
 def test_a_vla_recipe_without_its_weights_is_could_not_check():
     for recipe in ("fp32", "fp16", "int8", "int4"):
         assert audit_verdict(recipe, {**_audit(recipe), "weights": None}).outcome is (
@@ -701,9 +850,11 @@ def test_a_vla_recipe_without_its_weights_is_could_not_check():
 
 def test_the_export_script_audits_every_weight():
     body = EXPORT_SCRIPT[EXPORT_SCRIPT.index("def weight_audit(path, block, marked=None):") :]
-    body = body[: body.index("\ndef ")]
-    # Through a DEQUANTIZE to its constant, as a float16 or weight-only file holds it.
-    assert "schema.BuiltinOperator.DEQUANTIZE" in body
+    body = body[: body.index("\ndef quantizer_recipe")]
+    # Through a DEQUANTIZE to its constant, as a float16 or weight-only file holds it, and
+    # through a TRANSPOSE or RESHAPE of one.
+    for op in ("DEQUANTIZE", "TRANSPOSE", "RESHAPE"):
+        assert f"schema.BuiltinOperator.{op}" in body
     assert 'weight_audit(out, entry["weight_block"])' in EXPORT_SCRIPT
 
 
@@ -727,7 +878,14 @@ def test_an_unreadable_audit_is_could_not_check():
 
 def test_a_large_difference_is_recorded_not_judged(run, tmp_path):
     run.parity_over["int4"] = {"max_abs": 3.5, "mean_abs": 0.4}
-    result = run_vla_litert_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
+    result = run_vla_litert_export(
+        _request(
+            _tune_output(tmp_path),
+            tmp_path,
+            recipes=("int4",),
+            calibration_data=split_file(tmp_path),
+        )
+    )
     assert _checks(result)["vla litert parity int4"] == "passed"
     assert "max |Δ| 3.5" in _detail(result, "vla litert parity int4")
     assert _published(tmp_path) == ["int4"]
@@ -813,7 +971,12 @@ def test_a_recipe_the_quantizer_cannot_build_leads_with_the_quantizers_error(run
     trace = "\n".join(f'  File "common_utils.py", line {n}, in f' for n in range(200))
     run.recipe_answer["int4"] = {"ok": False, "phase": "quantize", "reason": f"{error}\n{trace}"}
     result = run_vla_litert_export(
-        _request(_tune_output(tmp_path), tmp_path, recipes=("int8", "int4"))
+        _request(
+            _tune_output(tmp_path),
+            tmp_path,
+            recipes=("int8", "int4"),
+            calibration_data=split_file(tmp_path),
+        )
     )
     detail = _detail(result, "vla litert build int4")
     assert detail.startswith(f"int4 stopped at quantize: {error}\n…")
@@ -1429,11 +1592,14 @@ class _WTensor:
 
 
 class _WQuant:
-    def __init__(self, details: int = 0) -> None:
-        self.details = details
+    def __init__(self, details: int = 0, scales: int = 1, dim: int = 0) -> None:
+        self.details, self.scales, self.dim = details, scales, dim
 
     def ScaleLength(self) -> int:  # noqa: N802
-        return 1
+        return self.scales
+
+    def QuantizedDimension(self) -> int:  # noqa: N802
+        return self.dim
 
     def DetailsType(self) -> int:  # noqa: N802
         return self.details
@@ -1453,10 +1619,20 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
         _WTensor(f16, [720, 64], 8),  # 5 a float16 constant behind a DEQUANTIZE
         _WTensor(f32, [720, 64], 0),  # 6 that DEQUANTIZE's output
         _WTensor(f32, [1, 720], 0),  # 7 an output
-        _WTensor(i8, [1000, 64], 9, _WQuant()),  # 8 an int8 embedding table
+        _WTensor(i8, [1000, 64], 9, _WQuant(scales=1000)),  # 8 an int8 table, a scale a row
         _WTensor(f32, [1, 50, 720], 0),  # 9 a 3-D output
         _WTensor(f32, [500, 64], 10),  # 10 a float32 table read by GATHER
         _WTensor(f32, [1, 8], 0),  # 11 an activation GATHER reads: no weight
+        _WTensor(i8, [768, 16, 16, 3], 11, _WQuant(scales=768)),  # 12 an int8 conv kernel
+        _WTensor(f32, [1, 32, 32, 3], 0),  # 13 a picture
+        _WTensor(f32, [1, 3, 3, 64], 12),  # 14 a float32 depthwise kernel
+        _WTensor(i8, [3, 3, 64], 13, _WQuant(scales=64)),  # 15 an int8 kernel stored 3-D
+        _WTensor(i8, [1, 3, 3, 64], 0),  # 16 EXPAND_DIMS of it
+        _WTensor(f32, [1, 3, 3, 64], 0),  # 17 DEQUANTIZE of that, the kernel a conv reads
+        _WTensor(f32, [1, 3, 3, 64], 14),  # 18 a float32 constant
+        _WTensor(f32, [1, 3, 3, 64], 15),  # 19 another
+        _WTensor(f32, [1, 3, 3, 64], 0),  # 20 their product: computed from constants alone
+        _WTensor(f32, [1, 3, 3, 64], 0),  # 21 the picture times 18: an activation
     ]
     tensors[1].name = "first/fc"
     tensors[9].name = "second/fc"
@@ -1469,8 +1645,17 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
         _FbOp(1, [7, 8], 9),  # EMBEDDING_LOOKUP of table 8
         _FbOp(3, [10, 7], 9),  # GATHER of table 10 (its first input)
         _FbOp(3, [11, 7], 9),  # GATHER of an activation
+        _FbOp(4, [13, 12], 9),  # CONV_2D: its kernel, the second input
+        _FbOp(5, [13, 14], 9),  # DEPTHWISE_CONV_2D
+        _FbOp(6, [15], 16),  # EXPAND_DIMS 15 -> 16
+        _FbOp(2, [16], 17),  # DEQUANTIZE 16 -> 17
+        _FbOp(5, [13, 17], 9),  # DEPTHWISE_CONV_2D of the int8 kernel behind both
+        _FbOp(7, [18, 19], 20),  # MUL of two constants
+        _FbOp(4, [13, 20], 9),  # CONV_2D whose kernel is that product
+        _FbOp(7, [13, 18], 21),  # MUL of the picture and a constant
+        _FbOp(4, [13, 21], 9),  # CONV_2D whose kernel is an activation: not a weight
     ]
-    codes = [fc, emb, deq, gather]
+    codes = [fc, emb, deq, gather, 3, 4, 70, 18]
 
     class Code:
         def __init__(self, builtin: int) -> None:
@@ -1509,12 +1694,30 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
         def Subgraphs(self, i: int) -> Sub:  # noqa: N802
             return Sub()
 
+        def Buffers(self, i: int) -> Any:  # noqa: N802
+            # Every buffer past 0 holds a constant's bytes.
+            return SimpleNamespace(DataLength=lambda: 4, Offset=lambda: 0)
+
     schema = type(sys)("ai_edge_litert.schema_py_generated")
     schema.Model = Model
     schema.BuiltinOperator = type(
         "BuiltinOperator",
         (),
-        {"FULLY_CONNECTED": fc, "EMBEDDING_LOOKUP": emb, "DEQUANTIZE": deq, "GATHER": gather},
+        {
+            "FULLY_CONNECTED": fc,
+            "EMBEDDING_LOOKUP": emb,
+            "DEQUANTIZE": deq,
+            "GATHER": gather,
+            "BATCH_MATMUL": 126,
+            "TRANSPOSE": 39,
+            "RESHAPE": 22,
+            "EXPAND_DIMS": 70,
+            "SQUEEZE": 43,
+            "CONV_2D": 3,
+            "DEPTHWISE_CONV_2D": 4,
+            "CONV_3D": 113,
+            "TRANSPOSE_CONV": 67,
+        },
     )
     schema.TensorType = type(
         "TensorType", (), {"FLOAT32": f32, "FLOAT16": f16, "INT8": i8, "INT4": i4}
@@ -1535,6 +1738,10 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
             ["FULLY_CONNECTED", "FLOAT16", False, False, False, False, False, 1],
             ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, False, 1],
             ["GATHER", "FLOAT32", False, False, False, False, False, 1],
+            ["CONV_2D", "INT8", True, False, False, False, False, 1],
+            ["DEPTHWISE_CONV_2D", "FLOAT32", False, False, False, False, False, 1],
+            ["DEPTHWISE_CONV_2D", "INT8", True, False, False, False, False, 1],
+            ["CONV_2D", "UNRESOLVED_CONSTANT", False, False, False, False, False, 1],
         ],
         key=str,
     )
@@ -1551,7 +1758,7 @@ def test_the_unaligned_rule_is_appended_last_and_only_when_some_weight_needs_it(
     ns = _script()
     base = tmp_path / "int4.json"
     base.write_text(json.dumps([{"regex": ".*", "operation": "FULLY_CONNECTED"}]), "utf-8")
-    rule = dict(vla_litert.UNALIGNED_INT8_RULE)
+    rule = dict(vla_litert.UNALIGNED_INT4_RULE)
     got = ns["with_generated"](str(base), {"regex": "^(?:a);$"}, rule)
     assert got == [{"regex": ".*", "operation": "FULLY_CONNECTED"}, {**rule, "regex": "^(?:a);$"}]
     assert ns["with_generated"](str(base), {"regex": None}, rule) == got[:1]

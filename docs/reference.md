@@ -4,7 +4,7 @@
 
 **Linux, macOS on Apple Silicon or Windows on x64**, Python 3.12 — with
 an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
-and a robot policy's stages on Linux `ffmpeg`; which stages take a newer Python is below
+and a robot policy's stages on Linux, and `prepare` of rows with a video on Linux and macOS, `ffmpeg`; which stages take a newer Python is below
 ([Python versions](#python-versions)).
 The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`
 and `towers` (`litert-lm-api` and `litert-converter` are `manylinux_2_27`), and 2.28 for
@@ -27,9 +27,9 @@ or a wheelhouse that has a wheel PyPI lacks, set
 
 ### Windows
 
-**Windows runs everything but the stages that need `litert-torch`'s converter: `convert litertlm`
-of a language model, of bge-small-en-v1.5 and of SmolVLA, and GR00T N1.7's `tune`, `convert`
-and `verify`.** `prepare`, `tune`, `verify`
+**The stages that need `litert-torch`'s converter run on Linux x86-64 and macOS arm64: `convert
+litertlm` of a language model, of bge-small-en-v1.5, of a Whisper and of SmolVLA, and GR00T N1.7's and π0.5's
+`tune`, `convert` and `verify`. Every other stage runs on Windows x64 as well.** `prepare`, `tune`, `verify`
 and `bundle` install and run on Windows x64, and so does `convert onnx`
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)): every pin in those environments has a
 wheel that installs there — `win_amd64` for the ones with native code,
@@ -40,8 +40,8 @@ Lunar Lake laptop under Windows 11 with Python 3.12, `convert litertlm --weights
 wrote a text checkpoint's file
 ([MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags));
 a run without `--npu`, or of an image checkpoint, has not been made there.
-Those stages cannot: their environments (`export`, which bge-small-en-v1.5's `convert litertlm` uses too,
-`vla-litert-export` and `vla-groot`) install `litert-torch`'s converter,
+Those stages cannot: their environments (`export`, which the `convert litertlm` of bge-small-en-v1.5 and of a Whisper use too,
+`vla-litert-export`, `vla-groot` and `vla-pi05`) install `litert-torch`'s converter,
 because [`litert-converter`](https://pypi.org/project/litert-converter/) — the
 MLIR converter `litert-torch` depends on — has never published a Windows wheel
 or a source distribution, so `convert litertlm` refuses there before installing anything
@@ -78,24 +78,32 @@ reused in silence. Either way the run records what it got: `device` and
 
 litetune needs Python 3.12 or newer, and every stage runs on 3.12. Each stage builds its
 environment from the interpreter you launched, and every stage's environment installs on 3.13
-as well. On 3.14 all of them install but three: LIBERO's simulator (`vla-sim` and
-`vla-groot-sim`), whose `mujoco==3.3.7` publishes no wheel past 3.13, and `npu-vla`
+as well. On 3.14 all of them install but four: LIBERO's simulator (`vla-sim`,
+`vla-groot-sim` and `vla-pi05-sim`), whose `mujoco==3.3.7` publishes no wheel past 3.13, and `npu-vla`
 (`convert litertlm --npu QCS8275` of a SmolVLA policy), whose `numpy==2.2.6` publishes none
 either. Past a ceiling the command refuses and names the pin that set it. `convert onnx`
 installs on Python 3.12 to 3.14, by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0`
 and `numpy==2.5.5` publish. `verify` of its folder needs that runtime and `tune`'s environment
 for the float reference, and runs on 3.12 to 3.14 too.
 
-A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, and GR00T N1.7's
-`vla-groot` and `vla-groot-sim`) need Python 3.12 or newer, as LeRobot 0.7.1 does; the two
+A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, GR00T N1.7's
+`vla-groot` and `vla-groot-sim`, and π0.5's `vla-pi05` and `vla-pi05-sim`) need Python 3.12 or newer, as LeRobot 0.7.1 does; the two
 simulator ones stop at 3.13, for `mujoco`. They have
-been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64; `vla-sim` and
-`vla-groot-sim`, LIBERO's simulator, are built on Linux x86-64 only.
+been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64;
+`vla-groot-sim` and `vla-pi05-sim`, LIBERO's simulator, are built on Linux x86-64; `vla-sim` on
+Linux x86-64 and, inside a Linux container litetune starts on a Mac, on arm64.
 
-On Linux they also need system packages pip cannot install: `ffmpeg` for `vla` and `vla-groot`
-(LeRobot decodes the dataset's video through torchcodec, which loads the system FFmpeg), and
-`libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0` and `ffmpeg` for `vla-sim` and
-`vla-groot-sim`.
+On Linux they also need system packages pip cannot install: `ffmpeg` for `vla`, `vla-groot` and
+`vla-pi05` (LeRobot decodes the dataset's video through torchcodec, which loads the system
+FFmpeg), and `libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0` and `ffmpeg` for `vla-sim`,
+`vla-groot-sim` and `vla-pi05-sim`.
+
+`prepare` of rows with a video decodes them in `video-frames` (`train-vision` plus
+`torchcodec==0.17.0`), which needs an FFmpeg torchcodec can load: on Linux the `ffmpeg`
+package, on macOS Homebrew's `ffmpeg`, where torchcodec's wheel looks for it
+(`/opt/homebrew/opt/ffmpeg/lib`). Without one, `prepare` stops and says so; it decodes with no
+other decoder, since the checkpoint's own video path, which each clip's frames are proved
+against, decodes with torchcodec.
 
 ### Stage environments
 
@@ -109,6 +117,7 @@ section in the export environment. Measured on macOS:
 | `tune` | `torch`, `transformers`, `peft` | 588 MB |
 | `convert litertlm` | the `litert-torch` export toolchain | **1.6 GB** |
 | `prepare` with `--tokenizer`, or with `--base-model` of a language model, whose tokenizer it then counts with | `tune`'s environment | as for `tune` |
+| `prepare` of rows with a video | `video-frames`: `train-vision` plus `torchcodec` | 1.0 GB |
 | `prepare` without either, and `bundle` of any other model | nothing | — |
 | `bundle` of a decision model or a LoRA file | the export environment | as for `convert litertlm` |
 | `towers` | the runtime environment alone, the candidate's half of `verify`'s | part of `verify`'s |
@@ -122,7 +131,8 @@ dependencies, several hundred megabytes each.
 
 The table lists the main ones. The others: `train-qlora`
 (`tune`'s with bitsandbytes, for a base held in 4 bits), `train-vision`,
-`train-audio` and `export-vision` (pictures and audio clips), `embed-train` (EmbeddingGemma 2 and
+`train-audio` and `export-vision` (pictures and audio clips), `video-frames` (`prepare` of
+rows with a video), `embed-train` (EmbeddingGemma 2 and
 bge-small-en-v1.5, and the sentence-transformers reference of a bge-small-en-v1.5 convert) and
 `embed-export` (EmbeddingGemma 2; bge-small-en-v1.5 converts in `export` and `onnx-export`), `npu-qualcomm`, `npu-llm`, `npu-vla` and `npu-intel` (`convert litertlm --npu`), and a
 robot policy's: `vla` (LeRobot with SmolVLA, ONNX Runtime and ai-edge-litert; `prepare` of a
@@ -131,7 +141,12 @@ LeRobot dataset, `tune`, `convert onnx` and the offline half of `verify`), `vla-
 loop of `verify`); for GR00T N1.7, `vla-groot` (LeRobot with its `groot` extra, diffusers,
 ai-edge-litert and ONNX Runtime: `tune`, `convert litertlm`, `convert onnx` and the offline half of
 `verify`) and `vla-groot-sim`
-(`vla-groot`'s pins with LIBERO and MuJoCo).
+(`vla-groot`'s pins with LIBERO and MuJoCo); for π0.5, `vla-pi05` (LeRobot with its `pi`, `peft`
+and `dataset` extras, ai-edge-litert and ONNX Runtime: the same four uses) and `vla-pi05-sim`
+(`vla-pi05`'s pins with LIBERO and MuJoCo). A Whisper builds none of its own: `tune` and `verify`'s
+reference use `tune`'s environment, `convert litertlm`, `convert tflite` and `verify` of its
+LiteRT file the export environment, and its ONNX folders the ONNX ones above; `prepare` of speech rows pulls
+nothing.
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the
 next stage that needs one rebuilds it. Worth knowing because a provision that
@@ -145,7 +160,7 @@ share one.
 - `LITETUNE_ENV_DIR`: the stage environments. Default `~/.cache/litetune/envs` (under
   `XDG_CACHE_HOME` when set).
 - `LITETUNE_CACHE_DIR`: what litetune measured and may reuse. Default `~/.cache/litetune` (under
-  `XDG_CACHE_HOME` when set). It holds two things, and while a `verify` runs a third:
+  `XDG_CACHE_HOME` when set). Inside it:
   `engine-cache/` holds one folder per running `verify`, the cache of every LiteRT-LM engine
   it opens on the CPU, removed when that `verify` ends (a run killed outright can leave its
   folder; delete it). `llm-reference/` holds the float reference's
@@ -172,6 +187,28 @@ share one.
   ran or was reused, from which file, made when and where. litetune never deletes an entry,
   and a link or any other file at an entry's name is left as it is, that run not cached and
   saying so; remove the folder to measure the reference again.
+  `onnx-generations/` holds the ids an ONNX `verify` generated, one folder per key, from the end
+  of generation until they are decoded into text; decoding them removes the folder. Each folder
+  carries `kept.json`: when and on which host the ids were made, by which litetune, and the
+  generation's exit status and stderr, which a reuse reports as its own. When the decode does not
+  finish, the folder stays and `verify` says where; the next `verify` with the same key (the
+  prompts and everything else the generation script is given, every file of the ONNX folder
+  except dotfiles -- by content up to 16 MiB, by size and modification time above that -- the
+  script itself, the stage environment's pins, and the host) decodes those ids instead of
+  generating again, notes it, and records it as `generations_reused` in the backend's manifest.
+  Delete the folder to generate again. The decode gets 1800 s plus 2 s a row.
+  `stt-int4/` holds a Whisper checkpoint's trained int4 weights, two folders per key: `<key>`,
+  the weights a convert exports, and `<key>-qat`, those QAT left before the tuning. The key is
+  the checkpoint's weights and `config.json`, its feature extractor's and tokenizer's files,
+  the training clips' contents, transcripts and languages, the clips that choose the step and
+  fit the tuning, the settings, the language, the training script with the clip code and
+  `gptq_core.py` it runs and the constants filled into it, and litetune's version. A
+  `convert litertlm`, `convert tflite` or `convert onnx` at int4 that finds `<key>` reads it and
+  trains nothing; one that finds only `<key>-qat` runs the tuning on its weights; one that finds
+  neither trains both. An entry that cannot be read is trained again and replaced. Its
+  `int4.cache` in `convert.json` says which was read, and names a folder it could not write;
+  the next convert then does again what that folder would have spared it. A Hub id is not cached. Delete both folders of a key
+  (or `stt-int4/`) to train from the start; deleting `<key>` alone keeps QAT's weights.
 
 The reference cache is how a closed loop is split across machines: run `verify` on one machine
 until `reference cached at ...` is printed, copy `vla-reference/` to the machine that runs the
@@ -254,6 +291,12 @@ records the operating system, its version — macOS's product version on a Mac,
 and, on macOS only, the chip. `convert litertlm` currently uses litert-torch's CPU
 export path; the upstream command exposes no host-device flag, and litetune
 hides CUDA and HIP devices so that path also works on a runner with no GPU.
+A Whisper's int4 training is the exception: `convert` resolves its device as
+`tune` does, in the same order and by the same `LITETUNE_DEVICE`, and runs it on
+`mps` under `tune`'s memory policy. Where that policy is refused, a convert that
+finds the trained weights cached exports them; one that would have to train
+stops before the export. Where the device probe gives no answer, the training
+runs on CUDA or the CPU, never on `mps`.
 `convert onnx` builds a language model's folders, one per execution provider, CPU, CUDA and
 WebGPU, and bge-small-en-v1.5's graph, one per precision for both its providers, and needs no
 GPU to build any of them. The exception on both is `--recipe int4-tuned`, whose
@@ -280,7 +323,10 @@ above; `verify`'s offline half runs the float policy on the CPU in float32, and 
 runs it on the candidate's device class, CUDA for `--backend gpu` and the CPU otherwise, in
 float32 with AMP and TF32 off; the
 converted policy runs where `--backend` says, a LiteRT file through CompiledModel on `cpu`,
-`gpu` or `npu`, an ONNX folder on the CPU. CPU alone is workable at 270M and the first thing you will want to change
+`gpu` or `npu`, an ONNX folder on the CPU; a π0.5 policy's LiteRT graphs run on `cpu` or `gpu`,
+its ONNX graphs on `cpu` or, for `gpu`, on onnxruntime's CUDA provider on Linux and its WebGPU
+provider elsewhere, with no operator left to the CPU on either and CUDA's TF32 off.
+CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.
 
 Before a training or reference run starts on `mps`, litetune sets torch's MPS
@@ -320,7 +366,7 @@ does not know with `LITETUNE_DEVICE=cpu`, whoever set the ratios. The level is
 read once, before the run, and not watched while it goes on. The report of
 every run that starts on `mps` records it; at 2 (warn) the run starts, and its
 limitations say so: no run under warn has been measured. On `mps`, `tune` trains in float32
-unless you pass `--dtype`, pads each batch to a multiple of 32 tokens (never
+unless you pass `--dtype`, or the base is held in 4 bits or fits only in bfloat16, pads each batch to a multiple of 32 tokens (never
 past `--max-seq-length`), and defaults to one example per forward pass while
 accumulating the gradients for the `--batch-size` optimiser batch. CPU and
 CUDA keep the previous default of one forward per optimiser batch. Pass
@@ -342,8 +388,8 @@ before and that the attempt changed, which is removed rather than restored.
 Files the attempt did not touch stay. If `model/` or `adapter/` is a symlink or
 holds one, or its files cannot be listed before the run or removed after it, there is no
 retry, and the report says why. The CPU run keeps the attempt's dtype and
-micro-batch — float32 and one example per forward unless you passed
-`--dtype` or `--micro-batch-size` — rather than the CPU's defaults. It gets
+micro-batch — the dtype `--dtype` or the rule for `mps` above chose, and one example per
+forward unless you passed `--micro-batch-size` — rather than the CPU's defaults. It gets
 its own `--timeout-s`, so the two attempts can take up to twice that. Its
 progress line starts with `CPU retry:`, and the report says that MPS ran out
 of memory among its limitations and in `mps_out_of_memory`, which
@@ -361,22 +407,38 @@ steps. That is not a general speed claim or a model-quality result.
 
 ### A base too large for the GPU: 4 bits (QLoRA)
 
-`tune --method lora` loads its base in bfloat16, two bytes a parameter. On CUDA
-it first builds the base from its config alone, without downloading a weight, and
+`tune --method lora` loads its base in bfloat16 on CUDA, two bytes a parameter, and
+in float32 on a Mac's GPU (`mps`) unless you pass `--dtype bfloat16`. On CUDA it
+first builds the base from its config alone, without downloading a weight, and
 counts its parameters. When their bytes do not fit the GPU's memory it holds the
 frozen base in 4 bits while the adapter trains: NF4 with double quantization and
 bfloat16 compute, through bitsandbytes, as QLoRA does. There is nothing to pass.
-`tune.json` records the choice under `quantized_base_decision`, with the sizes it
-was made on, and the summary says so. A base whose size cannot be read, offline
-with no cached config for example, is loaded in bfloat16, and the report says that
-the question was not answered.
-
 A base that fits trains in bfloat16, because 4 bits scored lower where both fit:
 on Qwen3-1.7B, 0.0233 lower on average over five seeds
-([MEASUREMENTS.md](../MEASUREMENTS.md#a-lora-on-a-4-bit-base-qlora)). Fitting is
-judged on the weights and the GPU's total memory, not on your rows, so a base
-that fits can still run out of memory on long ones. `tune` then says so and stops
-rather than switching. `--quantized-base nf4` asks for 4 bits, and
+([MEASUREMENTS.md](../MEASUREMENTS.md#a-lora-on-a-4-bit-base-qlora)).
+
+On a Mac's GPU `--quantized-base nf4` holds the base in 4 bits, in bfloat16 as on
+CUDA, in the `train-qlora` environment, which installs on macOS 14 or later on
+Apple silicon. bitsandbytes runs its PyTorch code there on every macOS, not the
+kernels it would otherwise fetch from the Hugging Face Hub on macOS 26 and later. `auto` applies the same rule there against the working set Metal
+recommends for the GPU (`torch.mps.recommended_max_memory()`; 51.8 GiB on one
+64 GiB Mac mini with an M5 Pro, macOS 27.0.1, torch 2.15.0), the ceiling litetune
+puts on a run's MPS allocations unless you set `PYTORCH_MPS_HIGH_WATERMARK_RATIO`
+yourself: float32 when the base fits in it, else bfloat16 when that fits, else 4
+bits. Rows with a picture are not held in 4 bits there: `nf4` is refused with them,
+and `auto` loads their base as it always did. A 4-bit run that runs out of MPS
+memory is not run again on the CPU.
+
+`tune.json` records the choice under `quantized_base_decision`, with the sizes it
+was made on, and the summary says so. A base whose size cannot be read, offline
+with no cached config for example, is loaded in the run's dtype, bfloat16 on CUDA
+and float32 on `mps` unless declared, and the report says that the question was
+not answered.
+
+Fitting is judged on the weights and the GPU's total memory, or Metal's
+recommended working set, not on your rows or on what else is using the GPU, so a
+base that fits can still run out of memory on long ones. `tune` then says so and
+stops rather than switching. `--quantized-base nf4` asks for 4 bits, and
 `--quantized-base none` rules them out. A run continued with `--resume` keeps the
 base its checkpoint was trained on, whatever GPU it resumes on.
 
@@ -390,10 +452,11 @@ base its checkpoint was trained on, whatever GPU it resumes on.
 - **A base 4 bits do not shrink is refused before the download.** bitsandbytes
   quantizes linear layers, and a mixture-of-experts model holds its experts in
   shared tensors: Gemma 4 26B-A4B needs 45 GiB only to load.
-- **Text rows and the merged delivery only.** `--quantized-base nf4` is refused with
-  pictures, audio, `--delivery adapter`, `--method full`, another `--dtype`, a
-  checkpoint that is quantized already, and off CUDA. Without the flag those runs
-  load their base as they always did, whether or not it fits.
+- **Text rows, and rows with a picture on CUDA, with the merged delivery only.**
+  `--quantized-base nf4` is refused with audio, with pictures on a Mac's GPU,
+  `--delivery adapter`, `--method full`, another `--dtype`, a checkpoint that is
+  quantized already, and on the CPU. Without the flag those runs load their base as
+  they always did, whether or not it fits.
 
 ## Training progress and `--resume`
 
@@ -449,8 +512,9 @@ file or directory the list does not hold, a file changed since, or a symlink. A
 `--resume` needs the mark and a checkpoint of the same run id. It writes
 and removes nothing through a symlink under the output directory: a link under a
 name it writes is refused, and every file it writes is a new one renamed into
-place. This holds on every `tune` path: the LLM one, the embedding models and the
-robot policies. It guards against mistakes and unrelated files -- the wrong
+place. This holds on every `tune` path: the LLM one, the embedding models, the
+robot policies and a Whisper, whose run keeps its record under a mark of its own,
+`.litetune-tune-stt-run`, and takes no `--resume`. It guards against mistakes and unrelated files -- the wrong
 `--output-dir`, a reused directory, a file or link put beside a run's outputs.
 It does not guard against another process writing into the directory while a
 run goes, nor against a record edited by hand: each write and removal is
@@ -474,11 +538,11 @@ An embedding model's runs keep no checkpoint and refuse `--resume`.
 |---|---|
 | `--prompt-mode` | Optional, never defaulted. `prerendered` means the prompt already carries its control tokens — your app renders the tool declarations into it — and the runtime must not template it again; `runtime_rendered` means the prompt is bare text and the runtime applies the model's chat template. Without the flag `tune` reads the mode off the training prompts (a turn opened as the model's chat template writes it — the marker at the start of the prompt or of a line, then a role and the template's separator, such as `<|im_start|>user` and a newline — in every prompt: `prerendered`; in none: `runtime_rendered`) and refuses a split with both, naming a row of each. A declared mode that any prompt contradicts is refused unless you add `--force-prompt-mode`. `verify`, which measures rather than trains, still reads a split by its share: at least 90% `prerendered`, at most 10% `runtime_rendered`. `tune` records the mode beside the checkpoint; `verify` reads it through `--reference` and `bundle` through `--train-metrics`, and each refuses a different value — the wrong mode produces a fluent wrong answer, not an error. |
 | `--adapter` | For a LoRA run, pass `<tune output>/adapter`, from outside `--output-dir`. Without it the bundle carries only the merged weights. |
-| `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at; pass `--dtype bfloat16` to train in it there. Only the float32 default has had a guarded MPS training run, reported in #63, and neither dtype has an MPS model-quality result. The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. |
-| `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. The default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path. |
-| `--quantized-base` | Whether a LoRA run on CUDA holds its base in 4 bits. `auto`, the default, does so only when the base's bfloat16 weights do not fit the GPU; `nf4` always; `none` never ([A base too large for the GPU](#a-base-too-large-for-the-gpu-4-bits-qlora)). |
+| `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at, unless the base is held in 4 bits or does not fit in float32 and does in bfloat16, which train in `bfloat16` there too; pass `--dtype bfloat16` to train in it there. A bfloat16 LoRA and a 4-bit one on `mps` are measured in [MEASUREMENTS.md](../MEASUREMENTS.md#on-a-macs-gpu-qwen25-05b). The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. On a VLA policy it is taken by GR00T and π0.5 only, as `bfloat16` or `float32`, and passed to LeRobot as `--policy.dtype`; SmolVLA refuses it. A Whisper trains in `float32` and takes only `--dtype float32`. |
+| `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. For a language model the default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path; a VLA policy and a Whisper default to the whole batch on every device. On a VLA policy it must divide `--batch-size`: LeRobot runs `--batch-size` divided by it gradient-accumulation steps of that many examples. On a Whisper it may not exceed `--batch-size`, and each pass's loss is weighted by its share of the batch's labelled tokens. |
+| `--quantized-base` | Whether a LoRA run holds its base in 4 bits. `auto`, the default, does so on CUDA only when the base's bfloat16 weights do not fit the GPU, and on a Mac's GPU applies the same rule against Metal's recommended working set; `nf4` always, on rows with a picture on CUDA only; `none` never ([A base too large for the GPU](#a-base-too-large-for-the-gpu-4-bits-qlora)). |
 | `--base-model-revision` | Takes a commit sha. `main` and other moving refs are refused: they resolve to different weights on different days while the bundle reads identically. |
-| `--scorer` | What counts as correct, on `verify`. Without it, the rows choose: targets that are calls are scored `tool-call`, strings `exact-text`, rows that give a `schema` `json-schema`, and a robot policy's export `action` ([Robot actions](tasks.md#robot-actions-a-vla-policy)). Given, it has to agree with the rows, or `verify` refuses before anything runs; a file that mixes calls and strings is refused either way ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran and how it was chosen, because two manifests scored differently are not comparable. |
+| `--scorer` | What counts as correct, on `verify`. Without it, the rows choose: targets that are calls are scored `tool-call`, strings `exact-text`, rows that give a `schema` `json-schema`, a robot policy's export `action` ([Robot actions](tasks.md#robot-actions-a-vla-policy)), and a Whisper's file or folder `wer` ([Speech to text](tasks.md#speech-to-text-a-whisper)). Given, it has to agree with the rows, or `verify` refuses before anything runs; a file that mixes calls and strings is refused either way ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran and how it was chosen, because two manifests scored differently are not comparable. |
 | `--wire-convention` | Which property order your tool declarations were rendered in. Optional; unset is recorded as unknown rather than guessed. It applies to prompts your application renders. When the runtime renders the declarations, litetune settles the order itself — see [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime). See [MEASUREMENTS.md](../MEASUREMENTS.md). |
 
 ## Exit codes

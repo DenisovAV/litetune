@@ -1,9 +1,9 @@
 """`verify` for a decision checkpoint: option scores on both sides, calibration, the shipped file.
 
-A decision model never generates in use. flutter_edge_ai's proposed
-`createDecider` (the 2026-10-16 design) is to score every option's
-log-probability through the runtime and answer with the best one, so that is
-what this measures, as `decision_scripts.py` describes:
+flutter_edge_ai's `InferenceModel.createDecider` (2.9.6, experimental) does not let
+a decision model generate: it scores every option's log-probability through the
+runtime and answers with the best one, so that is what this measures, as
+`decision_scripts.py` describes:
 - **the reference**, the tuned checkpoint in PyTorch float32, scores every
   option on every calibration and held-out row;
 - **the calibration** (`calibration.py`) is fitted on the reference's
@@ -50,13 +50,19 @@ from litetune import calibration, devices, envs, jsonfile, models
 from litetune import evaluate as _evaluate_lora
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_scripts import ENGINE_SCRIPT, REFERENCE_SCRIPT
-from litetune.decision_section import SECTION_NAME, payload_bytes
+from litetune.decision_section import (
+    METHOD_FRESH_ENGINE,
+    METHOD_REWIND,
+    SECTION_NAME,
+    payload_bytes,
+)
 from litetune.decisions import (
     CONTRACT_KEYS,
     TYPE_MEASURED,
     Decision,
     DecisionError,
     decision_from,
+    rendered_state_problem,
 )
 from litetune.evaluate import (
     GPU_IDLE_READING,
@@ -87,17 +93,10 @@ logger = logging.getLogger(__name__)
 SCORER = "option-scoring"
 SCORER_MEANS = (
     "the option whose shortest unique prefix has the highest summed log-probability, as "
-    "flutter_edge_ai's proposed createDecider would score it; a Choice answer abstains below "
-    "the fitted threshold or on the none_option"
+    "verify scores it through the runtime; a Choice answer abstains below the fitted "
+    "threshold or on the none_option"
 )
 SCORING = "unique_prefix"
-# How the runtime scores one decision's options, which the section carries so
-# that a decider scores them the same way: `rewind`, one session prefilled once
-# and rewound to a checkpoint after each option; `fresh_engine`, an Engine and
-# a session of their own for each option, never rewound, for a family whose
-# rule gives every prompt an Engine (`models.ModelRules.engine_per_prompt_reason`).
-METHOD_REWIND = "rewind"
-METHOD_FRESH_ENGINE = "fresh_engine"
 
 DEFAULT_ENGINE_ROWS = 200
 # Where `verify_decision` hands `verify` the per-row answers, as a thunk that
@@ -210,12 +209,23 @@ def read_decision_rows(path: Path, decision: Decision) -> DecisionRows:
             ) from exc
         if not isinstance(row, dict):
             raise DecisionRowsError(f"{path}:{lineno}: expected an object with a 'prompt'")
+        # A decision is measured on its state's text: a picture or a clip beside it is refused,
+        # not scored as that text (an embedding model's picture decisions are its own verify).
+        carried = [key for key in ("image", "audio") if row.get(key) is not None]
+        if carried:
+            raise DecisionRowsError(
+                f"{path}:{lineno}: the row carries {' and '.join(repr(k) for k in carried)}, and "
+                "a decision is measured on its state's text alone; drop it from the rows"
+            )
         prompt, target = row.get("prompt"), row.get("target", row.get("completion"))
         if not isinstance(prompt, str) or not prompt.endswith(suffix) or prompt == suffix:
             raise DecisionRowsError(
                 f"{path}:{lineno}: the prompt is not a state rendered with the decision this "
                 "checkpoint records. Measure the split `prepare` wrote for it"
             )
+        problem = rendered_state_problem(prompt, decision)
+        if problem is not None:
+            raise DecisionRowsError(f"{path}:{lineno}: {problem}")
         if target not in decision.ids:
             raise DecisionRowsError(
                 f"{path}:{lineno}: the target {target!r} is not one of the decision's options"

@@ -8,7 +8,10 @@ the accelerator `--backend` names (cpu, gpu or npu) and nothing else (`CANDIDATE
 accelerator that ran is checked against the one asked for and recorded. A GR00T N1.7 folder
 (`vla_groot`) is served the same way with its own scripts: `vla_groot.OFFLINE_SCRIPT` in
 `envs.VLA_GROOT` and `GROOT_CLOSED_LOOP_SCRIPT` in `envs.VLA_GROOT_SIM`, GR00TN17.get_action
-answered by its four graphs; the report and every check are the same. Two measurements, as
+answered by its four graphs; a π0.5 folder (`vla_pi05`, `vla_pi05_onnx`) by
+`vla_pi05_verify.OFFLINE_SCRIPT` in `envs.VLA_PI05` and `PI05_CLOSED_LOOP_SCRIPT` in
+`envs.VLA_PI05_SIM`, PI05Pytorch.sample_actions answered by its graphs. The report and every check
+are the same. Two measurements, as
 docs/notes/vla.md section 3 lays them out:
 
 - **offline** (`OFFLINE_SCRIPT`, in `envs.VLA`, CPU, float32): the held-out episodes of the split,
@@ -47,6 +50,7 @@ closed-loop result (not Linux, or a split that is not LIBERO) the run is `unmeas
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -62,18 +66,27 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from litetune import container as containers
 from litetune import devices as cpu_devices
 from litetune import envs
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome
+from litetune.evaluate import (
+    adapters_of,
+    software_adapter,
+    software_adapter_refusal,
+    unnamed_adapter_refusal,
+)
 from litetune.events import EventStream
 from litetune.metrics import (
     Z95,
     Difference,
     Proportion,
     cost_warnings,
+    interval_text,
     paired_difference,
     resolved_cost_limitation,
+    rows_short_of,
     warning_lines,
 )
 from litetune.progress import POLL_S
@@ -104,6 +117,22 @@ from litetune.vla_groot import OFFLINE_SCRIPT as GROOT_OFFLINE_SCRIPT
 from litetune.vla_groot_onnx import data_files as groot_onnx_files
 from litetune.vla_groot_onnx import groot_onnx_graphs
 from litetune.vla_litert import EMBEDDING_TABLES_SOURCE
+from litetune.vla_pi05 import GRAPHS as PI05_GRAPHS
+from litetune.vla_pi05 import TOKENIZER_FINGERPRINT, pi05_graphs, pi05_tokenizer
+from litetune.vla_pi05_onnx import pi05_onnx_graphs
+from litetune.vla_pi05_verify import CLOSED_LOOP_ACTION_STEPS as PI05_ACTION_STEPS
+from litetune.vla_pi05_verify import (
+    OFFLINE_POLICY_OVERHEAD,
+    PI05_CANDIDATE_SOURCE,
+    PI05_REFERENCE_SOURCE,
+    closed_loop_refusal,
+    linux_litert_gpu_plan,
+    linux_litert_gpu_refusal,
+    offline_plan,
+    pi05_memory,
+    policy_held,
+)
+from litetune.vla_pi05_verify import OFFLINE_SCRIPT as PI05_OFFLINE_SCRIPT
 from litetune.vla_tune import POLICY_DIR_NAME
 
 logger = logging.getLogger(__name__)
@@ -133,6 +162,39 @@ LIBERO_SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 TASKS_PER_SUITE = 10
 EPISODES_PER_TASK = 10
 PROTOCOL_EPISODES = len(LIBERO_SUITES) * TASKS_PER_SUITE * EPISODES_PER_TASK
+
+
+@dataclass(frozen=True)
+class ClosedLoopProtocol:
+    """Which episodes the closed loop runs: the first `tasks_per_suite` tasks of each suite,
+    `episodes_per_task` episodes each."""
+
+    name: str
+    tasks_per_suite: int
+    episodes_per_task: int
+
+    @property
+    def per_suite(self) -> int:
+        return self.tasks_per_suite * self.episodes_per_task
+
+
+FULL_PROTOCOL = ClosedLoopProtocol("full", TASKS_PER_SUITE, EPISODES_PER_TASK)
+# What the closed loop runs in a container (`container`): one episode of task 0 of each suite,
+# on both sides. A full run in the 6-CPU Linux VM of a Mac was estimated at 30-70 hours (one
+# 80-step episode took 490 s there, 2026-12-28), past CLOSED_LOOP_TIMEOUT_S. It shows whether the
+# converted policy completes LIBERO tasks in closed loop beside the float one on the same seeds;
+# it measures no conversion cost.
+SMOKE_PROTOCOL = ClosedLoopProtocol("smoke", 1, 1)
+SMOKE_GATE = (
+    "the smoke protocol ran (task 0 of each suite it covers, one episode per side, in a "
+    "container): it shows the converted policy in closed loop and measures no conversion cost"
+)
+SMOKE_LIMITATION = (
+    "the closed loop ran the smoke protocol in a Linux container on this machine: one episode "
+    "of task 0 of each suite it covers per side. Each episode says whether that policy finished "
+    "that task on that seed; together they are not a measurement of either policy or of the "
+    "conversion. The full protocol runs on a Linux machine"
+)
 LIBERO_REPOS = ("lerobot/libero", "HuggingFaceVLA/libero")
 # `lerobot/libero`'s shapes (docs/notes/vla.md section 1 table: state 8, action 7, two cameras),
 # and the observation names LeRobot's LIBERO env gives its two cameras by default
@@ -181,6 +243,7 @@ OFFLINE_CHECK = "offline actions"
 SERVED_CHECK = "the candidate served every sample through the export"
 FINITE_CHECK = "offline actions are finite"
 WIDTH_CHECK = "every instruction fits the export width"
+TOKENIZER_CHECK = "the tokenizer computes what the export was converted with"
 CLOSED_LOOP_CHECK = "closed-loop episodes"
 RENDER_CHECK = "both sides rendered with one backend"
 DEVICE_CHECK = "the policies ran where the environment's torch could run them"
@@ -188,6 +251,24 @@ PROTOCOL_CHECK = "each side ran the whole LIBERO protocol"
 PAIRING_CHECK = "closed-loop episodes pair by start state"
 GATE_CHECK = "conversion cost within threshold"
 CAMERA_CHECK = "LIBERO's cameras map onto the policy's by name"
+# A refusal of a kind this host does not know: its own check, not one it was not about.
+REFUSAL_CHECK = "the offline script ran without a refusal of a kind verify does not know"
+# The check each kind of refusal the offline script names is about (`refusal_check`).
+REFUSAL_CHECKS: Final[Mapping[str, str]] = {
+    "dataset": DATASET_CHECK,
+    "accelerator": ACCELERATOR_CHECK,
+    "tokenizer": TOKENIZER_CHECK,
+    "width": WIDTH_CHECK,
+    "interface": MODEL_CHECK,
+    "rank2": MODEL_CHECK,
+}
+
+
+def refusal_check(refusal: Mapping[str, Any]) -> str:
+    """The check a refusal of the offline script fails (`REFUSAL_CHECKS`); `REFUSAL_CHECK` for a
+    kind not listed there."""
+    return REFUSAL_CHECKS.get(str(refusal.get("kind")), REFUSAL_CHECK)
+
 
 LIMITATIONS = (
     "the simulator's initial states are not held-out episodes of the training data: the closed "
@@ -249,6 +330,85 @@ class StageEnvLike(Protocol):
     ) -> subprocess.CompletedProcess[str]: ...
 
 
+class SimInContainer:
+    """The simulator's environment in a Linux container (`container.Plan`), as `StageEnvLike`:
+    every run mounts the folders the closed loop reads and writes, and nothing else."""
+
+    def __init__(
+        self, plan: containers.Plan, reads: Sequence[Path], writes: Sequence[Path], auto: bool
+    ) -> None:
+        self.plan, self.reads, self.writes, self.auto = plan, list(reads), list(writes), auto
+        self._ready = False
+        self._detail: str | None = None
+
+    @property
+    def name(self) -> str:
+        return self.plan.env.name
+
+    @property
+    def identity(self) -> str | None:
+        return self.plan.identity
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
+
+    @property
+    def unready_detail(self) -> str:
+        return self._detail or f"is not provisioned in its {self.plan.platform} container"
+
+    def refusal(self) -> str | None:
+        return None
+
+    def check(self, events: Any = None) -> None:
+        """Without auto-provisioning: whether the environment is already in its volume, asked
+        inside (`provision --check`), and nothing built."""
+        try:
+            self.plan.provision(events=events, build=False)
+        except containers.ContainerError as exc:
+            self._detail = str(exc)
+            return
+        self._ready = True
+
+    def provision(self, events: Any = None, force: bool = False) -> Path:
+        self.plan.provision(events=events, build=self.auto)
+        self._ready = True
+        return Path(containers.ENV_ROOT)
+
+    def run(
+        self, args: list[str], timeout: int | None = 3600, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return self.plan.entry(
+            ["run", self.name, "--", *args], timeout, self.reads, self.writes, env
+        )
+
+
+def hub_cache() -> Path:
+    """The Hugging Face hub cache this host uses: HF_HUB_CACHE, else HF_HOME/hub, else
+    huggingface/hub under the XDG cache home (huggingface_hub's constants)."""
+    if _os.environ.get("HF_HUB_CACHE"):
+        return Path(_os.environ["HF_HUB_CACHE"])
+    home = _os.environ.get("HF_HOME") or str(
+        Path(_os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "huggingface"
+    )
+    return Path(home) / "hub"
+
+
+# A GR00T or π0.5 policy off Linux: the container path runs SmolVLA's closed loop.
+SMOLVLA_CONTAINER = (
+    "; on a Mac where a local Docker runs, litetune runs a SmolVLA policy's closed loop in a "
+    "Linux container"
+)
+NO_CONTAINER = (
+    "; on a Mac where a local Docker runs, litetune runs the closed loop in a Linux container "
+    "instead, and here {why}"
+)
+CONTAINER_GPU = (
+    "--backend gpu: the closed loop runs in a Linux container on this machine, and a container "
+    "here has no GPU; the closed loop with a GPU runs on a Linux machine with one"
+)
+
+
 @dataclass(frozen=True)
 class VlaVerifyRequest:
     """Everything one VLA verification needs.
@@ -276,21 +436,34 @@ class VlaVerifyRequest:
     reference_role: str = "float_twin"
     not_applicable: tuple[str, ...] = ()
     # The LiteRT accelerator a `convert litertlm` folder runs on (`ACCELERATORS`); an ONNX folder
-    # runs on ONNX Runtime's CPU execution provider and takes only "cpu".
+    # runs on ONNX Runtime's CPU execution provider and takes only "cpu"; a π0.5 one also takes
+    # "gpu" (`vla_pi05_onnx.gpu_provider`, by `platform`).
     backend: str = "cpu"
     # `None` is `envs.VLA` / `envs.VLA_SIM`; tests hand in fakes.
     offline_env: StageEnvLike | None = None
     sim_env: StageEnvLike | None = None
     platform: str = sys.platform
+    # The Docker a closed loop runs in where this host cannot run it; tests hand in a fake.
+    docker: containers.Docker | None = None
 
-    def resolved_offline_env(self, groot: bool = False) -> StageEnvLike:
+    def resolved_offline_env(
+        self, groot: bool = False, pi05: bool = False, cuda: bool = False
+    ) -> StageEnvLike:
+        """`cuda`: a π0.5 ONNX folder on onnxruntime's CUDA execution provider, whose
+        onnxruntime-gpu cannot share an environment with onnxruntime."""
         if self.offline_env is not None:
             return self.offline_env
+        if pi05:
+            return envs.VLA_PI05_CUDA if cuda else envs.VLA_PI05
         return envs.VLA_GROOT if groot else envs.VLA
 
-    def resolved_sim_env(self, groot: bool = False) -> StageEnvLike:
+    def resolved_sim_env(
+        self, groot: bool = False, pi05: bool = False, cuda: bool = False
+    ) -> StageEnvLike:
         if self.sim_env is not None:
             return self.sim_env
+        if pi05:
+            return envs.VLA_PI05_SIM_CUDA if cuda else envs.VLA_PI05_SIM
         return envs.VLA_GROOT_SIM if groot else envs.VLA_SIM
 
 
@@ -375,7 +548,8 @@ class LitertCandidate:
         # through its external-weights path, where without it building them overran a heap
         # buffer; with it, a float32 embedding table stops the process ("EMBEDDING_LOOKUP:
         # Unsupported external weights type: 1"), and the int8 one compiles (2026-12-12).
-        sharing = accelerator == "gpu" and no_float_embedding_table(litert["path"])
+        # Never on Linux (`gpu_sharing`, LiteRT#13533).
+        sharing = gpu_sharing(litert["path"], accelerator == "gpu")
         options = Options(hardware_accelerators=chosen,
                           cpu_options=CpuOptions(num_threads=threads),
                           gpu_options=GpuOptions(enforce_f32=True,
@@ -1587,16 +1761,78 @@ CGROUP_MEMORY_LIMITS = (
 )
 
 
-def memory_bytes():
-    """The memory this process's children may use: the machine's physical memory, or a cgroup's
-    limit where one is set and lower (a container sees the host's memory through sysconf, so
-    children sized by it would be killed for memory); None where neither says."""
+def cgroup_limit_files(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """Every memory limit file that bounds this process: its own cgroup's and each parent's up
+    to the root, for cgroup v2 (the "0::" line, memory.max) and v1 (the memory controller's
+    line, memory.limit_in_bytes), as /proc/self/cgroup names them; then the root's
+    (`CGROUP_MEMORY_LIMITS`). Only the root's where the process's cgroup cannot be read."""
+    files = []
+    try:
+        with open(proc, encoding="ascii") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _, controllers, path = parts
+        if controllers == "":
+            base, name = root, "memory.max"
+        elif "memory" in controllers.split(","):
+            base, name = root + "/memory", "memory.limit_in_bytes"
+        else:
+            continue
+        here = path.strip("/")
+        while here:
+            files.append(f"{base}/{here}/{name}")
+            here = here.rpartition("/")[0]
+    files.extend(CGROUP_MEMORY_LIMITS)
+    return files
+
+
+def windows_memory_bytes():
+    """The machine's physical memory on Windows, where os.sysconf is missing (kernel32
+    GlobalMemoryStatusEx, ullTotalPhys); None elsewhere or where the call fails."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    class MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    status = MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(MemoryStatusEx)
+    try:
+        ok = getattr(ctypes, "windll").kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+    except (AttributeError, OSError):
+        return None
+    return int(status.ullTotalPhys) if ok and status.ullTotalPhys > 0 else None
+
+
+def memory_bytes(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """The memory this process's children may use: the machine's physical memory, or the lowest
+    cgroup limit from this process's cgroup up to the root where one is set and lower (a
+    container sees the host's memory through sysconf, so children sized by it would be killed
+    for memory; `cgroup_limit_files`); None where neither says."""
     known = []
     try:
         known.append(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
     except (AttributeError, ValueError, OSError):
-        pass
-    for path in CGROUP_MEMORY_LIMITS:
+        windows = windows_memory_bytes()
+        if windows:
+            known.append(windows)
+    for path in cgroup_limit_files(proc, root):
         try:
             with open(path, encoding="ascii") as f:
                 text = f.read().strip()
@@ -2172,6 +2408,331 @@ CLOSED_LOOP_SCRIPT = CANDIDATE_SOURCE + _CLOSED_LOOP_SOURCE
 # A GR00T folder's: its candidate (`vla_groot.GROOT_CANDIDATE_SOURCE`) beside SmolVLA's.
 GROOT_CLOSED_LOOP_SCRIPT = CANDIDATE_SOURCE + GROOT_CANDIDATE_SOURCE + _CLOSED_LOOP_SOURCE
 
+# π0.5's closed loop runs SmolVLA's and GR00T's script with its own candidate and these hooks,
+# which wrap the functions where a π0.5 child differs, so that the two scripts above stay what
+# their cached references were keyed on (`reference_key_fields` hashes the script that runs).
+# Every spec this script is given is a π0.5 folder's.
+_PI05_CLOSED_LOOP_HOOKS = r'''
+
+_PI05_LISTING = {}
+_smolvla_candidate_width = candidate_width
+_smolvla_serve_candidate = serve_candidate
+_smolvla_tokenizer_step = tokenizer_step
+_smolvla_list_tasks = list_tasks
+_groot_memory_children = memory_children
+_smolvla_run_child = run_child
+_smolvla_merge_reports = merge_reports
+
+
+def merge_reports(spec, start, reports, seconds):
+    """SmolVLA's merge, with every child's runtime record ("child_runtimes"; "runtime" None when
+    they differ) and the adapter lines each child's log holds ("adapter_lines", None for a log
+    that could not be read): the host checks each child, not only the first."""
+    merged = _smolvla_merge_reports(spec, start, reports, seconds)
+    runtimes = {name: report.get("runtime") for name, report in reports.items()}
+    merged["child_runtimes"] = runtimes
+    if len({json.dumps(r, sort_keys=True) for r in runtimes.values()}) != 1:
+        merged["runtime"] = None
+    lines = {}
+    for name in reports:
+        log = Path(spec["output_dir"]) / f"{name}.log"
+        try:
+            text = log.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            print(f"the log of {name} could not be read: {exc}", file=sys.stderr)
+            lines[name] = None
+            continue
+        lines[name] = [line for line in text.splitlines() if "Selected adapter:" in line]
+    merged["adapter_lines"] = lines
+    return merged
+
+
+def candidate_width(spec):
+    """The prompt width the π0.5 export takes (its interface)."""
+    return int(spec["pi05"]["interface"]["width"])
+
+
+def serve_candidate(spec, served):
+    """Replace PI05Pytorch.sample_actions with the export (`pi05_serve`); its width."""
+    candidate = pi05_candidate(spec["pi05"], spec["threads"])
+    served["runtime"] = candidate.runtime
+    pi05_serve(candidate, served)
+    return candidate.width
+
+
+def tokenizer_step(preprocessor):
+    _PI05_LISTING["pre"] = preprocessor
+    return _smolvla_tokenizer_step(preprocessor)
+
+
+def token_count(step, task):
+    """A π0.5 prompt carries the state as bins (`pi05_prompt_tokens`); the sides refuse a
+    longer one as they meet it (`pi05_refuse_truncation_everywhere`)."""
+    return pi05_prompt_tokens(_PI05_LISTING["pre"], _PI05_LISTING["config"], task)
+
+
+def list_tasks(spec):
+    # PreTrainedConfig finds "pi05" among the config classes imported so far; importing
+    # lerobot.policies imports PI05Config (lerobot 0.7.1 policies/__init__.py), and nothing
+    # before this line has. SmolVLA's listing imports it before its own config load.
+    import lerobot.policies  # noqa: F401
+    from lerobot.configs.policies import PreTrainedConfig
+
+    _PI05_LISTING["config"] = PreTrainedConfig.from_pretrained(spec["policy"])
+    # The tokenizer as the preprocessor loads it, recorded by the pin (`pi05_pin_tokenizer`,
+    # nothing pinned yet): a Hub id at the commit its revision, or main, resolves to, or the
+    # policy's own folder (a tune output's), read with no Hub access; then what it computes
+    # (`tokenizer_fingerprint`), which every side is held to and the reference is keyed on.
+    seen = pi05_pin_tokenizer({})
+    try:
+        listed = _smolvla_list_tasks(spec)
+        step = next(
+            s for s in _PI05_LISTING["pre"].steps if type(s).__name__ == "TokenizerProcessorStep"
+        )
+        if seen.get("source") is None:
+            raise RuntimeError("the preprocessor built its tokenizer without loading one")
+        tokenizer = {**seen, "fingerprint": tokenizer_fingerprint(step.input_tokenizer)}
+        return {**listed, "pi05_tokenizer": tokenizer}
+    finally:
+        _PI05_LISTING.clear()
+
+
+def pi05_tokenizer_revision(model, revision=None):
+    """The commit `revision` of `model` (the Hub's main when None) resolves to here: the snapshot
+    huggingface_hub fetches its tokenizer_config.json into (the cached one when offline)."""
+    from pathlib import Path
+
+    from huggingface_hub import hf_hub_download
+
+    return Path(hf_hub_download(model, "tokenizer_config.json", revision=revision)).parent.name
+
+
+def pi05_pin_tokenizer(tokenizer):
+    """Every tokenizer LeRobot's TokenizerProcessorStep loads goes through here: it loads the one
+    its preprocessor names at the revision the name carries, the Hub's main when it carries none
+    (lerobot 0.7.1 processor/tokenizer_processor.py, AutoTokenizer.from_pretrained(repo_id,
+    revision=revision, code_revision=revision)), or a local folder.
+
+    With `tokenizer` empty (the listing): a local folder, the tokenizer LeRobot saved into a tune
+    output and its processor names, loads as it is, with no Hub access; a Hub id loads at the
+    commit its revision resolves to (`pi05_tokenizer_revision`). Which is recorded in the mapping
+    returned; a second load from another source is refused.
+
+    With the listing's record, fingerprint included (every side): a Hub id loads at the recorded
+    commit, and another model or a revision that is neither the one the listing was asked for nor
+    that commit is refused; a local folder loads as it is; and every tokenizer loaded is held to
+    the fingerprint (`tokenizer_fingerprint`)."""
+    from pathlib import Path
+
+    from lerobot.processor import tokenizer_processor
+
+    auto = tokenizer_processor.AutoTokenizer
+    record = dict(tokenizer)
+    listing = "fingerprint" not in record
+    expected = record.get("fingerprint")
+
+    def held(loaded):
+        if expected is not None and tokenizer_fingerprint(loaded) != expected:
+            raise RuntimeError(
+                "the preprocessor's tokenizer does not compute what this run pinned (fingerprint "
+                f"{expected})"
+            )
+        return loaded
+
+    def note(found):
+        if record.get("source") is not None and {k: record.get(k) for k in found} != found:
+            raise RuntimeError(
+                f"the preprocessor loads tokenizers from two sources ({record!r}, then {found!r})"
+            )
+        record.update(found)
+
+    class PinnedAutoTokenizer:
+        @staticmethod
+        def from_pretrained(repo_id, *args, revision=None, code_revision=None, **kwargs):
+            if revision is None and Path(repo_id).is_dir():
+                if listing:
+                    note({"source": "folder"})
+                return held(auto.from_pretrained(repo_id, *args, **kwargs))
+            if listing:
+                commit = pi05_tokenizer_revision(repo_id, revision)
+                note({"source": "hub", "model": repo_id, "requested": revision, "revision": commit})
+            elif not (
+                record.get("source") == "hub"
+                and repo_id == record.get("model")
+                and revision in (None, record.get("requested"), record.get("revision"))
+            ):
+                raise RuntimeError(
+                    f"the preprocessor asks for tokenizer {repo_id!r} at {revision!r}; this run "
+                    f"pinned {record!r}"
+                )
+            commit = record["revision"]
+            return held(
+                auto.from_pretrained(
+                    repo_id, *args, revision=commit, code_revision=commit, **kwargs
+                )
+            )
+
+    tokenizer_processor.AutoTokenizer = PinnedAutoTokenizer
+    return record
+
+
+def memory_children(spec, memory):
+    """GR00T's plan, from the spec's π0.5 need (`vla_pi05_verify.pi05_memory`). A candidate on the
+    GPU is also capped by the GPU's memory, each child holding its own graphs there
+    ("candidate_gpu"), where torch reads that memory (a CUDA device: ONNX Runtime's CUDA provider,
+    or LiteRT's GPU accelerator on Linux, whose WebGPU runs on the same NVIDIA GPU); `Stopped`
+    when one child's graphs alone exceed it. Where torch sees no CUDA device (a Mac), one child,
+    the one process offline verify ran there."""
+    fits = _groot_memory_children({**spec, "groot": spec["pi05"]}, memory)
+    need = spec.get("groot_memory") or {}
+    if spec["side"] == "reference" or not need.get("candidate_gpu"):
+        return fits
+    import torch
+
+    on_gpu = 1
+    if torch.cuda.is_available():
+        gpu = torch.cuda.get_device_properties(0).total_memory
+        on_gpu = int(gpu // max(1, need["candidate_gpu"]))
+        if on_gpu < 1:
+            raise Stopped(
+                {
+                    "error": (
+                        "one candidate child is planned at up to "
+                        f"{need['candidate_gpu'] / 1e9:.1f} GB of the GPU's memory for its graphs, "
+                        f"an upper bound, and the GPU has {gpu / 1e9:.1f} GB: the plan does not "
+                        "start a child it cannot bound"
+                    )
+                }
+            )
+    return on_gpu if fits is None else min(fits, on_gpu)
+
+
+def seed_episode_noise(lerobot_eval, modeling):
+    """π0.5's noise per episode (`seed_pi05_noise`), in place of SmolVLA's."""
+    from lerobot.policies.pi05 import modeling_pi05
+
+    return seed_pi05_noise(lerobot_eval, modeling_pi05)
+
+
+def seed_pi05_noise(lerobot_eval, modeling_pi05):
+    """Draw every episode's π0.5 noise per episode (`episode_noise`): LeRobot draws it in
+    `PI05Pytorch.sample_noise` (lerobot 0.7.1 policies/pi05/modeling_pi05.py, called by
+    sample_actions when it is given no noise), which is replaced; the candidate's sample_actions
+    (`pi05_serve`) draws through the same method. Returns the draw count."""
+    draw = episode_noise(lerobot_eval)
+
+    def sample_noise(self, shape, device):
+        return draw(shape, device)
+
+    modeling_pi05.PI05Pytorch.sample_noise = sample_noise
+    return draw.counted
+
+
+def pi05_policy_key(cfg, args, kwargs):
+    """What make_policy builds a policy from, as text: the policy config, the env's features
+    and the rename map. Read before make_policy runs, which fills the config's features."""
+    import dataclasses
+
+    env_cfg = kwargs.get("env_cfg")
+    return json.dumps(
+        {
+            "policy": dataclasses.asdict(cfg),
+            "env_features": getattr(env_cfg, "features", None),
+            "rename_map": kwargs.get("rename_map"),
+            "args": args,
+        },
+        sort_keys=True,
+        default=str,
+    )
+
+
+def pi05_policy_once(lerobot_eval):
+    """lerobot_eval.make_policy builds the policy on its first call in this child and hands the
+    same policy to every later suite's lerobot-eval run, which asks for the same one (the same
+    key, `pi05_policy_key`; any other is refused).
+
+    A child runs lerobot-eval once per suite it holds (`run_child`), and each run builds its own
+    policy (lerobot 0.7.1 scripts/lerobot_eval.py eval_main, make_policy), the float32 policy
+    again each time (v044's 4,143,404,816 parameters, `vla_pi05_verify.policy_parameters`,
+    16.6 GB); here it is loaded once. Nothing of the policy is carried between episodes: rollout
+    resets it first, and eval_main puts it in eval mode. Returns the count of builds and reuses."""
+    make_policy = lerobot_eval.make_policy
+    held = {"builds": 0, "reuses": 0}
+
+    def make_policy_once(cfg, *args, **kwargs):
+        key = pi05_policy_key(cfg, args, kwargs)
+        if "policy" in held:
+            if key != held["key"]:
+                raise RuntimeError(
+                    "a later suite's lerobot-eval asked for a policy other than the one this "
+                    "child built; one policy is held per child"
+                )
+            held["reuses"] += 1
+            return held["policy"]
+        policy = make_policy(cfg, *args, **kwargs)
+        held.update(policy=policy, key=key)
+        held["builds"] += 1
+        return policy
+
+    lerobot_eval.make_policy = make_policy_once
+    return held
+
+
+def run_child(spec):
+    """SmolVLA's child with the policy loaded as the export loaded it and n_action_steps of each
+    chunk run (`pi05_eval_loader`), a prompt the tokenizer would cut refused, lerobot-eval
+    told LeRobot's LIBERO horizon for π0.5 (`vla_pi05_verify.CLOSED_LOOP_ACTION_STEPS`), and
+    one policy built for all the suites the child runs (`pi05_policy_once`), and the
+    tokenizer the listing loaded, held to what it computes (`pi05_pin_tokenizer`)."""
+    pi05_pin_tokenizer(spec["pi05_tokenizer"])
+    pi05_eval_loader(spec["pi05_action_steps"])
+    pi05_refuse_truncation_everywhere()
+    from lerobot.scripts import lerobot_eval
+
+    evaluate, make_policy = lerobot_eval.main, lerobot_eval.make_policy
+
+    def main_with_horizon(*args, **kwargs):
+        # run_child records sys.argv as the run's argv, so the horizon is recorded with it.
+        sys.argv.append(f"--policy.n_action_steps={spec['pi05_action_steps']}")
+        return evaluate(*args, **kwargs)
+
+    lerobot_eval.main = main_with_horizon
+    held = pi05_policy_once(lerobot_eval)
+    try:
+        report = _smolvla_run_child(spec)
+    finally:
+        lerobot_eval.main, lerobot_eval.make_policy = evaluate, make_policy
+        held.pop("policy", None)
+        held.pop("key", None)
+    return {**report, "policy_builds": held["builds"], "policy_reuses": held["reuses"]}
+'''
+_MAIN_MARK = '\nif __name__ == "__main__":'
+if _CLOSED_LOOP_SOURCE.count(_MAIN_MARK) != 1:
+    raise ImportError("the closed-loop script no longer ends in one __main__ block")
+_CLOSED_LOOP_BODY, _CLOSED_LOOP_MAIN = _CLOSED_LOOP_SOURCE.split(_MAIN_MARK)
+PI05_CLOSED_LOOP_SCRIPT = (
+    CANDIDATE_SOURCE
+    + GROOT_CANDIDATE_SOURCE
+    + PI05_CANDIDATE_SOURCE
+    + _CLOSED_LOOP_BODY
+    + _PI05_CLOSED_LOOP_HOOKS
+    + _MAIN_MARK
+    + _CLOSED_LOOP_MAIN
+)
+
+# What π0.5's reference cache key hashes (`reference_key_fields`): the closed-loop script with
+# the candidate's serving code (`vla_pi05_verify._PI05_CANDIDATE`, the host glue, ONNX Runtime's
+# GPU setup) left out, π0.5's reference side (`PI05_REFERENCE_SOURCE`) kept.
+PI05_REFERENCE_KEY_SCRIPT = (
+    CANDIDATE_SOURCE
+    + GROOT_CANDIDATE_SOURCE
+    + PI05_REFERENCE_SOURCE
+    + _CLOSED_LOOP_BODY
+    + _PI05_CLOSED_LOOP_HOOKS
+    + _MAIN_MARK
+    + _CLOSED_LOOP_MAIN
+)
+
 
 # ---------------------------------------------------------------------------
 # Running a script
@@ -2187,6 +2748,10 @@ class ScriptRun:
     refused: bool = False
     # The host's own timeout on the stage run fired: the outer cap, not the script's deadline.
     timed_out: bool = False
+    # Docker did not start the script's container (`ContainerError`): the script never ran.
+    container_failed: bool = False
+    # The GPU adapters the runtime said on stderr it selected (`evaluate.adapters_of`).
+    adapters: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def refusal(self) -> dict[str, Any]:
@@ -2196,6 +2761,60 @@ class ScriptRun:
 
 def _tail(text: str | None, limit: int = 2000) -> str:
     return (text or "").strip()[-limit:]
+
+
+def pi05_files(model: Path) -> dict[str, int]:
+    """Each π0.5 LiteRT graph's file size in `model`, for the memory plans' scaling."""
+    return {
+        g: (model / f"{g}.tflite").stat().st_size
+        for g in PI05_GRAPHS
+        if (model / f"{g}.tflite").is_file()
+    }
+
+
+def pi05_adapter_problem(
+    candidate: Mapping[str, Any],
+    adapters: list[dict[str, str]],
+    platform: str,
+    finished: bool = True,
+) -> str | None:
+    """Why a π0.5 run on LiteRT's GPU accelerator is not a GPU run, or None: the "Selected
+    adapter" line Dawn writes names a software adapter (llvmpipe, lavapipe, SwiftShader), which
+    answers with success, or, for a run that `finished` on Linux, there is no such line at all
+    (`evaluate.unnamed_adapter_refusal`). An unfinished run is left to its own failure: a refusal
+    or a crash says more than a missing line. ONNX Runtime's providers write no adapter line, so
+    an ONNX run is not checked here; its profile is (`onnx_runtime_problem`)."""
+    served = _mapping(candidate.get("pi05"))
+    if not (served.get("runtime", "litert") == "litert" and served.get("accelerator") == "gpu"):
+        return None
+    software = software_adapter(adapters)
+    if software is not None:
+        return software_adapter_refusal(software, platform).replace("LiteRT-LM", "the runtime")
+    if not finished:
+        return None
+    return unnamed_adapter_refusal(adapters, platform)
+
+
+def child_problem(
+    report: Mapping[str, Any], candidate: Mapping[str, Any], platform: str
+) -> str | None:
+    """Why a π0.5 candidate side's children did not all run as asked, or None: their runtime
+    records differ (each is checked, not only the first's), or one child's log names a
+    software adapter or, on Linux, none (`pi05_adapter_problem`)."""
+    runtimes = report.get("child_runtimes")
+    if not isinstance(runtimes, Mapping) or not runtimes:
+        return "the candidate side does not give each child's runtime record"
+    if len({json.dumps(r, sort_keys=True) for r in runtimes.values()}) != 1:
+        return f"the candidate's children ran on different runtimes: {dict(runtimes)!r}"
+    lines = _mapping(report.get("adapter_lines"))
+    for name in runtimes:
+        said = lines.get(name)
+        problem = pi05_adapter_problem(
+            candidate, adapters_of("\n".join(said) if isinstance(said, list) else ""), platform
+        )
+        if problem is not None:
+            return f"child {name}: {problem}"
+    return None
 
 
 def run_script(
@@ -2209,20 +2828,33 @@ def run_script(
     """Write `source` and `spec` under `work`, run it in `env`, read its report back."""
     run = ScriptRun()
     script, spec_path, report = work / f"{name}.py", work / f"{name}.json", work / f"{name}.out"
-    script.write_text(source, encoding="utf-8")
-    spec_path.write_text(json.dumps({**spec, "report": str(report)}), encoding="utf-8")
+    # By rename: in a folder a container writes, a link planted at either name is replaced,
+    # never followed.
+    containers.replace_text(script, source)
+    containers.replace_text(spec_path, json.dumps({**spec, "report": str(report)}))
+    # Gone before the run, so a report there afterwards is this run's (`ran_if_reported`).
+    report.unlink(missing_ok=True)
     try:
-        proc = env.run(["python", str(script), str(spec_path)], timeout=timeout)
+        try:
+            proc = env.run(["python", str(script), str(spec_path)], timeout=timeout)
+        except containers.ContainerError as exc:
+            proc = containers.ran_if_reported(exc, report)
     except subprocess.TimeoutExpired:
         run.failure = f"no result after {timeout} s (timeout)"
         run.timed_out = True
         return run
+    except containers.ContainerError as exc:
+        run.failure = f"the container did not start the script: {exc}"
+        run.container_failed = True
+        return run
     except OSError as exc:
         run.failure = f"the script could not be started: {type(exc).__name__}: {exc}"
         return run
+    run.adapters = adapters_of(proc.stderr)
     if report.is_file():
         try:
-            loaded = json.loads(report.read_text(encoding="utf-8"))
+            with containers.open_plain(report) as handle:
+                loaded = json.loads(handle.read())
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             run.failure = f"the script's report could not be read: {exc}"
             return run
@@ -2488,14 +3120,25 @@ class LiberoTasks:
     def languages(self) -> set[str]:
         return {language for rows in self.tasks.values() for _, language, _ in rows}
 
-    def expected_episodes(self, seed: int) -> set[EpisodeKey]:
-        """Every key the protocol runs: each task, `EPISODES_PER_TASK` episodes from `seed`."""
+    def expected_episodes(
+        self, seed: int, episodes_per_task: int = EPISODES_PER_TASK
+    ) -> set[EpisodeKey]:
+        """Every key the protocol runs: each task, `episodes_per_task` episodes from `seed`."""
         return {
             (suite, task_id, i, seed + i)
             for suite, rows in self.tasks.items()
             for task_id, _, _ in rows
-            for i in range(EPISODES_PER_TASK)
+            for i in range(episodes_per_task)
         }
+
+    def first(self, count: int) -> LiberoTasks:
+        """These tasks with only the first `count` of each suite (task ids 0..count-1)."""
+        return LiberoTasks(
+            tasks={s: tuple(r for r in rows if r[0] < count) for s, rows in self.tasks.items()},
+            width=self.width,
+            max_length=self.max_length,
+            step_limits=dict(self.step_limits),
+        )
 
     def only(self, suites: Sequence[str]) -> LiberoTasks:
         """These tasks restricted to `suites`."""
@@ -2574,12 +3217,18 @@ def covered_suites(split_tasks: Iterable[str], listed: LiberoTasks) -> list[str]
     ]
 
 
-def protocol_problem(report: Mapping[str, Any], side: str, expected: set[EpisodeKey]) -> str | None:
+def protocol_problem(
+    report: Mapping[str, Any],
+    side: str,
+    expected: set[EpisodeKey],
+    per_suite: int = FULL_PROTOCOL.per_suite,
+) -> str | None:
     """Whether one side ran exactly the protocol's episodes, or what it ran instead. The protocol
-    is `EPISODES_PER_TASK` episodes of each of `TASKS_PER_SUITE` tasks of each suite it runs
-    (`covered_suites`; all four make `PROTOCOL_EPISODES`)."""
+    is `per_suite` episodes of each suite it runs (`covered_suites`): `EPISODES_PER_TASK` of each
+    of `TASKS_PER_SUITE` tasks, all four suites making `PROTOCOL_EPISODES`, or the smoke
+    protocol's one of task 0."""
     suites = {key[0] for key in expected}
-    whole = len(suites) * TASKS_PER_SUITE * EPISODES_PER_TASK
+    whole = len(suites) * per_suite
     if not suites <= set(LIBERO_SUITES) or len(expected) != whole:
         return f"the protocol derived {len(expected)} episodes, not {whole}"
     try:
@@ -2677,7 +3326,8 @@ def read_progress(path: Path) -> ProgressFile:
     """Every line of `path`; a line that does not parse is kept as a problem, never raised."""
     read = ProgressFile()
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with containers.open_plain(path) as handle:
+            text = handle.read()
     except FileNotFoundError:
         read.unread = "the side wrote no progress file"
         return read
@@ -2784,6 +3434,38 @@ PARALLEL_SUITES = (
 
 def software_renderer(name: str | None) -> bool:
     return name is not None and any(s in name.lower() for s in SOFTWARE_RENDERERS)
+
+
+def pi05_listed_tokenizer_problem(
+    tokenizer: Mapping[str, Any], config_model: Any, interface: Mapping[str, Any]
+) -> str | None:
+    """Why the closed loop cannot take the tokenizer the listing loaded (`pi05_pin_tokenizer`),
+    or None: the listing must say where it came from (the Hub id the policy's config names, at a
+    commit, or the policy's own folder) and what it computes, and that must be what the export
+    was converted with (convert.json's `tokenizer_fingerprint`)."""
+    fingerprint = tokenizer.get("fingerprint")
+    named = config_model.split("@")[0] if isinstance(config_model, str) else None
+    source = tokenizer.get("source")
+    known = source == "folder" or (
+        source == "hub"
+        and tokenizer.get("model") == named
+        and isinstance(tokenizer.get("revision"), str)
+        and bool(tokenizer["revision"])
+    )
+    measured = isinstance(fingerprint, str) and TOKENIZER_FINGERPRINT.fullmatch(fingerprint)
+    if not (known and measured):
+        return (
+            "listing LIBERO's tasks: the listing did not say where π0.5's tokenizer came from "
+            f"and what it computes ({dict(tokenizer)!r})"
+        )
+    exported = interface.get("tokenizer_fingerprint")
+    if exported != fingerprint:
+        return (
+            f"listing LIBERO's tasks: the policy's tokenizer computes otherwise (fingerprint "
+            f"{fingerprint}) than the one the export was converted with ({exported}): its graphs "
+            "were not checked on these ids"
+        )
+    return None
 
 
 def reference_device_for(backend: str) -> str:
@@ -2960,7 +3642,7 @@ class EpisodeWatcher:
         """Emit every complete line appended since the last read."""
         with self._lock:
             try:
-                with self._path.open("r", encoding="utf-8", errors="replace") as handle:
+                with containers.open_plain(self._path) as handle:
                     handle.seek(self._offset)
                     chunk = handle.read()
                     self._offset = handle.tell()
@@ -3001,8 +3683,8 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
 
     With no discordant episode the interval is not zero-wide, so 400 agreeing episodes do not
     pass `--max-conversion-cost 0` as if they proved no cost at all: `metrics.paired_difference`
-    never gives a half-width below the rule of three, 3/n, which this gate once applied on its
-    own and the LLM, decision and embedding paths now share.
+    gives an interval that reaches z²/(n + z²) with no discordant pair, which the LLM,
+    decision and embedding paths share.
     """
     if threshold is None:
         return (
@@ -3010,12 +3692,17 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
             None,
             {"name": "conversion_cost", "outcome": Outcome.UNCHECKED.value, "detail": NO_THRESHOLD},
         )
-    half = cost.ci95
-    low, high = cost.value - half, cost.value + half
-    observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": half}
+    low, high = cost.lower, cost.upper
+    observed: dict[str, Any] = {
+        "threshold": threshold,
+        "value": cost.value,
+        "ci95": cost.ci95,
+        "low": low,
+        "high": high,
+    }
     if cost.ci95_rule is not None:
         observed["ci95_rule"] = cost.ci95_rule
-    shown = f"success drop {cost.value:+.4f} ±{half:.4f}"
+    shown = f"success drop {cost.value:+.4f} (95 % interval {low:+.4f}..{high:+.4f})"
     if low > threshold:
         status, check = (
             Status.FAILED_GATE,
@@ -3034,7 +3721,8 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
             Check.unchecked(
                 GATE_CHECK,
                 f"the interval {low:+.4f}..{high:+.4f} straddles the threshold {threshold:.4f}; "
-                "these episodes cannot resolve the gate",
+                "these episodes cannot resolve the gate"
+                f"{rows_short_of(threshold, cost.n_a, 'episodes')}",
                 observed=observed,
             ),
         )
@@ -3073,19 +3761,20 @@ def is_libero(split: VlaSplit) -> tuple[str | None, str]:
     )
 
 
-def declared_camera_shapes(config: Any) -> list[Any] | None:
+def declared_camera_shapes(config: Any, skip: Sequence[str] = ()) -> list[Any] | None:
     """The cameras the policy's config.json declares (`input_features` of type VISUAL), each as
     (channels, height, width) whichever order it is listed in: SmolVLA lists channels first
     (`lerobot/smolvla_libero`: [3, 256, 256]), a GR00T checkpoint height x width x channels
-    ([256, 256, 3]). None when the config declares no camera."""
+    ([256, 256, 3]). `skip` names cameras no environment renders (a π0.5 policy's empty
+    cameras, which LeRobot fills itself). None when the config declares no camera."""
     if not isinstance(config, Mapping):
         return None
     features = config.get("input_features")
     if not isinstance(features, Mapping):
         return None
     shapes: list[Any] = []
-    for feature in features.values():
-        if not isinstance(feature, Mapping) or feature.get("type") != "VISUAL":
+    for key, feature in features.items():
+        if key in skip or not isinstance(feature, Mapping) or feature.get("type") != "VISUAL":
             continue
         shape = feature.get("shape")
         if (
@@ -3318,7 +4007,73 @@ def runtime_problem(runtime: Mapping[str, Any], backend: str) -> str | None:
     return None
 
 
+# The execution provider a π0.5 ONNX run names for each `provider` its spec asks for.
+ONNX_PROVIDERS: Final[Mapping[str, str]] = {
+    "cpu": "CPUExecutionProvider",
+    "webgpu": "WebGpuExecutionProvider",
+    "cuda": "CUDAExecutionProvider",
+}
+
+# The provider options a π0.5 ONNX run must report it held, by provider: the offline script's
+# `PI05_PROVIDER_OPTIONS` (`vla_pi05_verify`), CUDA's TF32 off.
+ONNX_PROVIDER_OPTIONS: Final[Mapping[str, Mapping[str, str]]] = {
+    "CUDAExecutionProvider": {"use_tf32": "0"},
+}
+
+
+def on_cuda(candidate: Mapping[str, Any]) -> bool:
+    """Whether `candidate` is a π0.5 ONNX folder on onnxruntime's CUDA execution provider."""
+    family = candidate.get("pi05")
+    return isinstance(family, Mapping) and family.get("provider") == "cuda"
+
+
+def onnx_runtime_problem(runtime: Mapping[str, Any], family: Mapping[str, Any]) -> str | None:
+    """Whether a π0.5 ONNX run's `runtime` record says ONNX Runtime ran it on the execution
+    provider its spec (`family`, `vla_pi05_onnx.pi05_onnx_graphs`) asked for. Off the CPU the
+    record holds, for every graph, the providers its first run's kernels ran on, read from
+    onnxruntime's profile, and the provider asked ran in each."""
+    if runtime.get("name") != "onnxruntime":
+        return f"the script does not say ONNX Runtime served the export (runtime {dict(runtime)!r})"
+    asked = ONNX_PROVIDERS.get(str(family.get("provider")))
+    if asked is None:
+        return f"the run's spec names no ONNX Runtime provider ({family.get('provider')!r})"
+    if runtime.get("accelerator") != family.get("accelerator") or runtime.get("provider") != asked:
+        return (
+            f"{asked} on the {family.get('accelerator')} was asked for and the script reports "
+            f"{runtime.get('provider')!r} on {runtime.get('accelerator')!r}"
+        )
+    if family.get("accelerator") == "cpu":
+        return None
+    held = ONNX_PROVIDER_OPTIONS.get(asked)
+    if held is not None and runtime.get("provider_options") != held:
+        return (
+            f"{asked} was to run with {dict(held)} and the script reports "
+            f"{runtime.get('provider_options')!r}"
+        )
+    placement = runtime.get("placement")
+    paths = family.get("paths")
+    graphs = sorted(paths) if isinstance(paths, Mapping) else []
+    if not isinstance(placement, Mapping):
+        return f"the script records no placement of the export's kernels on {asked}"
+    unplaced = [g for g in graphs if not _mapping(placement.get(g)).get(asked)]
+    if unplaced:
+        return f"the script's profile shows no kernel of the {', '.join(unplaced)} graph on {asked}"
+    return None
+
+
 def describe_runtime(runtime: Mapping[str, Any]) -> str:
+    if runtime.get("name") == "onnxruntime" and runtime.get("provider"):
+        placement = _mapping(runtime.get("placement"))
+        provider = str(runtime["provider"])
+        ran = sum(
+            int(n) for g in placement.values() for n in _mapping(_mapping(g).get(provider)).values()
+        )
+        tf32 = _mapping(runtime.get("provider_options")).get("use_tf32") == "0"
+        return (
+            f"ONNX Runtime {runtime.get('version')}, {provider}"
+            + (", TF32 off" if tf32 else "")
+            + (f", {ran} kernels of the graphs' first runs on it" if placement else "")
+        )
     if runtime.get("name") == "ai-edge-litert":
         return (
             f"ai-edge-litert CompiledModel, {runtime.get('accelerator')} accelerator only, "
@@ -3385,6 +4140,10 @@ REUSED_REFERENCE = (
 )
 
 
+# Where π0.5's offline verify keeps its staged intermediates, under litetune's cache root.
+PI05_STAGES_FOLDER = "vla-pi05-stages"
+
+
 def reference_cache_dir() -> Path:
     """Where complete reference sides are kept: `vla-reference` under litetune's cache root
     (`envs.litetune_cache_root`, LITETUNE_CACHE_DIR when set)."""
@@ -3445,11 +4204,17 @@ def reference_key_fields(
         # whose processor files are the policy's own (`processors`).
         "groot_processor",
     )
+    # π0.5's action horizon and its tokenizer at the commit both sides pinned (`_closed_loop`),
+    # present only in its protocol, so that SmolVLA's and GR00T's keys are what they were.
+    horizon = {k: protocol[k] for k in ("n_action_steps", "pi05_tokenizer") if k in protocol}
     return {
         "policy": _digests(policy, (POLICY_CONFIG, POLICY_WEIGHTS)),
         "processors": _digests(policy, processors),
         "protocol": {
             **{k: protocol.get(k) for k in keep},
+            **horizon,
+            # Only where it is not the full protocol, so the full protocol's keys stay as they were.
+            **({"name": protocol["protocol"]} if "protocol" in protocol else {}),
             "tasks": {
                 suite: [[task_id, language] for task_id, language, _ in rows]
                 for suite, rows in sorted(listed.tasks.items())
@@ -3613,8 +4378,13 @@ def _ensure(env: StageEnvLike, request: VlaVerifyRequest, events: EventStream) -
         try:
             env.provision(events=events)
         except (RuntimeError, OSError, ValueError) as exc:
-            logger.exception("could not provision environment %r", env.name)
-            return f"environment {env.name!r} unavailable: {type(exc).__name__}: {exc}"
+            # Masked (`envs._masked`): what a build or docker said may carry a credential.
+            said = envs._masked(f"{type(exc).__name__}: {exc}")
+            logger.warning("could not provision environment %r: %s", env.name, said)
+            return f"environment {env.name!r} unavailable: {said}"
+    elif isinstance(env, SimInContainer):
+        # Its readiness is inside the container, asked without building anything.
+        env.check(events)
     if not env.ready:
         return f"environment {env.name!r} {env.unready_detail}"
     return None
@@ -3702,7 +4472,8 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         return refuse(REQUEST_CHECK, f"--threads {request.threads} is not a positive count")
 
     # -- the candidate -------------------------------------------------------------
-    model = Path(request.model)
+    # Absolute: a container starts in its own working folder, where a relative path names nothing.
+    model = Path(_os.path.abspath(request.model))
     litert = is_vla_litert_folder(model)
     if not (litert or is_vla_onnx_folder(model)):
         return refuse(
@@ -3711,13 +4482,18 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
             f"checkpoint: it needs {LITERT_NAME} or {ONNX_NAME} and a {CONVERT_RECORD_NAME} "
             f"whose direction is {DIRECTION!r}",
         )
-    if request.backend not in ACCELERATORS or (not litert and request.backend != "cpu"):
+    convert = _json_object(model / CONVERT_RECORD_NAME) or {}
+    # A π0.5 ONNX folder also runs on a GPU execution provider (`vla_pi05_onnx.gpu_provider`).
+    onnx_gpu = convert.get("policy") == "pi05"
+    if request.backend not in ACCELERATORS or (
+        not litert and request.backend != "cpu" and not onnx_gpu
+    ):
         return refuse(
             REQUEST_CHECK,
             f"--backend {request.backend}: a LiteRT folder runs on {', '.join(ACCELERATORS)}, "
-            "an ONNX folder on ONNX Runtime's CPU execution provider only",
+            "an ONNX folder on ONNX Runtime's CPU execution provider only, a π0.5 one also "
+            "on a GPU provider",
         )
-    convert = _json_object(model / CONVERT_RECORD_NAME) or {}
     npu = _mapping(convert.get("npu"))
     if npu.get("soc"):
         return refuse(
@@ -3731,6 +4507,9 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     # A GR00T N1.7 folder: four LiteRT graphs (`vla_groot`) or five ONNX graphs
     # (`vla_groot_onnx`) chained by the host.
     groot = convert.get("policy") == "groot"
+    # A π0.5 folder: four LiteRT graphs (`vla_pi05`) or four ONNX graphs, the last one step of
+    # the denoising loop (`vla_pi05_onnx`), chained by the host.
+    pi05 = convert.get("policy") == "pi05"
     if groot:
         graphs = (
             groot_graphs(model, interface, request.backend)
@@ -3741,6 +4520,16 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
             return refuse(MODEL_CHECK, f"{model}: {graphs}")
         candidate = {"groot": graphs}
         manifest["model"]["kind"] = "vla-litert-groot" if litert else "vla-onnx-groot"
+    elif pi05:
+        graphs = (
+            pi05_graphs(model, interface, request.backend)
+            if litert
+            else pi05_onnx_graphs(model, interface, request.backend, request.platform)
+        )
+        if isinstance(graphs, str):
+            return refuse(MODEL_CHECK, f"{model}: {graphs}")
+        candidate = {"pi05": graphs}
+        manifest["model"]["kind"] = "vla-litert-pi05" if litert else "vla-onnx-pi05"
     elif litert:
         graph = litert_graph(model, interface, request.backend)
         if isinstance(graph, str):
@@ -3760,8 +4549,9 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
             "convert_json_sha256": _sha256_text(model / CONVERT_RECORD_NAME),
         }
     )
-    if groot:
-        names = sorted(Path(path).name for path in candidate["groot"]["paths"].values())
+    if groot or pi05:
+        family = "pi05" if pi05 else "groot"
+        names = sorted(Path(path).name for path in candidate[family]["paths"].values())
         if not litert:
             names = sorted(groot_onnx_files(convert))
         recorded = convert.get("files")
@@ -3786,7 +4576,8 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     if resolved_note is not None:
         state.limitations.append(resolved_note)
         manifest["reference"]["resolved"] = str(reference)
-    policy = policy_dir(reference) if is_vla_policy(reference) else None
+    found = policy_dir(reference) if is_vla_policy(reference) else None
+    policy = Path(_os.path.abspath(found)) if found is not None else None
     if policy is None:
         return refuse(
             REFERENCE_CHECK,
@@ -3887,7 +4678,7 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     )
 
     # -- offline ---------------------------------------------------------------------
-    offline_env = request.resolved_offline_env(groot)
+    offline_env = request.resolved_offline_env(groot, pi05, on_cuda(candidate))
     blocked = _ensure(offline_env, request, events)
     if blocked is not None:
         state.add(Check.unchecked(ENV_CHECK, blocked))
@@ -3896,15 +4687,60 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     if litert and request.backend == "cpu":
         # As convert's parity runs: one thread on a CPU with SME2 or where that is unknown.
         cpu = cpu_devices.runtime_cpu_threads(offline_threads["count"])
-        key = "groot" if groot else "litert"
+        key = "pi05" if pi05 else "groot" if groot else "litert"
         offline_candidate[key] = {**candidate[key], "threads": cpu.used}
         said = cpu.limitation("the offline run's export")
         if said:
             state.limitations.append(said.replace("LiteRT-LM", "LiteRT"))
-    with tempfile.TemporaryDirectory(prefix="litetune-vla-verify-") as tmp:
+    if pi05:
+        # The offline run's peak, before it starts: the policy, then the graphs once it is freed.
+        try:
+            held = policy_held(policy / POLICY_WEIGHTS, OFFLINE_POLICY_OVERHEAD)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.exception("could not read the policy's parameter count")
+            return refuse(
+                OFFLINE_CHECK, f"the offline memory plan reads the policy's parameter count: {exc}"
+            )
+        served = _mapping(candidate["pi05"])
+        on_linux_gpu = (
+            litert and served.get("accelerator") == "gpu" and request.platform.startswith("linux")
+        )
+        memory = memory_bytes()
+        plan = offline_plan(
+            held,
+            model,
+            linux_litert_gpu_plan(convert.get("recipe"), held, memory, pi05_files(model))
+            if on_linux_gpu
+            else None,
+            memory,
+        )
+        manifest["offline_memory_plan"] = plan
+        if not plan["fits"]:
+            graphs = (
+                f"the graphs estimated from their files at {plan['graphs'] / 1e9:.1f} GB"
+                if plan["graphs_estimated"]
+                else f"the graphs {plan['graphs'] / 1e9:.1f} GB as measured on Linux's GPU"
+            )
+            return refuse(
+                OFFLINE_CHECK,
+                f"offline verify is planned to hold {plan['need'] / 1e9:.1f} GB at its peak (the "
+                f"policy {plan['policy'] / 1e9:.1f} GB, then {graphs}) and this machine has "
+                f"{plan['memory'] / 1e9:.1f} GB",
+            )
+    with contextlib.ExitStack() as scope:
+        tmp = scope.enter_context(tempfile.TemporaryDirectory(prefix="litetune-vla-verify-"))
+        stages: str | None = None
+        if pi05:
+            # π0.5's staged run keeps every observation's intermediates (tens of MB each) until
+            # its next graph has read them: under litetune's cache root (LITETUNE_CACHE_DIR),
+            # where the reference cache goes too, not the system temporary directory, which on
+            # many machines is a small disk or memory. Removed on every exit of this block.
+            root = envs.litetune_cache_root() / PI05_STAGES_FOLDER
+            root.mkdir(parents=True, exist_ok=True)
+            stages = scope.enter_context(tempfile.TemporaryDirectory(prefix="run-", dir=root))
         offline = run_script(
             offline_env,
-            GROOT_OFFLINE_SCRIPT if groot else OFFLINE_SCRIPT,
+            PI05_OFFLINE_SCRIPT if pi05 else GROOT_OFFLINE_SCRIPT if groot else OFFLINE_SCRIPT,
             {
                 "policy": str(policy),
                 **offline_candidate,
@@ -3913,18 +4749,25 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
                 "tasks": tasks,
                 "seed": split.seed,
                 "threads": offline_threads["count"],
+                **({"stage_dir": stages} if stages is not None else {}),
             },
             Path(tmp),
             "vla_offline",
             request.timeout_s or OFFLINE_TIMEOUT_S,
         )
+    adapter = pi05_adapter_problem(
+        candidate, offline.adapters, request.platform, finished=offline.failure is None
+    )
+    if pi05 and adapter is not None:
+        # A software adapter is said first, whatever else failed: it answers with success. A
+        # missing adapter line only of a run that finished, so a refusal stays a refusal.
+        manifest["offline"] = {"status": "failed", "reason": adapter, "adapters": offline.adapters}
+        state.add(Check.unchecked(ACCELERATOR_CHECK, adapter))
+        return finish(Status.FAILED_HARNESS)
     if offline.failure is not None:
         if offline.refused:
             manifest["offline"] = {"status": "refused", "refusal": offline.refusal}
-            name = {"dataset": DATASET_CHECK, "accelerator": ACCELERATOR_CHECK}.get(
-                str(offline.refusal.get("kind")), WIDTH_CHECK
-            )
-            return refuse(name, offline.failure, observed=offline.refusal)
+            return refuse(refusal_check(offline.refusal), offline.failure, observed=offline.refusal)
         manifest["offline"] = {"status": "failed", "reason": offline.failure}
         state.add(Check.unchecked(OFFLINE_CHECK, offline.failure))
         return finish(Status.FAILED_HARNESS)
@@ -3956,6 +4799,13 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         state.add(Check.unchecked(SERVED_CHECK, unserved))
         return finish(Status.FAILED_HARNESS)
     runtime = _mapping(report.get("runtime"))
+    if pi05 and not litert:
+        ran = onnx_runtime_problem(runtime, candidate["pi05"])
+        if ran is not None:
+            manifest["offline"] = {"status": "failed", "reason": ran, "runtime": runtime or None}
+            state.add(Check.unchecked(ACCELERATOR_CHECK, ran))
+            return finish(Status.FAILED_HARNESS)
+        state.add(Check.passed(ACCELERATOR_CHECK, describe_runtime(runtime)))
     if litert:
         ran = runtime_problem(runtime, request.backend)
         if ran is not None:
@@ -4021,6 +4871,8 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         "candidate_policy_calls": report.get("onnx_calls"),
         "runtime": runtime or None,
         "seconds": report.get("seconds"),
+        # π0.5's: the loaded tokenizer's fingerprint against the export's (`pi05_tokenizer_held`).
+        **({"tokenizer": report["tokenizer"]} if "tokenizer" in report else {}),
         **summary,
     }
     manifest["versions"]["offline"] = report.get("versions")
@@ -4046,14 +4898,42 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     )
 
 
+def memory_bytes() -> int | None:
+    """The closed-loop script's `memory_bytes`, run here: the machine's physical memory, or its
+    cgroup's lower limit, which the sides' children share. One source, so that the host's plan and
+    the children's read memory alike."""
+    import ast
+
+    tree = ast.parse(_CLOSED_LOOP_SOURCE)
+    wanted = {"CGROUP_MEMORY_LIMITS", "cgroup_limit_files", "windows_memory_bytes", "memory_bytes"}
+    nodes: list[ast.stmt] = [
+        n
+        for n in tree.body
+        if (isinstance(n, ast.FunctionDef) and n.name in wanted)
+        or (
+            isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id in wanted for t in n.targets)
+        )
+    ]
+    if len(nodes) != len(wanted):
+        raise RuntimeError("the closed-loop script no longer defines memory_bytes as it did")
+    names: dict[str, Any] = {"os": _os, "sys": sys}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "<memory_bytes>", "exec"), names)
+    found = names["memory_bytes"]()
+    return int(found) if found is not None else None
+
+
 def _not_closed(
     state: _State,
     manifest: dict[str, Any],
     finish: Callable[[Status], VlaVerifyResult],
     status: str,
     why: str,
+    memory_plan: Mapping[str, Any] | None = None,
 ) -> VlaVerifyResult:
     manifest["closed_loop"] = {"status": status, "reason": why}
+    if memory_plan is not None:
+        manifest["closed_loop"]["memory_plan"] = dict(memory_plan)
     manifest["gates"].append(
         {
             "name": "conversion_cost",
@@ -4073,13 +4953,14 @@ def _cache_reference(
     expected: set[EpisodeKey],
     key_fields: Callable[[str], dict[str, Any]],
     reference_run: dict[str, Any],
+    per_suite: int = FULL_PROTOCOL.per_suite,
 ) -> None:
     """Write the reference side just run to the cache when it is complete: it finished, said
     where it ran, and holds every episode of the protocol. A partial side is never written."""
     if start is None:
         reference_run["cache_note"] = "not cached: the reference side wrote no side_start line"
         return
-    problem = protocol_problem(run.report, "reference", expected)
+    problem = protocol_problem(run.report, "reference", expected, per_suite)
     if problem is not None:
         reference_run["cache_note"] = f"not cached: {problem}"
         return
@@ -4116,26 +4997,70 @@ def _closed_loop(
             state, manifest, finish, "not_applicable", NOT_LIBERO.format(why=libero_why)
         )
     groot = "groot" in candidate
+    pi05 = "pi05" in candidate
     reference_device = reference_device_for(request.backend)
-    # A GR00T candidate's torch half only preprocesses; its model is the four graphs in LiteRT.
+    # A GR00T or π0.5 candidate's torch half only preprocesses; its model is the graphs.
     expected_devices = {
         "reference": reference_device,
-        "candidate": "cpu" if groot else reference_device,
+        "candidate": "cpu" if groot or pi05 else reference_device,
     }
     unmatched: CameraNamesError | None = None
     try:
-        rename_map = camera_rename_map(interface.get("camera_keys"))
+        # A π0.5 policy's empty cameras are LeRobot's to fill: LIBERO renders the others.
+        rename_map = camera_rename_map(interface.get("cameras" if pi05 else "camera_keys"))
     except CameraNamesError as exc:
         unmatched = exc
     except ValueError as exc:
         return _not_closed(
             state, manifest, finish, "not_applicable", f"{exc}; LIBERO cannot feed this policy"
         )
+    plan: containers.Plan | None = None
+    if pi05:
+        unrunnable = closed_loop_refusal(_json_object(policy / POLICY_CONFIG) or {})
+        if unrunnable is not None:
+            return _not_closed(
+                state, manifest, finish, "not_applicable", f"{unrunnable}; LIBERO cannot run it"
+            )
     if not request.platform.startswith("linux"):
-        # A closed loop that cannot run here stays unmeasured, whatever its cameras are named.
-        return _not_closed(
-            state, manifest, finish, "not_run", NOT_LINUX.format(platform=request.platform)
+        # A closed loop that cannot run here stays unmeasured, whatever its cameras are named,
+        # unless it can run in a Linux container on this machine (`container`).
+        not_linux = NOT_LINUX.format(platform=request.platform)
+        if groot or pi05:
+            return _not_closed(state, manifest, finish, "not_run", not_linux + SMOLVLA_CONTAINER)
+        sim = request.resolved_sim_env()
+        planned = (
+            containers.plan(sim, docker=request.docker)
+            if isinstance(sim, envs.StageEnv)
+            else "the simulator's environment is not one litetune defines"
         )
+        if isinstance(planned, str):
+            why = NO_CONTAINER.format(why=planned)
+            return _not_closed(state, manifest, finish, "not_run", not_linux + why)
+        if request.backend == "gpu":
+            return _not_closed(state, manifest, finish, "not_run", CONTAINER_GPU)
+        plan = planned
+    served = _mapping(candidate.get("pi05"))
+    # Offline verify opens a π0.5 LiteRT folder's graphs one at a time (`Pi05Candidate.run_all`);
+    # the closed loop holds all four, which on Linux's GPU each take their own weights.
+    linux_gpu: dict[str, Any] | None = None
+    if pi05 and served.get("runtime", "litert") == "litert" and served.get("accelerator") == "gpu":
+        try:
+            held = policy_held(policy / POLICY_WEIGHTS)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.exception("could not read the policy's parameter count")
+            return _not_closed(
+                state,
+                manifest,
+                finish,
+                "not_run",
+                f"the closed loop's memory plan reads the policy's parameter count, and {exc}",
+            )
+        linux_gpu = linux_litert_gpu_plan(
+            _mapping(manifest.get("model")).get("recipe"), held, memory_bytes(), pi05_files(model)
+        )
+        too_big = linux_litert_gpu_refusal(linux_gpu)
+        if too_big is not None:
+            return _not_closed(state, manifest, finish, "not_run", too_big, linux_gpu)
     if unmatched is not None:
         manifest["closed_loop"] = {"status": "could_not_check", "reason": str(unmatched)}
         manifest["gates"].append(
@@ -4149,21 +5074,64 @@ def _closed_loop(
         state.limitations.extend(LIMITATIONS[2:])
         state.add(Check.unchecked(CAMERA_CHECK, str(unmatched)))
         return finish(Status.FAILED_HARNESS)
-    sim_env = request.resolved_sim_env(groot)
-    script = GROOT_CLOSED_LOOP_SCRIPT if groot else CLOSED_LOOP_SCRIPT
+    run_protocol = FULL_PROTOCOL if plan is None else SMOKE_PROTOCOL
+    work_root: Path | None = None
+    sim_env: StageEnvLike
+    in_container: SimInContainer | None = None
+    if plan is None:
+        sim_env = request.resolved_sim_env(groot, pi05, on_cuda(candidate))
+    else:
+        # The closed loop's temporary folder is in one docker shares (`Plan.work_root`; the
+        # system's temporary folder on macOS is not), beside and not holding litetune's
+        # environments. Each run mounts its own (below). The reference cache stays the host's;
+        # the hub cache is only read, where a policy is a snapshot in it.
+        # A snapshot's files are links into its repository's blobs (`../../blobs/...`): a
+        # policy in the hub cache is read as its repository's folder, and nothing else of the
+        # cache is.
+        hub = Path(_os.path.abspath(hub_cache()))
+        reads = sorted(
+            {
+                hub / p.relative_to(hub).parts[0] if p.is_relative_to(hub) and p != hub else p
+                for p in (policy, model)
+            },
+            key=str,
+        )
+        # Before any docker call: without auto-provisioning nothing builds the image.
+        plan.build = request.auto_provision
+        try:
+            # Before the environment, the long half: a folder docker cannot see is named now.
+            work_root = plan.work_root(events)
+            plan.mounts(reads, [])
+        except containers.ContainerError as exc:
+            # The container before its first episode: the closed loop did not run, and the
+            # offline result stands, as on a Mac without Docker.
+            return _not_closed(state, manifest, finish, "not_run", str(exc))
+        in_container = sim_env = SimInContainer(plan, reads, [], request.auto_provision)
+        if request.threads is not None and request.threads > plan.runtime.cpus:
+            # Every CPU of this machine is not what the container has: its VM's are.
+            request = replace(request, threads=plan.runtime.cpus)
+            manifest["threads"]["closed_loop"] = {"count": plan.runtime.cpus, "from": "docker info"}
+    script = CLOSED_LOOP_SCRIPT
+    if pi05:
+        script = PI05_CLOSED_LOOP_SCRIPT
+    elif groot:
+        script = GROOT_CLOSED_LOOP_SCRIPT
     host_refusal = sim_env.refusal()
     if host_refusal is not None:
         return _not_closed(
             state, manifest, finish, "not_run", f"environment {sim_env.name!r} {host_refusal}"
         )
     blocked = _ensure(sim_env, request, events)
+    if blocked is not None and in_container is not None:
+        # The container's environment before the first episode: the loop did not run.
+        return _not_closed(state, manifest, finish, "not_run", blocked)
     if blocked is not None:
         manifest["closed_loop"] = {"status": "failed", "reason": blocked}
         state.add(Check.unchecked(ENV_CHECK, blocked))
         return finish(Status.FAILED_HARNESS)
     protocol: dict[str, Any] = {
         "suites": list(LIBERO_SUITES),
-        "episodes_per_task": EPISODES_PER_TASK,
+        "episodes_per_task": run_protocol.episodes_per_task,
         "init_states": True,
         "hard_reset": True,
         "batch_size": 1,
@@ -4172,13 +5140,44 @@ def _closed_loop(
         "noise_rule": NOISE_RULE,
         "rename_map": rename_map,
         "libero_why": libero_why,
+        # The actions of each chunk both sides run, keyed into the reference (π0.5 only, so that
+        # the other policies' cached references keep their keys).
+        **({"n_action_steps": PI05_ACTION_STEPS} if pi05 else {}),
+        # What the Linux GPU plan said, with the numbers it used (not in the reference's key).
+        **({"memory_plan": linux_gpu} if linux_gpu is not None else {}),
     }
+    memory: dict[str, int] | None = None
+    if pi05:
+        try:
+            memory = pi05_memory(
+                policy / POLICY_WEIGHTS,
+                model,
+                on_gpu=_mapping(candidate.get("pi05")).get("accelerator") == "gpu",
+                compiled=linux_gpu["graphs"] if linux_gpu is not None else None,
+                compiled_gpu=linux_gpu["gpu_graphs"] if linux_gpu is not None else None,
+                recipe=(_json_object(model / CONVERT_RECORD_NAME) or {}).get("recipe"),
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.exception("could not read the policy's parameter count")
+            return _not_closed(
+                state,
+                manifest,
+                finish,
+                "not_run",
+                f"the closed loop's memory plan reads the policy's parameter count, and {exc}",
+            )
     common = {
         "policy": str(policy),
         **candidate,
         "suites": list(LIBERO_SUITES),
         # What one GR00T child holds (`memory_children`), for the listing's plan and the sides'.
         **({"groot_memory": groot_memory(policy, model)} if groot else {}),
+        # π0.5's from its parameter count and the measured candidate peaks (`pi05_memory`).
+        **({"groot_memory": memory} if memory is not None else {}),
+        # π0.5 runs LeRobot's LIBERO n_action_steps on both sides (`vla_pi05_verify`).
+        **({"pi05_action_steps": PI05_ACTION_STEPS} if pi05 else {}),
+        # The tokenizer π0.5's config names; the listing resolves its commit.
+        **({"pi05_tokenizer_model": pi05_tokenizer(policy)} if pi05 else {}),
         # The processor model GR00T's preprocessor names; the listing resolves its commit.
         **({"groot_processor_model": groot_processor_model(policy)} if groot else {}),
         # Where each side's torch policy runs: the reference on the candidate's device class.
@@ -4195,10 +5194,22 @@ def _closed_loop(
             "(groot_n1_7_vlm_encode_v1 model_name): which processor both sides would build is "
             "not known",
         )
+    if pi05 and common["pi05_tokenizer_model"] is None:
+        return _not_closed(
+            state,
+            manifest,
+            finish,
+            "not_applicable",
+            "the policy's config.json names no tokenizer (text_tokenizer_name): which tokenizer "
+            "both sides would load is not known",
+        )
     # The cameras rendered at the size the checkpoint declares and was trained on; LeRobot's
     # LIBERO env renders 360x360 unless told (LiberoEnvConfig), and lerobot-eval's
     # validate_checkpoint compares only the channels of a channels-first camera.
-    declared = declared_camera_shapes(_json_object(policy / POLICY_CONFIG))
+    empty = interface.get("empty_cameras") if pi05 else None
+    declared = declared_camera_shapes(
+        _json_object(policy / POLICY_CONFIG), empty if isinstance(empty, list) else ()
+    )
     hw = observation_hw(declared)
     if hw is not None:
         protocol["observation_hw"] = hw
@@ -4230,8 +5241,14 @@ def _closed_loop(
         }
         return block | {key: value for key, value in extra.items() if value is not None}
 
-    with tempfile.TemporaryDirectory(prefix="litetune-vla-sim-") as tmp:
+    if plan is not None:
+        protocol["protocol"] = run_protocol.name
+        protocol["tasks_per_suite"] = run_protocol.tasks_per_suite
+        manifest["container"] = plan.record()
+    with tempfile.TemporaryDirectory(prefix="litetune-vla-sim-", dir=work_root) as tmp:
         work = Path(tmp)
+        if in_container is not None:
+            in_container.writes = [work]
         listing = run_script(
             sim_env,
             script,
@@ -4245,6 +5262,10 @@ def _closed_loop(
             "vla_libero_tasks",
             request.timeout_s or LISTING_TIMEOUT_S,
         )
+        if listing.failure is not None and listing.container_failed:
+            return _not_closed(
+                state, manifest, finish, "not_run", f"listing LIBERO's tasks: {listing.failure}"
+            )
         if listing.failure is not None:
             manifest["closed_loop"] = {"status": "failed", "protocol": protocol}
             manifest["closed_loop"]["reason"] = f"listing LIBERO's tasks: {listing.failure}"
@@ -4273,6 +5294,20 @@ def _closed_loop(
                 return finish(Status.FAILED_HARNESS)
             common["groot_processor"] = dict(processor)
             protocol["groot_processor"] = dict(processor)
+        if pi05:
+            tokenizer = _mapping(listing.report.get("pi05_tokenizer"))
+            unpinned = pi05_listed_tokenizer_problem(
+                tokenizer, common.get("pi05_tokenizer_model"), interface
+            )
+            if unpinned is not None:
+                manifest["closed_loop"] = {"status": "failed", "protocol": protocol}
+                manifest["closed_loop"]["reason"] = unpinned
+                state.add(Check.unchecked(CLOSED_LOOP_CHECK, unpinned))
+                return finish(Status.FAILED_HARNESS)
+            # Every side loads what the listing loaded; the reference is keyed on what that
+            # computes, so a tune output's own copy of the Hub's tokenizer keys as the Hub's does.
+            common["pi05_tokenizer"] = dict(tokenizer)
+            protocol["pi05_tokenizer"] = {"fingerprint": tokenizer["fingerprint"]}
         render = _mapping(listing.report.get("render"))
         cuda_seen = listing.report.get("cuda_available") is True
         if reference_device == "cuda" and not cuda_seen:
@@ -4345,7 +5380,16 @@ def _closed_loop(
                 f"{listed.width}",
             )
         )
-        expected = listed.expected_episodes(split.seed)
+        listed = listed.first(run_protocol.tasks_per_suite)
+        expected = listed.expected_episodes(split.seed, run_protocol.episodes_per_task)
+        if plan is not None:
+            steps = sum(listed.step_limits.get(suite, 0) for suite in listed.tasks)
+            events.note(
+                f"the closed loop runs the smoke protocol in a {plan.platform} container: "
+                f"{len(expected)} episode(s) per side, at most {steps} simulator steps each side "
+                "(one 80-step episode took 490 s in such a container on an Apple Silicon Mac "
+                "under load, 2026-12-28)"
+            )
 
         def key_fields(device: str) -> dict[str, Any]:
             return reference_key_fields(
@@ -4360,7 +5404,8 @@ def _closed_loop(
                 threads_per_child=planned_threads(listing.report, listed),
                 listing_gl=_mapping(listing.report.get("gl")),
                 assets_sha256=listing.report.get("libero_assets_sha256"),
-                script=script,
+                # π0.5's key hashes the script without the candidate's serving code.
+                script=PI05_REFERENCE_KEY_SCRIPT if pi05 else script,
             )
 
         # Only a reference made on the candidate's device class answers for it: the key holds
@@ -4398,6 +5443,10 @@ def _closed_loop(
             # Said before the side starts, so whoever split the run across machines can stop a
             # host that was meant to reuse a reference and is about to run it.
             events.note("no cached reference for this key: the reference side runs here")
+        # Whether a side ran its episodes in this run: until one did, docker failing to run a
+        # side's container is the closed loop not run (`_not_closed`), as any failure before
+        # the first episode is.
+        began = False
         for side in ("reference", "candidate"):
             if side == "reference" and cached is not None:
                 sides[side] = ScriptRun(report=dict(cached["report"]))
@@ -4429,7 +5478,7 @@ def _closed_loop(
                         **common,
                         "mode": "rollouts",
                         "side": side,
-                        "episodes_per_task": EPISODES_PER_TASK,
+                        "episodes_per_task": run_protocol.episodes_per_task,
                         "seed": split.seed,
                         "threads": request.threads,
                         "rename_map": rename_map,
@@ -4470,6 +5519,9 @@ def _closed_loop(
                 state.add(Check.failed(DEVICE_CHECK, f"{side}: {wrong_device}"))
                 return finish(Status.FAILED_HARNESS)
             failure = run.failure
+            if failure is not None and run.container_failed and not began:
+                return _not_closed(state, manifest, finish, "not_run", f"{side}: {failure}")
+            began = began or not run.container_failed
             if failure is not None:
                 manifest["closed_loop"] = closed_failed(side=side)
                 if run.refused:
@@ -4494,7 +5546,13 @@ def _closed_loop(
                 return finish(Status.FAILED_HARNESS)
             if side == "reference":
                 _cache_reference(
-                    run, timings[side], starts[side], expected, key_fields, reference_run
+                    run,
+                    timings[side],
+                    starts[side],
+                    expected,
+                    key_fields,
+                    reference_run,
+                    run_protocol.per_suite,
                 )
                 if reference_run.get("cache_path"):
                     events.note(f"reference cached at {reference_run['cache_path']}")
@@ -4565,20 +5623,29 @@ def _closed_loop(
         )
     )
     runtime = _mapping(sides["candidate"].report.get("runtime"))
-    onnx_groot = "groot" in candidate and candidate["groot"].get("runtime") == "onnx"
-    if onnx_groot and runtime.get("name") != "onnxruntime":
+    if "pi05" in candidate:
+        children_ran = child_problem(sides["candidate"].report, candidate, request.platform)
+        if children_ran is not None:
+            return failed(ACCELERATOR_CHECK, f"closed loop: {children_ran}")
+    family = candidate.get("groot") or candidate.get("pi05")
+    onnx_groot = isinstance(family, Mapping) and family.get("runtime") == "onnx"
+    if onnx_groot and "pi05" in candidate:
+        ran = onnx_runtime_problem(runtime, candidate["pi05"])
+        if ran is not None:
+            return failed(ACCELERATOR_CHECK, f"closed loop: {ran}")
+    elif onnx_groot and runtime.get("name") != "onnxruntime":
         return failed(
             ACCELERATOR_CHECK,
             f"closed loop: the script does not say ONNX Runtime served the export (runtime "
             f"{dict(runtime)!r})",
         )
-    if ("litert" in candidate or "groot" in candidate) and not onnx_groot:
+    if ("litert" in candidate or family is not None) and not onnx_groot:
         ran = runtime_problem(runtime, request.backend)
         if ran is not None:
             return failed(ACCELERATOR_CHECK, f"closed loop: {ran}")
-    expected = listed.expected_episodes(split.seed)
+    expected = listed.expected_episodes(split.seed, run_protocol.episodes_per_task)
     for side, run in sides.items():
-        problem = protocol_problem(run.report, side, expected)
+        problem = protocol_problem(run.report, side, expected, run_protocol.per_suite)
         if problem is not None:
             return failed(PROTOCOL_CHECK, problem)
     state.add(Check.passed(PROTOCOL_CHECK, f"{len(expected)} episodes on each side"))
@@ -4590,6 +5657,51 @@ def _closed_loop(
         manifest["closed_loop"] = closed_failed(reason=str(exc))
         return refuse(PAIRING_CHECK, str(exc))
     state.add(Check.passed(PAIRING_CHECK, f"{len(keys)} episodes, the same keys on both sides"))
+    per_episode = [
+        {
+            "suite": k[0],
+            "task_id": k[1],
+            "episode_index": k[2],
+            "seed": k[3],
+            "reference": r,
+            "candidate": c,
+        }
+        for k, r, c in zip(keys, ref_success, cand_success, strict=True)
+    ]
+    if run_protocol is SMOKE_PROTOCOL:
+        manifest["closed_loop"] = {
+            "status": "smoke",
+            "protocol": protocol,
+            "episodes": len(keys),
+            "finished": {"reference": sum(ref_success), "candidate": sum(cand_success)},
+            "reference_device": reference_device,
+            "candidate_policy_calls": calls,
+            "reference_run": reference_run,
+            "candidate_runtime_record": runtime or None,
+            "assignment": {side: run.report.get("assignment") for side, run in sides.items()},
+            "cpu_count": {side: run.report.get("cpu_count") for side, run in sides.items()},
+            "timings": timings,
+            "devices": devices,
+            "renderer": renderers,
+            "stopped_by": None,
+            "seconds": {side: run.report.get("seconds") for side, run in sides.items()},
+            "libero_config": {side: run.report.get("libero_config") for side, run in sides.items()},
+            "per_episode": per_episode,
+        }
+        manifest["versions"]["closed_loop"] = sides["reference"].report.get("versions")
+        manifest["gates"].append(
+            {"name": "conversion_cost", "outcome": Outcome.UNCHECKED.value, "detail": SMOKE_GATE}
+        )
+        state.limitations.append(SMOKE_LIMITATION)
+        if request.max_conversion_cost is not None:
+            state.add(
+                Check.unchecked(
+                    GATE_CHECK,
+                    f"threshold {request.max_conversion_cost} could not be applied: {SMOKE_GATE}",
+                )
+            )
+            return finish(Status.FAILED_HARNESS)
+        return finish(Status.UNMEASURED)
     ref_rate = Proportion.of(sum(ref_success), len(keys))
     cand_rate = Proportion.of(sum(cand_success), len(keys))
     cost = paired_difference(ref_success, cand_success)
@@ -4626,22 +5738,19 @@ def _closed_loop(
         # Files in this run's temporary directory, gone after the run; recorded so the
         # manifest says LIBERO read litetune's config and not the host's ~/.libero.
         "libero_config": {side: run.report.get("libero_config") for side, run in sides.items()},
-        "per_episode": [
-            {
-                "suite": k[0],
-                "task_id": k[1],
-                "episode_index": k[2],
-                "seed": k[3],
-                "reference": r,
-                "candidate": c,
-            }
-            for k, r, c in zip(keys, ref_success, cand_success, strict=True)
-        ],
+        "per_episode": per_episode,
     }
     manifest["versions"]["closed_loop"] = sides["reference"].report.get("versions")
     for label, rate in (("reference", ref_rate), ("candidate", cand_rate)):
         events.metric(f"{label}.success", rate.value, ci95=rate.ci95, n=rate.n)
-    events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
+    events.metric(
+        "conversion_cost",
+        cost.value,
+        ci95=cost.ci95,
+        low=cost.lower,
+        high=cost.upper,
+        resolved=cost.resolved,
+    )
     state.limitations.extend(LIMITATIONS)
     if reference_run["source"] == "reused":
         produced = _mapping(reference_run.get("produced"))
@@ -4726,6 +5835,8 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
     policy = {
         "vla-litert-groot": "GR00T N1.7 LiteRT",
         "vla-onnx-groot": "GR00T N1.7 ONNX",
+        "vla-litert-pi05": "π0.5 LiteRT",
+        "vla-onnx-pi05": "π0.5 ONNX",
         "vla-litert": "SmolVLA LiteRT",
     }.get(str(model.get("kind")), "SmolVLA ONNX")
     lines.append(f"  {policy}, recipe {model.get('recipe') or 'unknown'}")
@@ -4751,6 +5862,19 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
     elif offline:
         lines.append(f"  offline: {offline.get('status')} — {offline.get('reason') or ''}".rstrip())
     closed = _mapping(manifest.get("closed_loop"))
+    if closed.get("status") == "smoke":
+        platform = _mapping(manifest.get("container")).get("platform")
+        lines.append(
+            f"  LIBERO smoke protocol in a {platform} container: one episode of task 0 of each "
+            "suite per side"
+        )
+        for row in closed.get("per_episode") or []:
+            row = _mapping(row)
+            lines.append(
+                f"    {row.get('suite')} task {row.get('task_id')} (seed {row.get('seed')}): "
+                f"reference {'finished' if row.get('reference') else 'did not finish'}, "
+                f"candidate {'finished' if row.get('candidate') else 'did not finish'}"
+            )
     if closed.get("status") == "measured":
         success = _mapping(closed.get("success"))
         for side in ("reference", "candidate"):
@@ -4762,7 +5886,8 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
         drop = _mapping(closed.get("success_drop"))
         resolved = drop.get("resolved")
         lines.append(
-            f"  success drop: {_fmt(drop.get('value'))} ±{_fmt(drop.get('ci95'))} "
+            f"  success drop: {_fmt(drop.get('value'))} "
+            f"{interval_text(drop) or '±' + _fmt(drop.get('ci95'))} "
             f"({drop.get('discordant')} discordant; "
             + (
                 "resolved"
@@ -4780,7 +5905,7 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
                 f"  reference reused, not run: {reference_run.get('cache_path')} (made "
                 f"{produced.get('at')} on {produced.get('host')})"
             )
-    elif closed:
+    elif closed and closed.get("status") != "smoke":
         lines.append(
             f"  closed loop: {closed.get('status')} — {closed.get('reason') or ''}".rstrip()
         )

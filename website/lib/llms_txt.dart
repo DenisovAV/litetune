@@ -53,7 +53,14 @@ String llmsTxt({
         "writes a LiteRT file for LiteRT's CompiledModel and `convert onnx` "
         'an ONNX graph, one per recipe; for a GR00T N1.7 policy, `convert '
         'litertlm` writes four LiteRT graphs per recipe and `convert onnx` '
-        'five ONNX graphs per recipe.',
+        'five ONNX graphs per recipe; for a π0.5 policy, four of each per '
+        'recipe. For a Whisper (tiny, base or small), '
+        '`convert litertlm` writes a `.litertlm` per precision, its LiteRT '
+        'graph with the speech-to-text metadata and the tokenizer, `convert '
+        'tflite` that graph as a bare `model.tflite` per precision, the two '
+        "signatures flutter_edge_ai_speech's Whisper profile calls, and "
+        '`convert onnx` an onnxruntime-genai folder per execution provider and '
+        'precision.',
     '',
     '## Pipeline',
     '',
@@ -65,11 +72,13 @@ String llmsTxt({
     '- Tasks: ${Tasks.tasks}.',
     '- Inputs: ${Tasks.inputs}.',
     // `tune.METHODS`, `tune.DELIVERIES`, `--quantized-base`; the embedding
-    // recipe refuses `--method` (`cli._LLM_ONLY_TUNE_FLAGS`).
+    // recipe refuses `--method` and takes `cli._EMBEDDING_RECIPE_FLAGS`.
     '- Fine-tuning: a language model takes ${Tasks.tuning} '
         '($kSiteOrigin${Tasks.tuningPath}); EmbeddingGemma 2 and bge-small-en-v1.5 are '
-        'full fine-tunes with a fixed recipe; a SmolVLA or GR00T N1.7 policy trains through '
-        'LeRobot, `--method full` (the default) or `--method lora`, merged.',
+        'full fine-tunes with a measured recipe whose epochs, learning rate, batch, seed and '
+        '(on text rows) token limit `tune`\'s flags set; a SmolVLA, GR00T N1.7 or π0.5 policy trains '
+        'through LeRobot, `--method full` (the default) or `--method lora`, merged; a '
+        'Whisper trains LoRA on its encoder and decoder, merged.',
     '- Precisions (`--recipe`): ${Formats.precisions}.',
     '',
     'Converted and compared with their float references end to end, each '
@@ -116,6 +125,8 @@ String llmsTxt({
         '$kEmbeddingsDescription',
     '- [Robot policies]($kSiteOrigin${ModelsTab.robots.path}): '
         '$kRobotsDescription',
+    '- [Speech-to-text models]($kSiteOrigin${ModelsTab.speech.path}): '
+        '$kSpeechDescription',
     '- [Changelog]($kSiteOrigin/changelog): $kChangelogDescription',
     '',
     '## Optional',

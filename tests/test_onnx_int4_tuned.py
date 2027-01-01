@@ -27,9 +27,9 @@ from test_onnx_convert import (  # noqa: F401
     provisions,
 )
 
-from litetune import envs, int4_gptq, int4_onnx, int4_tune, onnx_convert
+from litetune import envs, int4_gptq, int4_onnx, int4_resume, int4_tune, onnx_convert
 from litetune.checks import Outcome
-from litetune.onnx_convert import run_onnx_export
+from litetune.onnx_convert import GENAI_CONFIG, run_onnx_export
 
 TUNING = {
     "tuned": True,
@@ -185,9 +185,15 @@ def test_one_gptq_and_one_tuning_serve_every_provider_and_each_folder_is_written
         name = int4_onnx.WRITE_CHECK.format(variant=variant)
         detail = next(c["detail"] for c in report["checks"] if c["name"] == name)
         assert detail.startswith("72 of the graph's 72 4-bit MatMulNBits nodes")
-        assert "KL to the float model on 96 held-back rows 0.30000 before, 0.10000 after" in detail
+        assert (
+            "KL to the float model on the 96 held-back rows that chose the step, "
+            "0.30000 before, 0.10000 after"
+        ) in detail
         # The tuning modelled the CPU provider's arithmetic; a GPU folder's check says so.
         assert ("CPU provider's arithmetic" in detail) is (variant != "cpu-int4-tuned")
+    config = json.loads((tmp_path / "out" / "webgpu-int4-tuned" / GENAI_CONFIG).read_text())
+    # int4-tuned is int4's graph: no float32 sums on WebGPU (`ACCUMULATED_PRECISIONS`).
+    assert config["model"]["decoder"]["session_options"]["provider_options"] == [{"webgpu": {}}]
     assert result.as_dict()["tuning"] == TUNING
     # GPTQ's and the tuning's work does not stay in the output directory.
     assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
@@ -197,7 +203,7 @@ def test_a_tuning_that_gains_too_little_builds_no_tuned_folder_and_int4_still(ru
     run.tune_answer = {
         "method": "not_tuned",
         "reason": "tuning moved the KL from 0.30000 to 0.29000, less than 10% nearer",
-        "tuning": {"tuned": False},
+        "tuning": {"tuned": False, "kl_before": 0.3, "kl_after": 0.29},
     }
     result = run_onnx_export(_request(_model(tmp_path), tmp_path, recipes=("int4", "int4-tuned")))
 
@@ -213,17 +219,84 @@ def test_a_tuning_that_gains_too_little_builds_no_tuned_folder_and_int4_still(ru
     tuned_checks = [c for e in result.exports if e.recipe == "int4-tuned" for c in e.checks.checks]
     assert [c.outcome.value for c in tuned_checks] == ["could_not_check"] * 3
     assert all(c.detail == said for c in tuned_checks)
+    # A tuning that ran and gained too little finished: nothing is left for a rerun.
+    assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
 
 
 def test_a_write_that_fails_publishes_nothing_for_that_recipe(run, tmp_path):
     run.write_answer = {"passed": False, "reason": "7 tuned weights are in no 4-bit node"}
-    result = run_onnx_export(_request(_model(tmp_path), tmp_path, recipes=("int4-tuned",)))
+    model = _model(tmp_path)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
 
     assert result.outcome is Outcome.FAILED, result.as_dict()
     assert not [p for p in (tmp_path / "out").iterdir() if p.name.endswith("int4-tuned")]
     name = int4_onnx.WRITE_CHECK.format(variant="cpu-int4-tuned")
     assert _checks(result)[name] == "failed"
     assert _detail_of(result, name) == "7 tuned weights are in no 4-bit node"
+    # GPTQ finished: its result stays for the rerun, which does not run it again.
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+    run.write_answer = TunedRun().write_answer
+    again = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    assert again.outcome is Outcome.PASSED, _not_passed(again)
+    assert len(run.gptq_specs) == 1
+    assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
+
+
+def test_a_tuning_that_did_not_finish_keeps_gptqs_result_for_the_rerun(run, tmp_path):
+    run.tune_answer = {"method": "unfinished", "reason": "CUDA out of memory"}
+    model = _model(tmp_path)
+    run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+
+    run.tune_answer = TunedRun().tune_answer
+    again = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    assert again.outcome is Outcome.PASSED, _not_passed(again)
+    assert len(run.gptq_specs) == 1  # GPTQ did not run again
+    assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
+
+
+def test_a_convert_without_int4_tuned_leaves_what_a_failed_one_kept(run, tmp_path):
+    run.tune_answer = {"method": "unfinished", "reason": "CUDA out of memory"}
+    model = _model(tmp_path)
+    run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+
+    other = run_onnx_export(_request(model, tmp_path, recipes=("int4",)))
+    assert {e.recipe for e in other.exports} == {"int4"}, other.as_dict()
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+
+
+def test_a_convert_interrupted_after_int4_tuned_passed_keeps_the_store(run, tmp_path, monkeypatch):
+    from litetune import onnx_convert
+
+    original = onnx_convert._build_one
+    built: list[str] = []
+
+    def interrupted_second(request, result, export, *args, **kwargs):
+        built.append(export.recipe)
+        if export.recipe != "int4-tuned":
+            raise KeyboardInterrupt
+        return original(request, result, export, *args, **kwargs)
+
+    monkeypatch.setattr(onnx_convert, "_build_one", interrupted_second)
+    with pytest.raises(KeyboardInterrupt):
+        run_onnx_export(_request(_model(tmp_path), tmp_path, recipes=("int4-tuned", "int4")))
+    assert built[0] == "int4-tuned" and built[-1] == "int4"
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+
+
+def test_a_tuning_step_that_raised_keeps_gptqs_result(run, tmp_path, monkeypatch):
+    def raised(*args, **kwargs):
+        raise RuntimeError("a bug in the tuning step's caller")
+
+    monkeypatch.setattr(int4_tune, "run_tune", raised)
+    run_onnx_export(_request(_model(tmp_path), tmp_path, recipes=("int4-tuned",)))
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
 
 
 def test_gptq_that_did_not_run_leaves_nothing_to_tune(run, tmp_path):
@@ -570,6 +643,19 @@ def test_what_the_builder_keeps_in_float_is_left_off_gptqs_grid(run, tmp_path):
     run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
     assert run.gptq_specs, "GPTQ never started"
     assert run.gptq_specs[0]["dense"] == ["linear_attn.in_proj_a", "linear_attn.in_proj_b"]
+
+
+@pytest.mark.parametrize(
+    "family",
+    ["gemma-4-e2b", "gemma-4-e4b", "gemma-4-31b", "nemotron-3.5-bolt-e2b", "nemotron-3.5-bolt-e4b"],
+)
+def test_gemma4s_per_layer_projection_and_its_norm_are_kept_as_mobius_builds_them(family):
+    # mobius builds both into the embedding graph from the float checkpoint, which the tuned
+    # weights' writer does not touch: GPTQ and the tuning must leave them as the float model's.
+    assert onnx_convert._dense(family) == (
+        "per_layer_model_projection",
+        "per_layer_projection_norm",
+    )
 
 
 def test_a_caller_whose_graph_uses_another_block_gets_gptq_on_that_block(run, tmp_path):

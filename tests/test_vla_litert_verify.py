@@ -138,7 +138,9 @@ def test_verify_routes_a_litert_folder_to_the_vla_path_with_its_backend(tmp_path
     assert job.backend == "gpu" and job.not_applicable == ()
 
 
-def test_an_onnx_folder_still_refuses_backend_gpu_by_name(tmp_path, monkeypatch):
+def test_an_onnx_folder_hands_backend_gpu_to_the_vla_path(tmp_path, monkeypatch):
+    # `run_vla_verify` refuses a SmolVLA or GR00T ONNX folder off the CPU itself
+    # (`test_an_onnx_folder_takes_only_the_cpu`); a π0.5 one runs on a GPU provider.
     folder, tune, split = make_tree(tmp_path)
     seen: list[vla_verify.VlaVerifyRequest] = []
     monkeypatch.setattr(
@@ -149,7 +151,7 @@ def test_an_onnx_folder_still_refuses_backend_gpu_by_name(tmp_path, monkeypatch)
     )
     base = VerifyRequest(model=folder, reference=str(tune), data=split, scorer="action")
     verify._verify_vla(base.__class__(**{**base.__dict__, "backend": "gpu"}), _events())
-    assert seen[0].not_applicable == ("--backend",)
+    assert seen[0].not_applicable == () and seen[0].backend == "gpu"
 
 
 def _events():
@@ -497,6 +499,7 @@ def _litert_spec(accelerator: str = "cpu", threads: int | None = 2) -> dict[str,
 def test_the_script_compiles_for_that_accelerator_alone(monkeypatch, accelerator, code):
     np = pytest.importorskip("numpy")
     seen = _litert_modules(monkeypatch, np)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the GPU rules off Linux
     ns = _candidate_namespace()
     asked: list[str] = []
     ns["no_float_embedding_table"] = lambda path: asked.append(path) or True

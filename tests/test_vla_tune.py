@@ -47,6 +47,7 @@ from litetune.vla_tune import (
     NOT_VERIFIED,
     POLICY_CHECK,
     REFUSED_EXIT,
+    UNSET_RECIPE_FLAGS,
     VlaTuneError,
     VlaTuneRequest,
     plan_run,
@@ -803,6 +804,24 @@ def test_a_lora_merge_that_changed_nothing_is_a_failure(toolchain, split, tmp_pa
     assert _no_record(tmp_path) and _no_policy(tmp_path)
 
 
+def test_a_merge_that_lost_the_adapters_update_is_a_failure(toolchain, split, tmp_path):
+    toolchain.adapter_overrides = {
+        "merge": {
+            "compared": 24,
+            "changed_tensors": 24,
+            "max_abs_change": 0.01,
+            "nonfinite_tensors": 0,
+            "lost_tensors": 3,
+            "worst_relative_error": 0.9,
+        }
+    }
+    result = run_vla_tune(_request(split, tmp_path, method="lora"))
+    check = _check(result, POLICY_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "did not apply the update in 3 tensor(s)" in check.detail
+    assert _no_record(tmp_path) and _no_policy(tmp_path)
+
+
 def test_a_merge_with_non_finite_tensors_is_a_failure(toolchain, split, tmp_path):
     toolchain.adapter_overrides = {
         "merge": {
@@ -1052,8 +1071,10 @@ VLA_FLAGS = {
     "lora_alpha",
     "learning_rate",
     "batch_size",
+    "micro_batch_size",
     "epochs",
     "seed",
+    "dtype",
     "revision",
     "timeout_s",
     "no_provision",
@@ -1069,14 +1090,14 @@ def _tune_dests() -> dict[str, argparse.Action]:
 
 def test_every_tune_flag_is_either_read_or_refused_by_name():
     dests = _tune_dests()
-    refused = {dest for dest, _ in LLM_ONLY_FLAGS}
+    refused = {dest for dest, _ in LLM_ONLY_FLAGS} | {d for d, _, _ in UNSET_RECIPE_FLAGS}
     assert refused.isdisjoint(VLA_FLAGS)
     assert set(dests) == refused | VLA_FLAGS
 
 
 def test_each_refused_flag_is_named_as_typed_and_defaults_to_not_given():
     dests = _tune_dests()
-    for dest, flag in LLM_ONLY_FLAGS:
+    for dest, flag in [*LLM_ONLY_FLAGS, *((d, f) for d, f, _ in UNSET_RECIPE_FLAGS)]:
         assert flag in dests[dest].option_strings, dest
         assert dests[dest].default in (None, False), dest
 
@@ -1206,10 +1227,25 @@ class _Tensor:
     """Just what `merge_change` asks of a torch tensor."""
 
     values: tuple[float, ...]
+    dtype: str = "torch.float32"
 
     @property
     def shape(self) -> tuple[int]:
         return (len(self.values),)
+
+    def _other(self, other: _Tensor | float) -> tuple[float, ...]:
+        if isinstance(other, _Tensor):
+            return other.values
+        return (other,) * len(self.values)
+
+    def __add__(self, other: _Tensor | float) -> _Tensor:
+        return _Tensor(tuple(a + b for a, b in zip(self.values, self._other(other), strict=True)))
+
+    def __mul__(self, other: float) -> _Tensor:
+        return _Tensor(tuple(a * other for a in self.values))
+
+    def __truediv__(self, other: _Tensor) -> _Tensor:
+        return _Tensor(tuple(a / b for a, b in zip(self.values, other.values, strict=True)))
 
     def numel(self) -> int:
         return len(self.values)
@@ -1266,6 +1302,64 @@ def test_the_merge_change_counts_a_nan_merge_as_non_finite_not_unchanged(script)
     after = {"q.weight": _Tensor((math.nan, 2.0)), "v.weight": _Tensor((3.5,))}
     got = script["merge_change"](before, after)
     assert got["nonfinite_tensors"] == 1 and got["changed_tensors"] == 1
+
+
+def test_the_merge_change_counts_an_update_the_merge_rounded_away(script):
+    before = {"q.weight": _Tensor((1.0, 2.0)), "v.weight": _Tensor((3.0, 4.0))}
+    expected = {"q.weight": _Tensor((0.5, 0.25)), "v.weight": _Tensor((0.002, 0.001))}
+    # q kept its update; v's float32 weight did not take its update.
+    after = {"q.weight": _Tensor((1.5, 2.25)), "v.weight": _Tensor((3.0, 4.0))}
+    got = script["merge_change"](before, after, expected)
+    assert got["changed_tensors"] == 1 and got["lost_tensors"] == 1
+    assert got["worst_relative_error"] > 1.0 and got["unmatched_tensors"] == 0
+    # Within float32's rounding of base + update, an update is kept, however small it is.
+    eps = script["DTYPE_EPS"]["torch.float32"]
+    near = {**after, "v.weight": _Tensor((3.002 * (1 + eps), 4.001))}
+    assert script["merge_change"](before, near, expected)["lost_tensors"] == 0
+    tiny = {"w.weight": _Tensor((1e-6,))}
+    one = {"w.weight": _Tensor((1.0,))}
+    merged = {"w.weight": _Tensor((1.0 + 1e-6 + 0.4 * eps,))}
+    assert script["merge_change"](one, merged, tiny)["lost_tensors"] == 0
+    beyond = {"w.weight": _Tensor((1.0 + 1e-6 + 8 * eps,))}
+    assert script["merge_change"](one, beyond, tiny)["lost_tensors"] == 1
+
+
+@pytest.mark.parametrize(
+    ("in_file", "loaded"),
+    [
+        # lerobot/pi05_libero_finetuned_v044's keys carry the prefix already.
+        ("model.time_mlp_in.weight", "model.time_mlp_in.weight"),
+        # An OpenPI checkpoint's (lerobot/pi05_base): no prefix, and the older MLP name.
+        ("action_time_mlp_in.weight", "model.time_mlp_in.weight"),
+        ("action_time_mlp_out.bias", "model.time_mlp_out.bias"),
+        (
+            "paligemma_with_expert.gemma_expert.model.layers.0.self_attn.q_proj.weight",
+            "model.paligemma_with_expert.gemma_expert.model.layers.0.self_attn.q_proj.weight",
+        ),
+    ],
+)
+def test_a_pi05_files_key_is_the_name_lerobot_loads_it_under(script, in_file, loaded):
+    assert script["pi05_state_name"](in_file) == loaded
+
+
+def test_the_merge_change_matches_a_zero_update_on_an_unchanged_weight(script):
+    before = {"q.weight": _Tensor((1.0,)), "z.weight": _Tensor((5.0, 6.0))}
+    expected = {"q.weight": _Tensor((0.5,)), "z.weight": _Tensor((0.0, 0.0))}
+    after = {"q.weight": _Tensor((1.5,)), "z.weight": _Tensor((5.0, 6.0))}
+    got = script["merge_change"](before, after, expected)
+    assert got["lost_tensors"] == 0 and got["unmatched_tensors"] == 0
+    assert got["changed_tensors"] == 1
+
+
+def test_the_merge_change_checks_a_bfloat16_weight_within_bfloat16s_rounding(script):
+    # An update below what bfloat16 holds at the weight's size leaves the weight as it was.
+    before = {"v.weight": _Tensor((3.0,), "torch.bfloat16")}
+    expected = {"v.weight": _Tensor((0.002,))}
+    after = {"v.weight": _Tensor((3.0,), "torch.bfloat16")}
+    assert script["merge_change"](before, after, expected)["lost_tensors"] == 0
+    # A dtype the check has no epsilon for leaves the tensor unmatched, not passed.
+    odd = {"v.weight": _Tensor((3.002,), "torch.float8_e4m3fn")}
+    assert script["merge_change"](before, odd, expected)["unmatched_tensors"] == 1
 
 
 # -- check_dataset, against stand-ins for the two LeRobot names it imports ----
@@ -1540,6 +1634,12 @@ def test_the_script_compares_the_widths_with_the_policy_s_own_limits(script, wid
     assert script["width_problem"]({"type": "smolvla"}, {"action": 400}) is None
 
 
+def test_a_pi05_state_wider_than_max_state_dim_is_left_to_the_prompt_length(script):
+    config = {"type": "pi05", "max_state_dim": 32, "max_action_dim": 32}
+    assert script["width_problem"](config, {"observation.state": 40, "action": 7}) is None
+    assert "action is 40 wide" in script["width_problem"](config, {"action": 40})
+
+
 # ---------------------------------------------------------------------------
 # The base policy's revision with the Hub offline
 # ---------------------------------------------------------------------------
@@ -1671,3 +1771,287 @@ def test_a_relative_local_base_is_recorded_absolute(toolchain, split, tmp_path, 
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
     record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
     assert record["base_model"] == str(base.resolve())
+
+
+# ---------------------------------------------------------------------------
+# The recipe flags LeRobot takes: --micro-batch-size and --dtype, and the two it cannot set
+# ---------------------------------------------------------------------------
+
+
+def _policy(tmp_path: Path, kind: str, **config: Any) -> Path:
+    policy = tmp_path / f"base-{kind}"
+    policy.mkdir(exist_ok=True)
+    (policy / "config.json").write_text(json.dumps({"type": kind, **config}), encoding="utf-8")
+    return policy
+
+
+@pytest.mark.parametrize("kind", ["smolvla", "groot", "pi05"])
+def test_without_the_new_flags_the_request_and_argv_are_unchanged(split, tmp_path, kind):
+    model = "lerobot/smolvla_base" if kind == "smolvla" else str(_policy(tmp_path, kind))
+    request = _request(split, tmp_path, model=model)
+    assert (request.micro_batch_size, request.dtype, request.accumulation) == (None, None, 1)
+    out = request.as_dict()
+    assert not {"micro_batch_size", "gradient_accumulation_steps", "dtype"} & set(out)
+    argv = train_argv(request, read_split(split), steps=40, device="cpu")
+    assert not [a for a in argv if a.startswith(("--accelerator.", "--policy.dtype"))]
+    assert "--batch_size=" + str(request.batch) in argv and "--steps=40" in argv
+
+
+def test_a_micro_batch_accumulates_and_counts_lerobots_steps_in_micro_batches(split, tmp_path):
+    request = _request(split, tmp_path, batch_size=64, micro_batch_size=16)
+    assert request.accumulation == 4
+    argv = train_argv(request, read_split(split), steps=1016, device="cuda")
+    plain = train_argv(
+        _request(split, tmp_path, batch_size=64), read_split(split), steps=1016, device="cuda"
+    )
+    changed = {a for a in argv} ^ {a for a in plain}
+    assert changed == {
+        "--accelerator.gradient_accumulation.steps=4",
+        "--batch_size=16",
+        "--batch_size=64",
+        "--steps=4064",
+        "--steps=1016",
+        "--log_freq=800",
+        "--log_freq=200",
+        "--save_freq=4064",
+        "--save_freq=1016",
+    }
+    # The plan is in optimiser steps, as before: the same frames per update.
+    assert (
+        plan_run(request, TRAIN_FRAMES).steps
+        == plan_run(_request(split, tmp_path, batch_size=64), TRAIN_FRAMES).steps
+    )
+    out = request.as_dict()
+    assert (out["batch_size"], out["micro_batch_size"], out["gradient_accumulation_steps"]) == (
+        64,
+        16,
+        4,
+    )
+
+
+def test_a_groot_micro_batch_scales_max_steps(split, tmp_path):
+    request = _request(split, tmp_path, model=str(_policy(tmp_path, "groot")), micro_batch_size=8)
+    assert request.batch == 32 and request.accumulation == 4
+    argv = train_argv(request, read_split(split), steps=100, device="cuda")
+    assert _flag(argv, "policy.max_steps") == "400"
+    assert _flag(argv, "steps") == "400" and _flag(argv, "batch_size") == "8"
+
+
+def test_a_pi05_micro_batch_scales_its_warmup_and_decay(split, tmp_path):
+    request = _request(split, tmp_path, model=str(_policy(tmp_path, "pi05")), micro_batch_size=16)
+    assert request.batch == 64 and request.accumulation == 4
+    argv = train_argv(request, read_split(split), steps=100, device="cuda")
+    assert _flag(argv, "policy.scheduler_warmup_steps") == "4000"
+    assert _flag(argv, "policy.scheduler_decay_steps") == "120000"
+    long = train_argv(request, read_split(split), steps=40000, device="cuda")
+    assert _flag(long, "policy.scheduler_decay_steps") == "160000"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "said"),
+    [
+        ({"batch_size": 64, "micro_batch_size": 24}, "a divisor of the batch"),
+        ({"batch_size": 8, "micro_batch_size": 16}, "a divisor of the batch"),
+        ({"micro_batch_size": 0}, "--micro-batch-size must be a positive integer"),
+        ({"micro_batch_size": True}, "--micro-batch-size must be a positive integer"),
+    ],
+)
+def test_a_micro_batch_that_does_not_split_the_batch_is_refused(split, tmp_path, kwargs, said):
+    with pytest.raises(VlaTuneError, match=said):
+        _request(split, tmp_path, **kwargs)
+
+
+@pytest.mark.parametrize("kind", ["groot", "pi05"])
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_a_dtype_reaches_lerobot_for_groot_and_pi05(split, tmp_path, kind, dtype):
+    request = _request(split, tmp_path, model=str(_policy(tmp_path, kind)), dtype=dtype)
+    argv = train_argv(request, read_split(split), steps=10, device="cuda")
+    assert _flag(argv, "policy.dtype") == dtype
+    assert request.as_dict()["dtype"] == dtype
+
+
+def test_a_dtype_is_refused_for_smolvla_and_float16_for_every_policy(split, tmp_path):
+    with pytest.raises(VlaTuneError, match="SmolVLA's modeling does not read a dtype"):
+        _request(split, tmp_path, dtype="float32")
+    with pytest.raises(VlaTuneError, match="one of bfloat16, float32"):
+        _request(split, tmp_path, model=str(_policy(tmp_path, "pi05")), dtype="float16")
+
+
+def test_a_micro_batch_and_dtype_reach_the_spec_and_the_record(toolchain, split, tmp_path):
+    request = _request(
+        split,
+        tmp_path,
+        model=str(_policy(tmp_path, "groot")),
+        micro_batch_size=16,
+        dtype="bfloat16",
+        epochs=2.0,
+    )
+    toolchain.saved_config = toolchain.saved_config | {"type": "groot"}
+    toolchain.result_overrides = {"policy_type": "groot"}
+    result = run_vla_tune(request)
+    spec = toolchain.specs[0]
+    assert spec["accumulation"] == 2
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert "--policy.dtype=bfloat16" in spec["train_argv"]
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert (record["micro_batch_size"], record["gradient_accumulation_steps"]) == (16, 2)
+    assert record["dtype"] == "bfloat16"
+    assert result.as_dict()["request"]["micro_batch_size"] == 16
+
+
+def test_the_checkpoint_check_counts_micro_batches(toolchain, split, tmp_path):
+    result = run_vla_tune(_request(split, tmp_path, epochs=2.0, micro_batch_size=32))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert toolchain.specs[0]["accumulation"] == 2
+    assert "--steps=64" in toolchain.specs[0]["train_argv"]
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert (record["steps"], record["batch_size"], record["micro_batch_size"]) == (32, 64, 32)
+    # A checkpoint at the optimiser steps alone is short of the micro-batches planned.
+    toolchain.result_overrides = {"checkpoint_step": 32}
+    again = run_vla_tune(_request(split, tmp_path / "again", epochs=2.0, micro_batch_size=32))
+    assert _check(again, TRAINING_CHECK).outcome is Outcome.FAILED
+
+
+def test_a_run_without_a_micro_batch_gives_the_script_no_accumulation(toolchain, split, tmp_path):
+    assert run_vla_tune(_request(split, tmp_path)).outcome is Outcome.PASSED
+    assert "accumulation" not in toolchain.specs[0]
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert not {"micro_batch_size", "gradient_accumulation_steps", "dtype"} & set(record)
+
+
+def test_smolvlas_schedule_is_scaled_from_the_bases_config(script):
+    scaled = script["scaled_schedule_argv"]
+    assert scaled({"scheduler_warmup_steps": 500, "scheduler_decay_steps": 9000}, 1) == []
+    assert scaled({"scheduler_warmup_steps": 500, "scheduler_decay_steps": 9000}, 3) == [
+        "--policy.scheduler_warmup_steps=1500",
+        "--policy.scheduler_decay_steps=27000",
+    ]
+    # SmolVLAConfig's own values for a config.json naming neither.
+    assert scaled({}, 2) == [
+        "--policy.scheduler_warmup_steps=2000",
+        "--policy.scheduler_decay_steps=60000",
+    ]
+    for bad in (True, "1000", -1, 1.5):
+        with pytest.raises(ValueError, match="not a step count"):
+            scaled({"scheduler_warmup_steps": bad}, 2)
+
+
+def test_the_scripts_smolvla_schedule_is_vla_tunes(script):
+    from litetune.vla_tune import SMOLVLA_DECAY_STEPS, SMOLVLA_WARMUP_STEPS
+
+    assert dict(script["SMOLVLA_SCHEDULE"]) == {
+        "scheduler_warmup_steps": SMOLVLA_WARMUP_STEPS,
+        "scheduler_decay_steps": SMOLVLA_DECAY_STEPS,
+    }
+
+
+@pytest.fixture
+def vla_dispatched(monkeypatch):
+    from litetune import vla_tune
+
+    seen: list[VlaTuneRequest] = []
+
+    def fake(request, events=None):
+        from litetune.checks import CheckSet
+        from litetune.vla_tune import VlaTuneResult
+
+        seen.append(request)
+        return VlaTuneResult(request=request, checks=CheckSet(name="train"))
+
+    monkeypatch.setattr(vla_tune, "run_vla_tune", fake)
+    return seen
+
+
+def _cli(split: Path, tmp_path: Path, *extra: str) -> int:
+    from litetune.cli import main
+
+    return main(["tune", "--data", str(split), "--output-dir", str(tmp_path / "t"), *extra])
+
+
+def test_the_cli_passes_micro_batch_and_dtype_to_the_request(vla_dispatched, split, tmp_path):
+    model = str(_policy(tmp_path, "pi05"))
+    _cli(split, tmp_path, "--model", model, "--micro-batch-size", "8", "--dtype", "bfloat16")
+    (request,) = vla_dispatched
+    assert (request.micro_batch_size, request.dtype, request.accumulation) == (8, "bfloat16", 8)
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "said"),
+    [
+        ("--max-seq-length", "64", "policy_preprocessor.json"),
+        ("--lora-dropout", "0.1", "PeftConfig has no dropout field"),
+        ("--lora-dropout", "0", "PeftConfig has no dropout field"),
+    ],
+)
+def test_the_cli_refuses_a_recipe_flag_lerobot_cannot_set_with_why(
+    vla_dispatched, split, tmp_path, capsys, flag, value, said
+):
+    assert _cli(split, tmp_path, "--model", "lerobot/smolvla_base", flag, value) != 0
+    assert vla_dispatched == []
+    err = capsys.readouterr().err
+    assert flag in err and said in err
+
+
+def _run_script_main(script, tmp_path: Path, kind: str, config: dict[str, Any], **spec: Any):
+    """The script's main() up to lerobot-train, which exits 1: what it was given to run."""
+    seen: list[list[str]] = []
+
+    def run(argv, stdout=None, stderr=None):
+        seen.append(list(argv))
+        return subprocess.CompletedProcess(argv, 1)
+
+    script["model_config"] = lambda s: (config, None, None, None)
+    script["check_dataset"] = lambda s: ({}, None)
+    script["versions"] = lambda: {}
+    script["__file__"] = "vla_train_script.py"
+    script["subprocess"] = types.SimpleNamespace(run=run, STDOUT=subprocess.STDOUT)
+    spec_path = tmp_path / "spec.json"
+    full = {
+        "policy_type": kind,
+        "model": "base",
+        "model_is_local": True,
+        "train_module": "lerobot.scripts.lerobot_train",
+        "train_argv": ["--steps=40"],
+        "train_log": str(tmp_path / "train.log"),
+        "run_dir": str(tmp_path / "run"),
+        "policy_dir": str(tmp_path / "policy"),
+        "result_out": str(tmp_path / "result.json"),
+        "widths": {},
+    } | spec
+    spec_path.write_text(json.dumps(full), encoding="utf-8")
+    old = sys.argv
+    sys.argv = ["vla_train_script.py", str(spec_path)]
+    try:
+        with pytest.raises(SystemExit) as stop:
+            script["main"]()
+    finally:
+        sys.argv = old
+    assert stop.value.code in (1, REFUSED_EXIT)
+    return seen, json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+
+
+def test_the_scripts_main_scales_smolvlas_schedule_only_with_accumulation(script, tmp_path):
+    config = {"type": "smolvla", "scheduler_warmup_steps": 100, "scheduler_decay_steps": 900}
+    (a, b) = (tmp_path / "a", tmp_path / "b")
+    a.mkdir()
+    b.mkdir()
+    seen, _ = _run_script_main(script, a, "smolvla", config, accumulation=4)
+    assert seen[0][-2:] == [
+        "--policy.scheduler_warmup_steps=400",
+        "--policy.scheduler_decay_steps=3600",
+    ]
+    plain, _ = _run_script_main(script, b, "smolvla", config)
+    assert plain[0][-1] == "--steps=40"
+
+
+def test_the_scripts_main_refuses_a_schedule_that_is_not_a_step_count(script, tmp_path):
+    config = {"type": "smolvla", "scheduler_warmup_steps": "soon"}
+    seen, result = _run_script_main(script, tmp_path, "smolvla", config, accumulation=2)
+    assert seen == []
+    assert result["refused_check"] == "model" and "not a step count" in result["refused"]
+
+
+def test_the_scripts_main_leaves_groot_and_pi05_schedules_to_train_argv(script, tmp_path):
+    config = {"type": "groot", "scheduler_warmup_steps": 100}
+    seen, _ = _run_script_main(script, tmp_path, "groot", config, accumulation=4)
+    assert not [a for a in seen[0] if "scheduler_" in a]

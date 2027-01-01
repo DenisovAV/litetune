@@ -5,15 +5,18 @@
 //
 // - A language model or an embedding model: Text always; Images where the
 //   checkpoint's `config.json` sets `vision_config`; Audio where it sets
-//   `audio_config`. The two fields, read 2026-12-24 from the Hub at each
-//   card's revision, are pinned in `test/fixtures/model_configs.json`, so this
-//   runs offline; a card added without an entry there fails.
+//   `audio_config`; Video where it has a vision tower and its processor's
+//   files or chat template say it takes video (`inputs.video_evidence`). The
+//   fields, read from the Hub at each card's revision, are pinned in
+//   `test/fixtures/model_configs.json` with the evidence for each video, so
+//   this runs offline; a card added without an entry there fails.
 // - A robot policy: read from the converted graph's inputs -- Text for the
 //   instruction's token ids, Images for camera images, Robot state for the
 //   robot's state.
 //
 // As a cross-check against litetune's own code, a model litetune trains on
-// pictures (`llm_images.PICTURE_SPECS`) or sound (`llm_audio.AUDIO_MODEL`),
+// pictures (`llm_images.PICTURE_SPECS`), sound (`llm_audio.AUDIO_MODEL`) or
+// video (`llm_video.VIDEO_SPECS`),
 // and what each embedding family is tuned on (its `modalities` in
 // `embedding_models.py`), must be among what the card says the model takes.
 //
@@ -22,10 +25,16 @@
 // model (a vector) the output is not read from the code: it is fixed by the tab
 // the card sits on, which is the one thing a card's tab already says.
 //
-// A speech-to-text or text-to-speech card needs a tab and a `_fromCode` branch
-// of its own: the language-model branch adds Text to every card on that tab,
-// so a Whisper card there would come out Multimodal (Audio and Text) rather
-// than STT.
+// - A Whisper (the speech tab): read from the converted file's signatures as
+//   `stt_litert.py` declares them -- `encode` takes the clip's mel
+//   spectrogram, `stt_dataset.MEL_BINS` bins of it, so Audio and nothing
+//   else; `decode` gives logits over the vocabulary, so Text -- and the
+//   checkpoint has to be one `stt_dataset.MODELS` pins, at the card's
+//   revision. It has a tab of its own because the language-model branch adds
+//   Text to every card on its tab, which would make a Whisper Multimodal
+//   (Audio and Text) rather than STT.
+//
+// A text-to-speech card needs a tab and a branch of its own the same way.
 import 'dart:convert';
 import 'dart:io';
 
@@ -36,6 +45,7 @@ import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:litetune_website/project.dart';
 import 'package:test/test.dart';
 
@@ -72,23 +82,55 @@ String? _constant(String source, String name) => RegExp(
   multiLine: true,
 ).firstMatch(source)?.group(1);
 
-/// `llm_images.PICTURE_SPECS` as {spec name: the model id it holds}.
-Map<String, String> _pictureSpecs(String images) {
+/// The spec names of a tuple constant of [images] (`PICTURE_SPECS`), a
+/// `*NAME` in it read as the names of the tuple `NAME` holds (`GEMMA4_SPECS`).
+List<String> _specNames(String images, String tuple) {
   final listed = RegExp(
-    r'^PICTURE_SPECS = \(([^)]*)\)',
+    '^${RegExp.escape(tuple)} = \\(([^)]*)\\)',
     multiLine: true,
   ).firstMatch(images);
-  _require(listed != null, 'llm_images.py has no PICTURE_SPECS');
-  final names = [
+  _require(listed != null, 'llm_images.py has no $tuple');
+  return [
     for (final name in listed!.group(1)!.split(','))
-      if (name.trim().isNotEmpty) name.trim(),
+      if (name.trim().startsWith('*'))
+        ..._specNames(images, name.trim().substring(1))
+      else if (name.trim().isNotEmpty)
+        name.trim(),
   ];
-  return {for (final name in names) name: _specModel(images, name)};
+}
+
+/// `llm_images.PICTURE_SPECS` as {spec name: the model id it holds}.
+Map<String, String> _pictureSpecs(String images) => {
+  for (final name in _specNames(images, 'PICTURE_SPECS'))
+    name: _specModel(images, name),
+};
+
+/// The arguments of `_gemma4_spec(...)` that [name] is, one per line, or
+/// `null` where [name] is a `PictureSpec(...)` of its own.
+List<String>? _gemma4Arguments(String images, String name) {
+  if (!images.contains('\n$name = _gemma4_spec(')) return null;
+  final block = _between(images, '\n$name = _gemma4_spec(', '\n)');
+  return [
+    for (final line in block.split('\n').skip(2))
+      if (line.trim().isNotEmpty && !line.trim().startsWith('#'))
+        line.trim().replaceFirst(RegExp(r',$'), ''),
+  ];
 }
 
 /// The `model=` of the `PictureSpec` named [name]: a string, or a constant of
-/// the module that holds one.
+/// the module that holds one; for a `_gemma4_spec`, its second argument.
 String _specModel(String images, String name) {
+  final arguments = _gemma4Arguments(images, name);
+  if (arguments != null) {
+    // `_gemma4_spec(family, model, name, template_revision, takes_audio, ...)`,
+    // the first two on one line or on two.
+    final strings = [
+      for (final m in RegExp(r'"([^"]+)"').allMatches(arguments.join('\n')))
+        m.group(1)!,
+    ];
+    _require(strings.length >= 2, '$name names no model');
+    return strings[1];
+  }
   final block = _between(images, '\n$name = PictureSpec(', '\n)');
   final model = RegExp(
     r'^\s+model=([^,\n]+),',
@@ -99,6 +141,50 @@ String _specModel(String images, String name) {
   final value = _constant(images, model);
   _require(value != null, '$name names $model, which is no string');
   return value!;
+}
+
+/// Whether the `PictureSpec` named [name] takes audio clips too
+/// (`takes_audio`): a `takes_audio=True` of its own, or a `_gemma4_spec`'s
+/// fifth argument.
+bool _specTakesAudio(String images, String name) {
+  final arguments = _gemma4Arguments(images, name);
+  if (arguments != null) {
+    final positional = arguments.join(', ').split(RegExp(r',\s*'));
+    // The first five: family, model, name, revision, takes_audio. A revision
+    // may be a constant, so the fifth is read as the first True or False.
+    final flag = positional
+        .take(5)
+        .lastWhere((a) => a == 'True' || a == 'False', orElse: () => '');
+    _require(flag.isNotEmpty, '$name gives no takes_audio');
+    return flag == 'True';
+  }
+  final block = _between(images, '\n$name = PictureSpec(', '\n)');
+  return RegExp(r'^\s+takes_audio=True,', multiLine: true).hasMatch(block);
+}
+
+/// The models of `llm_video.VIDEO_SPECS`: each `VideoSpec`'s `picture=` is a
+/// `PictureSpec` of `llm_images.py` ([specs]), whose model the video's is.
+Set<String> _videoModels(String video, Map<String, String> specs) {
+  final listed = RegExp(
+    r'^VIDEO_SPECS: Final\[[^\]]*\]\] = \(([^)]*)\)',
+    multiLine: true,
+  ).firstMatch(video);
+  _require(listed != null, 'llm_video.py has no VIDEO_SPECS');
+  final models = <String>{};
+  for (final name in listed!.group(1)!.split(',')) {
+    if (name.trim().isEmpty) continue;
+    final block = _between(video, '\n${name.trim()} = VideoSpec(', '\n)');
+    final picture = RegExp(
+      r'^\s+picture=llm_images\.(\w+),',
+      multiLine: true,
+    ).firstMatch(block)?.group(1);
+    _require(
+      picture != null && specs.containsKey(picture),
+      '${name.trim()} names no PictureSpec of llm_images.py',
+    );
+    models.add(specs[picture]!.toLowerCase());
+  }
+  return models;
 }
 
 /// Each embedding family's `modalities` in `embedding_models.py`, by its
@@ -153,6 +239,15 @@ Set<String> _policyInputs(MeasuredRun run) => switch (run) {
     for (final role in ['embed', 'vision', 'head'])
       ..._roleNames(_source('vla_groot.py'), '_ROLES: Final', role),
   },
+  _ when identical(run, RobotModels.pi05) => {
+    // `vla_pi05.ROLES`: the prompt's ids and the camera images. The robot's
+    // state reaches the policy inside the prompt, as bins LeRobot's
+    // preprocessor writes after "State: " (`pi05_prompt_tokens` rebuilds that
+    // template in `vla_pi05_script.py`), so it is read from there.
+    for (final role in ['embed', 'vision'])
+      ..._roleNames(_source('vla_pi05.py'), 'ROLES: Final', role),
+    if (_source('vla_pi05_script.py').contains(r'State: {')) 'state',
+  },
   _ => throw StateError(
     '${run.name} is a robot card this test does not read the tensors of: '
     'teach _policyInputs and _policyOutputs where its converter declares them',
@@ -177,6 +272,10 @@ Set<String> _policyOutputs(MeasuredRun run) => switch (run) {
     // `vla_groot._OUT_ROLES`: the one graph that gives the actions.
     ..._roleNames(_source('vla_groot.py'), '_OUT_ROLES: Final', 'head'),
   },
+  _ when identical(run, RobotModels.pi05) => {
+    // `vla_pi05.OUT_ROLES`: the head gives the chunk of actions.
+    ..._roleNames(_source('vla_pi05.py'), 'OUT_ROLES: Final', 'head'),
+  },
   _ => throw StateError(
     '${run.name} is a robot card this test does not read the tensors of: '
     'teach _policyInputs and _policyOutputs where its converter declares them',
@@ -194,6 +293,33 @@ List<String> _roleNames(String source, String table, String role) {
     for (final m in RegExp(r'"([a-z_0-9]+)"').allMatches(match!.group(1)!))
       m.group(1)!,
   ];
+}
+
+/// `stt_dataset.MEL_BINS`, and the `encode` and `decode` signatures of
+/// `stt_litert.py`'s docstring, the file the app's Whisper profile runs.
+({int melBins, String encode, String decode}) _whisperSignatures() {
+  final dataset = _source('stt_dataset.py');
+  final bins = RegExp(
+    r'^MEL_BINS: Final = (\d+)$',
+    multiLine: true,
+  ).firstMatch(dataset)?.group(1);
+  _require(bins != null, 'stt_dataset.py has no MEL_BINS');
+  final litert = _source('stt_litert.py');
+  final encode = RegExp(r'`encode\([^`]*`').firstMatch(litert)?.group(0);
+  final decode = RegExp(r'`decode\([^`]*`').firstMatch(litert)?.group(0);
+  _require(encode != null, 'stt_litert.py declares no encode signature');
+  _require(decode != null, 'stt_litert.py declares no decode signature');
+  return (melBins: int.parse(bins!), encode: encode!, decode: decode!);
+}
+
+/// `stt_dataset.MODELS`: the Whisper checkpoints litetune takes, by Hub id,
+/// each with the commit it pins.
+Map<String, String> _whisperModels() {
+  final block = _between(_source('stt_dataset.py'), 'MODELS: Final', '\n}');
+  return {
+    for (final m in RegExp(r'"([\w./-]+)": "([0-9a-f]{40})"').allMatches(block))
+      m.group(1)!: m.group(2)!,
+  };
 }
 
 /// The pinned `config.json` fields of every language and embedding card's
@@ -223,11 +349,24 @@ List<ModelInput> _fromModel(
       _require(
         config != null,
         '${run.hubId} has no entry in test/fixtures/model_configs.json: '
-        "read its config.json's vision_config and audio_config and pin them",
+        "read its config.json's vision_config and audio_config, and its "
+        'video evidence, and pin them',
       );
       found.add(ModelInput.text);
       if (config!['vision_config'] == true) found.add(ModelInput.images);
       if (config['audio_config'] == true) found.add(ModelInput.audio);
+      final evidence = config['video_evidence'];
+      _require(
+        config['video'] is bool && evidence is List,
+        '${run.hubId} pins no video and video_evidence',
+      );
+      // Video counts only with a vision tower, and only on evidence.
+      _require(
+        config['video'] ==
+            (config['vision_config'] == true && (evidence as List).isNotEmpty),
+        '${run.hubId} pins video ${config['video']} against its evidence',
+      );
+      if (config['video'] == true) found.add(ModelInput.video);
     case ModelsTab.robots:
       final tensors = _policyInputs(run);
       if (tensors.contains('lang_tokens') || tensors.contains('input_ids')) {
@@ -238,6 +377,23 @@ List<ModelInput> _fromModel(
         found.add(ModelInput.images);
       }
       if (tensors.contains('state')) found.add(ModelInput.robotState);
+    case ModelsTab.speech:
+      final pinned = _whisperModels()[run.hubId];
+      _require(
+        pinned != null,
+        '${run.hubId} is not a Whisper stt_dataset.MODELS pins',
+      );
+      _require(
+        pinned!.startsWith(run.revision ?? '-'),
+        '${run.name} names ${run.revision}, stt_dataset.MODELS pins $pinned',
+      );
+      final signatures = _whisperSignatures();
+      // One input, the mel spectrogram of the clip: sound, and nothing else.
+      if (RegExp(
+        '^`encode\\(args_0 f32\\[1, ${signatures.melBins}, \\d+\\]\\)',
+      ).hasMatch(signatures.encode)) {
+        found.add(ModelInput.audio);
+      }
   }
   return [
     for (final input in ModelInput.values)
@@ -254,6 +410,13 @@ ModelOutput? _outputFromCode(MeasuredRun run, ModelsTab tab) => switch (tab) {
     _policyOutputs(run).any((t) => t.startsWith('action'))
         ? ModelOutput.actions
         : null,
+  // Logits over the vocabulary: tokens, decoded to text.
+  ModelsTab.speech =>
+    RegExp(
+          r'-> output_0 f32\[1, \d+, vocab\]`$',
+        ).hasMatch(_whisperSignatures().decode)
+        ? ModelOutput.text
+        : null,
 };
 
 Future<String> _render(Component page) async {
@@ -265,6 +428,11 @@ void main() {
   final images = _source('llm_images.py');
   final specs = _pictureSpecs(images);
   final pictureModels = {for (final m in specs.values) m.toLowerCase()};
+  // `llm_audio.AUDIO_SPECS`: the picture specs that take audio clips too.
+  final audioModels = {
+    for (final MapEntry(key: name, value: model) in specs.entries)
+      if (_specTakesAudio(images, name)) model.toLowerCase(),
+  };
   // `llm_audio.AUDIO_MODEL` is `llm_images.IMAGE_MODEL`, or a string.
   final audioName = RegExp(
     r'^AUDIO_MODEL = (\S+)',
@@ -277,16 +445,20 @@ void main() {
       : _constant(images, audioName);
   final modalities = _embeddingModalities();
   final configs = _configs();
+  final videoModels = _videoModels(_source('llm_video.py'), specs);
 
   final tabs = {
     ModelsTab.llm: LlmModels.measured,
     ModelsTab.embeddings: EmbeddingModels.measured,
     ModelsTab.robots: RobotModels.measured,
+    ModelsTab.speech: SpeechModels.measured,
   };
 
   test('the code is read', () {
     expect(specs, isNotEmpty);
     expect(specs.values, contains('google/gemma-4-E2B-it'));
+    expect(videoModels, contains('huggingfacetb/smolvlm2-500m-video-instruct'));
+    expect(audioModels, contains(audioModel!.toLowerCase()));
     expect(audioModel, isNotNull, reason: 'llm_audio.py has no AUDIO_MODEL');
     for (final run in EmbeddingModels.measured) {
       expect(modalities[run.hubId], contains('text'), reason: run.hubId);
@@ -295,6 +467,16 @@ void main() {
       expect(_policyInputs(run), isNotEmpty, reason: run.name);
       expect(_policyOutputs(run), isNotEmpty, reason: run.name);
     }
+  });
+
+  test('a Whisper\'s badge is read from the signatures its file has', () {
+    final signatures = _whisperSignatures();
+    expect(signatures.melBins, 80);
+    expect(signatures.encode, startsWith('`encode(args_0 f32[1, 80, 3000])'));
+    expect(signatures.decode, endsWith('-> output_0 f32[1, 128, vocab]`'));
+    expect(_whisperModels().keys, [
+      for (final run in SpeechModels.measured) run.hubId,
+    ]);
   });
 
   test('GR00T\'s badges are read from the tensors its policy takes', () {
@@ -346,8 +528,11 @@ void main() {
       if (pictureModels.contains(id)) {
         expect(run.inputs, contains(ModelInput.images), reason: run.name);
       }
-      if (id == audioModel!.toLowerCase()) {
+      if (audioModels.contains(id)) {
         expect(run.inputs, contains(ModelInput.audio), reason: run.name);
+      }
+      if (videoModels.contains(id)) {
+        expect(run.inputs, contains(ModelInput.video), reason: run.name);
       }
     }
     for (final run in EmbeddingModels.measured) {
@@ -384,8 +569,12 @@ void main() {
       'InternVL3 1B': ModelType.vlm,
       'EmbeddingGemma 2': ModelType.multimodalEmbedding,
       'bge-small-en-v1.5': ModelType.embedding,
-      'SmolVLA LIBERO': ModelType.vla,
-      'GR00T N1.7 LIBERO-Spatial': ModelType.vla,
+      'SmolVLA': ModelType.vla,
+      'GR00T N1.7': ModelType.vla,
+      'Whisper tiny': ModelType.stt,
+      'Whisper base': ModelType.stt,
+      'Whisper small': ModelType.stt,
+      'π0.5': ModelType.vla,
     });
     // Every other card is a language model of text alone.
     for (final MapEntry(:key, :value) in kinds.entries) {
@@ -400,8 +589,17 @@ void main() {
     const i = ModelInput.images;
     const a = ModelInput.audio;
     const s = ModelInput.robotState;
+    const v = ModelInput.video;
     expect(ModelType.of([t], ModelOutput.text), ModelType.llm);
     expect(ModelType.of([t, i], ModelOutput.text), ModelType.vlm);
+    // A video is taken through the vision tower: pictures, for the badge.
+    expect(ModelType.of([t, i, v], ModelOutput.text), ModelType.vlm);
+    expect(ModelType.of([t, v], ModelOutput.text), ModelType.vlm);
+    expect(ModelType.of([t, i, a, v], ModelOutput.text), ModelType.multimodal);
+    expect(
+      ModelType.of([t, i, a, v], ModelOutput.vector),
+      ModelType.multimodalEmbedding,
+    );
     expect(ModelType.of([t, a], ModelOutput.text), ModelType.multimodal);
     expect(ModelType.of([t, i, a], ModelOutput.text), ModelType.multimodal);
     expect(ModelType.of([a], ModelOutput.text), ModelType.stt);
@@ -424,6 +622,7 @@ void main() {
       ([t, s], ModelOutput.vector),
       ([t, s], ModelOutput.text),
       ([t, i], ModelOutput.speech),
+      ([t, v], ModelOutput.speech),
       (<ModelInput>[], ModelOutput.text),
     ]) {
       expect(
@@ -476,7 +675,7 @@ void main() {
   test('the inputs are Text, Images, Audio and Robot state', () {
     expect(
       [for (final input in ModelInput.values) input.label],
-      ['Text', 'Images', 'Audio', 'Robot state'],
+      ['Text', 'Images', 'Audio', 'Video', 'Robot state'],
     );
   });
 

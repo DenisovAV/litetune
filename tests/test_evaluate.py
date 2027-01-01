@@ -5571,33 +5571,71 @@ def test_the_shadowable_list_names_every_package_the_source_imports():
     assert not missing, f"add these to embedding_verify.SHADOWABLE_MODULES: {sorted(missing)}"
 
 
-def test_the_references_budget_grows_with_its_prompts(monkeypatch):
+@pytest.mark.parametrize("device", ["cpu", "cuda", "mps", None])
+def test_the_references_budget_grows_with_its_prompts_on_every_device(monkeypatch, device):
     """A fixed hour ended a measured reference unfinished: tuned Gemma 4 E2B on a
-    CPU, 368 of 640 prompts in 3600 s. On cuda the fixed budget stands."""
+    CPU, 368 of 640 prompts in 3600 s, and LFM2.5-2.6B on a Mac's GPU (mps), 114 of
+    1000 prompts in 3600 s."""
     from conftest import probe_answer
 
     from litetune.evaluate import REFERENCE_PROMPT_TIMEOUT_S
 
     _ready_env()
-    grown = 5 + 3 * REFERENCE_PROMPT_TIMEOUT_S
-    # `None`: the probe gave no answer, and the script falls back to the CPU.
-    for device, expected in (("cpu", grown), ("cuda", 5), (None, grown)):
-        budgets = []
+    expected = 5 + 3 * REFERENCE_PROMPT_TIMEOUT_S
+    budgets, devices = [], []
 
-        def times_out(self, args, timeout=3600, device=device, budgets=budgets, **kwargs):
-            if args[:2] == ["python", "-c"]:
-                if device is None:
-                    return subprocess.CompletedProcess(args, 1, "", "no torch")
-                return subprocess.CompletedProcess(
-                    args, 0, probe_answer(device, device_count=int(device == "cuda")), ""
-                )
-            budgets.append(timeout)
-            raise subprocess.TimeoutExpired(cmd=args, timeout=timeout)
+    def times_out(self, args, timeout=3600, **kwargs):
+        if args[:2] == ["python", "-c"]:
+            # `None`: the probe gave no answer, and the script falls back to the CPU.
+            if device is None:
+                return subprocess.CompletedProcess(args, 1, "", "no torch")
+            return subprocess.CompletedProcess(
+                args, 0, probe_answer(device, device_count=int(device == "cuda")), ""
+            )
+        budgets.append(timeout)
+        devices.append(json.loads(Path(args[2]).read_text(encoding="utf-8"))["device"])
+        raise subprocess.TimeoutExpired(cmd=args, timeout=timeout)
 
-        monkeypatch.setattr(envs.StageEnv, "run", times_out)
-        gens = HuggingFaceBackend(model="org/model", auto_provision=False, timeout_s=5).generate(
-            ["a", "b", "c"]
+    monkeypatch.setattr(envs.StageEnv, "run", times_out)
+    gens = HuggingFaceBackend(model="org/model", auto_provision=False, timeout_s=5).generate(
+        ["a", "b", "c"]
+    )
+
+    assert budgets == [expected] and devices == [device]
+    assert f"no result after {expected}s" in gens[0].harness_error
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
+def test_a_reference_out_of_budget_keeps_the_rows_it_had_written(monkeypatch, device):
+    from conftest import probe_answer
+
+    from litetune.evaluate import REFERENCE_PROMPT_TIMEOUT_S
+
+    _ready_env()
+    budgets = []
+
+    def killed_after_two_rows(self, args, timeout=3600, **kwargs):
+        if args[:2] == ["python", "-c"]:
+            return subprocess.CompletedProcess(
+                args, 0, probe_answer(device, device_count=int(device == "cuda")), ""
+            )
+        budgets.append(timeout)
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        assert spec["device"] == device
+        Path(spec["out"]).write_text(
+            "".join(json.dumps({"index": i, "text": f"answer {i}"}) + "\n" for i in range(2)),
+            encoding="utf-8",
         )
+        raise subprocess.TimeoutExpired(cmd=args, timeout=timeout, stderr=b"last words")
 
-        assert budgets[-1] == expected, device
-        assert f"no result after {expected}s" in gens[0].harness_error
+    monkeypatch.setattr(envs.StageEnv, "run", killed_after_two_rows)
+    backend = HuggingFaceBackend(model="org/model", auto_provision=False, timeout_s=5)
+    kept_0, kept_1, lost = backend.generate(["a", "b", "c"])
+
+    budget = 5 + 3 * REFERENCE_PROMPT_TIMEOUT_S
+    assert budgets == [budget], "one run, no retry on another device"
+    assert [kept_0.text, kept_1.text] == ["answer 0", "answer 1"]
+    assert kept_0.ok and kept_1.ok
+    assert kept_0.batch_returncode not in (None, 0), "a killed run must not read as a clean one"
+    assert "last words" in kept_0.stderr
+    assert lost.harness_error == f"no result after {budget}s (timeout)"

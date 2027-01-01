@@ -573,11 +573,11 @@ class OwnedFolder:
     """`root`, under `record`, written from a staging folder of this run's own.
 
     `files` are the names the stage writes at the top of `root`, `folders` the
-    folders it writes files directly into; a record naming anything else is
-    refused (`claim`). Each file moves in with `os.replace` after its digest is
-    recorded as pending, so a reader sees an old file or a new one, a run
-    stopped part way can run again, and a link in the way is replaced rather
-    than followed.
+    folders it writes files directly into, each relative to `root` (`video/frames`
+    for one below another); a record naming anything else is refused (`claim`).
+    Each file moves in with `os.replace` after its digest is recorded as pending,
+    so a reader sees an old file or a new one, a run stopped part way can run
+    again, and a link in the way is replaced rather than followed.
     """
 
     record: OwnedRecord
@@ -612,7 +612,7 @@ class OwnedFolder:
             parts = key.split("/")
             if len(parts) == 1:
                 return parts[0] in files
-            return len(parts) == 2 and parts[0] in folders
+            return "/".join(parts[:-1]) in folders
 
         root = output_root(root)
         if root.is_symlink() or (os.path.lexists(root) and not real_folder(root)):

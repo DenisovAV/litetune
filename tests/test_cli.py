@@ -656,6 +656,25 @@ def test_summary_never_prints_a_bare_number():
     assert "conversion_cost: +0.0297 ±0.0170" in text
 
 
+def test_summary_shows_a_paired_difference_by_its_ends():
+    # A paired interval is not symmetric: the summary shows the ends the verdict read.
+    manifest = {
+        "status": "passed",
+        "attribution": {
+            "conversion_cost": {
+                "available": True,
+                "value": 0.0078,
+                "ci95": 0.0103,
+                "low": 0.0018,
+                "high": 0.0182,
+                "resolved": True,
+            }
+        },
+    }
+    text = "\n".join(summarise(manifest))
+    assert "conversion_cost: +0.0078 [+0.0018, +0.0182]" in text and "±0.0103" not in text
+
+
 def test_summary_says_when_a_difference_is_unresolved():
     manifest = {
         "status": "passed",
@@ -689,6 +708,9 @@ def test_summary_of_a_non_passing_run_says_the_model_is_not_verified():
 # The scripts of the ONNX paths, which no FakeToolchain answers.
 ONNX_SCRIPTS = (
     onnx_convert.PROBE_SCRIPT_NAME,
+    onnx_convert.GRAPH_NAMES_SCRIPT_NAME,
+    onnx_convert.QUANTIZE_SCRIPT_NAME,
+    onnx_convert.MEDIA_SCRIPT_NAME,
     onnx_verify.SCRIPT_NAME,
     onnx_verify.DECODE_SCRIPT_NAME,
 )
@@ -709,9 +731,10 @@ class FakeToolchain:
         # llm_npu's script is not one this fake knows, and answering it as an export would
         # read as a success; tests/test_llm_npu.py's FakeRun drives it.
         assert not (len(args) > 1 and str(args[1]).endswith("npu_llm.py")), args
-        # Nor are `convert onnx`'s builder and scripts, or verify's for an ONNX
+        # Nor are `convert onnx`'s builder, mobius and their scripts, or verify's for an ONNX
         # folder; tests/test_onnx_convert.py and tests/test_onnx_verify.py drive them.
         assert not (len(args) > 2 and args[2] == onnx_convert.BUILDER_MODULE), args
+        assert list(args[:2]) != ["mobius", "build"], args
         assert not (len(args) > 1 and Path(args[1]).name in ONNX_SCRIPTS), args
         if args[0] == "pip":
             return subprocess.CompletedProcess(args, 0, self.pip_stdout, "")
@@ -863,7 +886,7 @@ def test_another_commands_format_flag_gets_no_convert_hint(capsys, argv):
     assert "litetune convert" not in err and "is gone" not in err
 
 
-@pytest.mark.parametrize("fmt", ["litertlm", "onnx"])
+@pytest.mark.parametrize("fmt", ["litertlm", "onnx", "tflite"])
 def test_a_usage_error_after_the_format_does_not_ask_for_one(toolchain, capsys, fmt):
     assert main(["convert", fmt, "--model", "m"]) == 4
     err = capsys.readouterr().err
@@ -871,8 +894,8 @@ def test_a_usage_error_after_the_format_does_not_ask_for_one(toolchain, capsys, 
     assert "convert needs a format" not in err and "is gone" not in err
 
 
-def test_convert_has_two_subcommands_and_no_third():
-    for value in ("litertlm", "onnx"):
+def test_convert_has_three_subcommands_and_no_fourth():
+    for value in ("litertlm", "onnx", "tflite"):
         args = build_parser().parse_args(["convert", value, "--model", "m", "--output-dir", "o"])
         assert args.format == value
     with pytest.raises(SystemExit):
@@ -892,6 +915,7 @@ def test_the_shared_flags_are_defined_once_for_both_formats():
     shared = {"model", "output_dir", "train_metrics", "base_model", "timeout_s", "no_provision"}
     assert shared | {"json", "recipe", "help"} == flags["onnx"]
     assert shared <= flags["litertlm"] and "npu" in flags["litertlm"]
+    assert shared | {"json", "recipe", "calibration_data", "help"} == flags["tflite"]
 
 
 def _convert_format(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser:
@@ -943,11 +967,16 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     --recipe's naming int4-tuned among the precision names and saying what it is, its biases
     too, --timeout-s's that it bounds int4-tuned's tuning too, and --calibration-data's that an
     LFM2.5-VL, SmolVLM2 or InternVL3 row keeps its picture, and that such a checkpoint trained on
-    pictures is never calibrated on rows it writes itself, and --recipe's that a
-    bge-small-en-v1.5 fine-tune builds all four precisions when none is given."""
-    expected = json.loads(
-        (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
-    )
+    pictures is never calibrated on rows it writes itself, --recipe's that a
+    bge-small-en-v1.5 fine-tune builds all four precisions when none is given,
+    --timeout-s' default for a π0.5 policy's export, --calibration-data's that a SmolVLA
+    policy's int4 reads it, and --npu's that a SmolVLA policy also compiles on a Mac in a Linux
+    x86-64 container where Docker runs, and --calibration-data's that every VLA policy's int4
+    reads it, the splits taken without it in order, and that with none int4 is not written, and
+    that a split given with it that cannot be read stops the run before anything is converted,
+    and --timeout-s' default for a Whisper's whole conversion."""
+    fixture = Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json"
+    expected = json.loads(fixture.read_text(encoding="utf-8"))
     parser = _convert_format(build_parser(), "litertlm")
     got = sorted(
         (_action_spec(a) for a in parser._actions if a.dest != "help"), key=lambda s: s["dest"]
@@ -967,15 +996,156 @@ def test_the_shared_flags_come_from_one_definition(monkeypatch):
 
     monkeypatch.setattr(cli, "_convert_shared", counting)
     parser = build_parser()
-    assert len(made) == 2
+    assert len(made) == 3
     shared = {"model", "output_dir", "train_metrics", "base_model", "timeout_s", "no_provision"}
-    for name, parent in zip(("litertlm", "onnx"), made, strict=True):
+    for name, parent in zip(("litertlm", "onnx", "tflite"), made, strict=True):
         sub = _convert_format(parser, name)
         mine = {a.dest: a for a in sub._actions if a.dest in shared | {"json"}}
         theirs = {a.dest: a for a in parent._actions if a.dest in shared | {"json"}}
         assert set(theirs) == shared | {"json"}
         # The very actions the parent defined: a parent's actions are shared, never copied.
         assert all(mine[d] is theirs[d] for d in theirs), name
+
+
+def test_convert_tflite_refuses_a_family_with_no_bare_tflite_form(tmp_path, capsys):
+    from litetune import cli
+
+    checkpoint = tmp_path / "gemma"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text('{"model_type": "gemma3_text"}')
+    out = tmp_path / "out"
+    assert main(["convert", "tflite", "--model", str(checkpoint), "--output-dir", str(out)]) == 4
+    err = capsys.readouterr().err
+    assert "litetune convert did not run" in err
+    assert f"{checkpoint} is not of a family convert tflite writes" in err
+    assert all(family.name in err for family in cli.TFLITE_FAMILIES)
+    assert "convert litertlm" in err and "convert onnx" in err
+    assert not out.exists()
+
+
+def test_convert_tflite_hands_the_checkpoint_to_the_first_family_that_takes_it(
+    tmp_path, monkeypatch
+):
+    from litetune import cli
+
+    calls: list[tuple[str, str]] = []
+
+    def family(name: str, takes: bool, code: int):
+        def accepts(model: str) -> bool:
+            calls.append(("accepts", name))
+            return takes
+
+        def convert(args: argparse.Namespace) -> int:
+            calls.append(("convert", name))
+            assert args.model == "m" and args.recipe == ["int8"]
+            return code
+
+        return cli._TfliteFamily(name, accepts, convert)
+
+    monkeypatch.setattr(
+        cli,
+        "TFLITE_FAMILIES",
+        (family("no", False, 9), family("yes", True, 0), family("later", True, 1)),
+    )
+    argv = ["convert", "tflite", "--model", "m", "--output-dir", str(tmp_path), "--recipe", "int8"]
+    assert main(argv) == 0
+    assert calls == [("accepts", "no"), ("accepts", "yes"), ("convert", "yes")]
+
+
+def test_convert_tflite_writes_a_whisper_through_its_litert_export(tmp_path, monkeypatch, capsys):
+    from litetune import stt_litert
+
+    seen: list[stt_litert.SttConvertRequest] = []
+
+    def fake(request, events=None):
+        seen.append(request)
+        raise stt_litert.SttConvertError("stopped here by the test")
+
+    monkeypatch.setattr(stt_litert, "run_stt_convert", fake)
+    out = tmp_path / "out"
+    argv = ["convert", "tflite", "--model", "openai/whisper-tiny", "--output-dir", str(out)]
+    assert main([*argv, "--recipe", "int4", "--calibration-data", str(tmp_path / "c.json")]) == 4
+    assert "stopped here by the test" in capsys.readouterr().err
+    (request,) = seen
+    assert request.model == "openai/whisper-tiny" and request.output_dir == out
+    assert request.recipes == ("int4",)
+    assert request.calibration_data == tmp_path / "c.json"
+    assert request.auto_provision
+    assert request.fmt == "tflite" and request.file_name == "model.tflite"
+
+
+def test_convert_litertlm_writes_a_whisper_as_its_container(tmp_path, monkeypatch, capsys):
+    from litetune import stt_litert
+
+    seen: list[stt_litert.SttConvertRequest] = []
+
+    def fake(request, events=None):
+        seen.append(request)
+        raise stt_litert.SttConvertError("stopped here by the test")
+
+    monkeypatch.setattr(stt_litert, "run_stt_convert", fake)
+    out = tmp_path / "out"
+    argv = ["convert", "litertlm", "--model", "openai/whisper-tiny", "--output-dir", str(out)]
+    assert main([*argv, "--recipe", "int8"]) == 4
+    (request,) = seen
+    assert request.fmt == "litertlm" and request.file_name == "model.litertlm"
+    assert request.recipes == ("int8",)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "flag", "named"),
+    [
+        ("tflite", ["--train-metrics", "m.json"], None),
+        ("tflite", ["--base-model", "openai/whisper-tiny"], None),
+        ("litertlm", ["--train-metrics", "m.json"], None),
+        ("litertlm", ["--npu", "SM8750"], None),
+        # A flag given as False or 0 is given all the same.
+        ("litertlm", ["--no-externalize-embedder"], "--externalize-embedder"),
+        ("litertlm", ["--cache-length", "0"], None),
+        ("litertlm", ["--lora-slots", "0"], None),
+    ],
+)
+def test_a_whisper_refuses_a_flag_its_export_does_not_read_naming_the_command(
+    tmp_path, monkeypatch, capsys, fmt, flag, named
+):
+    from litetune import stt_litert
+
+    ran: list[object] = []
+    monkeypatch.setattr(stt_litert, "run_stt_convert", lambda *a, **k: ran.append(a))
+    out = tmp_path / "out"
+    argv = ["convert", fmt, "--model", "openai/whisper-tiny", "--output-dir", str(out), *flag]
+    assert main(argv) == 4
+    err = capsys.readouterr().err
+    assert (
+        f"{named or flag[0]}: openai/whisper-tiny is a Whisper, whose LiteRT export "
+        f"(`litetune convert {fmt}`) reads only --recipe, --output-dir, --calibration-data, "
+        "--timeout-s and --no-provision"
+    ) in err
+    assert not ran and not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("fmt", "recipes", "said"),
+    [
+        ("litertlm", ["int8"], "--calibration-data is read by int4 alone"),
+        ("tflite", ["fp16", "int8"], "--calibration-data is read by int4 alone"),
+    ],
+)
+def test_a_whisper_refuses_calibration_data_it_would_not_read(
+    tmp_path, monkeypatch, capsys, fmt, recipes, said
+):
+    from litetune import stt_litert
+
+    ran: list[object] = []
+    monkeypatch.setattr(stt_litert, "run_stt_convert", lambda *a, **k: ran.append(a))
+    out = tmp_path / "out"
+    split = tmp_path / "split.json"
+    split.write_text("{}")
+    argv = ["convert", fmt, "--model", "openai/whisper-tiny", "--output-dir", str(out)]
+    argv += [x for r in recipes for x in ("--recipe", r)] + ["--calibration-data", str(split)]
+    assert main(argv) == 4
+    assert said in capsys.readouterr().err
+    assert not ran and not out.exists()
 
 
 def test_convert_onnx_model_help_says_it_takes_a_local_directory():
@@ -3298,6 +3468,33 @@ def test_the_summary_says_which_path_ran_and_prints_both_modes():
     assert "grammar_effect: the grammar lowered the score by 0.1700" in text
 
 
+def test_the_grammar_effect_states_its_interval_the_way_it_states_its_value():
+    from litetune.cli import summarise
+
+    def said(value, low, high):
+        effect = {"available": True, "value": value, "ci95": 0.07, "low": low, "high": high}
+        return "\n".join(summarise({"status": "passed", "tool_path": {"grammar_effect": effect}}))
+
+    # Grammar off minus grammar on: -0.1 is a grammar that raised the score by 0.1.
+    assert "raised the score by 0.1000 [+0.0552, +0.1744]" in said(-0.1, -0.1744, -0.0552)
+    assert "lowered the score by 0.1000 [+0.0552, +0.1744]" in said(0.1, 0.0552, 0.1744)
+
+
+def test_the_constrained_cost_is_shown_by_its_ends():
+    from litetune.cli import summarise
+
+    cost = {"value": 0.0078, "ci95": 0.0103, "low": 0.0018, "high": 0.0182}
+    constrained = {
+        "available": True,
+        "candidate": {"exact_match": {"value": 0.9, "ci95": 0.02, "n": 640}},
+        "conversion_cost": cost,
+    }
+    text = "\n".join(
+        summarise({"status": "passed", "structured_output": {"constrained": constrained}})
+    )
+    assert "against the reference 0.0078 [+0.0018, +0.0182]" in text
+
+
 @pytest.mark.parametrize(
     "value, said",
     [
@@ -3654,3 +3851,16 @@ def test_tune_method_help_names_quantized_base() -> None:
     method = next(a for a in tune._actions if "--method" in a.option_strings)
     assert method.help is not None
     assert "--quantized-base" in method.help
+
+
+@pytest.mark.parametrize("fmt", ["litertlm", "tflite", "onnx"])
+def test_the_convert_timeout_help_gives_a_whispers_default(fmt, capsys):
+    from litetune import cli as cli_module
+    from litetune import stt_litert, stt_onnx
+
+    assert stt_litert.DEFAULT_TIMEOUT_S == stt_onnx.DEFAULT_TIMEOUT_S
+    assert stt_litert.DEFAULT_TIMEOUT_S == cli_module.WHISPER_TIMEOUT_S
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["convert", fmt, "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "Whisper's whole" in text and str(stt_litert.DEFAULT_TIMEOUT_S) in text

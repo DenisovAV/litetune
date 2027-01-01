@@ -260,6 +260,91 @@ def test_a_tuning_returns_the_weights_of_the_step_it_reports(script, family):
     )
 
 
+class _Killed(BaseException):
+    """The machine went away right after a check's state was saved."""
+
+
+def _tuning(script, family, settings, resume=None):
+    core = script["core"]
+    model = _model(family)
+    weights = {}
+    for name, m in model.named_modules():
+        if isinstance(m, torch.nn.Linear) and name.startswith("model.layers."):
+            q, s = core.rtn(m.weight.detach().numpy())
+            weights[name] = (q, core.stored_scale(s))
+    norms = script["norms_in"](torch, model, "model")
+    record: dict[str, Any] = {}
+    out = script["tune_int4"](
+        torch, np, core, model, _rows(), weights, norms, settings, "litert", record, resume
+    )
+    script["Mode"].student = False
+    return out
+
+
+@pytest.mark.parametrize(
+    "killed_after", [2, 8, 10], ids=["mid-phase", "at-the-phase-end", "past-the-best-step"]
+)
+def test_a_tuning_resumed_from_its_last_check_ends_as_an_uninterrupted_one(
+    script, tmp_path, monkeypatch, killed_after
+):
+    settings = {
+        **int4_tune.TUNING,
+        "device_in_use": "cpu",
+        # Two phases, the second from the best step of the first: a resume at the first one's
+        # end starts the second as an uninterrupted run does.
+        "phases": [[8, 0.02], [4, 3.0]],
+        "check_every": 1,
+        # One row a step of three: what is left of a draw of the order is carried past a check.
+        "batch": 1,
+        "min_gain": 0.0,
+    }
+    want_scales, want_norms, want_biases, want = _tuning(script, "qwen2", settings)
+
+    resume = {"path": str(tmp_path / "tune_state.pt"), "key": "k" * 64}
+    save_state = script["save_state"]
+    saves: list[int] = []
+
+    def save_then_die(torch_, path, state):
+        save_state(torch_, path, state)
+        saves.append(state["done"] + state["i"])
+        if len(saves) == killed_after:
+            raise _Killed
+
+    monkeypatch.setitem(script, "save_state", save_then_die)
+    with pytest.raises(_Killed):
+        _tuning(script, "qwen2", settings, resume)
+    script["Mode"].student = False
+    monkeypatch.setitem(script, "save_state", save_state)
+
+    scales, norms, biases, got = _tuning(script, "qwen2", settings, resume)
+
+    assert got["resumed_from_step"] == killed_after and "resumed_from_step" not in want
+    assert got["best_step"] == want["best_step"] and got["steps"] == want["steps"]
+    assert [c[:2] for c in got["checks"]] == [c[:2] for c in want["checks"]]
+    assert got["kl_after"] == want["kl_after"]
+    for name, (q, s) in want_scales.items():
+        np.testing.assert_array_equal(scales[name][0], q)
+        np.testing.assert_array_equal(scales[name][1], s)
+    assert set(norms) == set(want_norms) and set(biases) == set(want_biases)
+    for name, value in {**want_norms, **want_biases}.items():
+        np.testing.assert_array_equal({**norms, **biases}[name], value)
+
+
+def test_a_state_saved_for_another_tuning_is_refused(script, tmp_path):
+    settings = {
+        **int4_tune.TUNING,
+        "device_in_use": "cpu",
+        "phases": [[2, 0.02]],
+        "check_every": 1,
+        "batch": 2,
+        "min_gain": 0.0,
+    }
+    path = str(tmp_path / "tune_state.pt")
+    _tuning(script, "qwen2", settings, {"path": path, "key": "a" * 64})
+    with pytest.raises(ValueError, match="saved for another tuning"):
+        _tuning(script, "qwen2", settings, {"path": path, "key": "b" * 64})
+
+
 def test_a_tuning_that_gains_nothing_keeps_its_record(script):
     core = script["core"]
     model = _model("qwen2")
@@ -287,8 +372,9 @@ def test_a_tuning_that_gains_nothing_keeps_its_record(script):
 # -- GPTQ's script on the ONNX grid ----------------------------------------------------------------
 
 
-def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=()):
-    """GPTQ's own script on `_model("qwen2")` and 32 rows: the model, the rows, GPTQ's report."""
+def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=(), model=None):
+    """GPTQ's own script on `model` (`_model("qwen2")` when not given) and 32 rows: the model,
+    the rows, GPTQ's report."""
     import importlib.util
     import json
 
@@ -300,7 +386,7 @@ def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=()):
     )
 
     model_dir = tmp_path / "model"
-    _model("qwen2").save_pretrained(model_dir)
+    (model if model is not None else _model("qwen2")).save_pretrained(model_dir)
     words = {f"w{i}": i for i in range(96)}
     raw = Tokenizer(models.WordLevel(words, unk_token="w0"))
     raw.pre_tokenizer = pre_tokenizers.Whitespace()
@@ -365,11 +451,53 @@ def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_p
         tmp_path, monkeypatch, int4_gptq.ONNX_GRID, dense=("self_attn.k_proj",)
     )
     assert report["dense"] == ["model.layers.0.self_attn.k_proj", "model.layers.1.self_attn.k_proj"]
+    # The endings themselves, for the tuning to leave a norm among them untuned.
+    assert report["dense_endings"] == ["self_attn.k_proj"]
     codes = load_file(str(work / "checkpoint" / int4_gptq.CODES_NAME))
     on_grid = {k.rsplit(".", 1)[0] for k in codes}
     assert not any(n.endswith("k_proj") for n in on_grid)
     assert any(n.endswith("q_proj") for n in on_grid) and any(n.endswith("v_proj") for n in on_grid)
     assert set(report["grid_keys"]) == on_grid
+
+
+def _gemma4_text() -> Any:
+    """A small random Gemma 4 text model with per-layer inputs: its language model holds a
+    fully connected weight outside every decoder layer, `per_layer_model_projection`."""
+    torch.manual_seed(0)
+    config = transformers.Gemma4TextConfig(
+        vocab_size=96,
+        vocab_size_per_layer_input=96,
+        hidden_size=64,
+        hidden_size_per_layer_input=32,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        layer_types=["sliding_attention", "full_attention"],
+        num_kv_shared_layers=0,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        global_head_dim=32,
+        max_position_embeddings=64,
+        sliding_window=16,
+    )
+    return transformers.Gemma4ForCausalLM(config).eval()
+
+
+def test_gptq_on_the_onnx_grid_leaves_a_weight_outside_the_decoder_layers_to_the_exporter(
+    tmp_path, monkeypatch
+):
+    """Gemma 4's `per_layer_model_projection` is the language model's and no decoder layer's:
+    GPTQ leaves it to the exporter, and the report names it beside the count of the encoders'
+    weights, which stays a count (extended as a list, it ended the step with a TypeError)."""
+    load_file = pytest.importorskip("safetensors.numpy").load_file
+    _, _, work, _, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.ONNX_GRID, model=_gemma4_text()
+    )
+    assert report["left_to_the_exporter"] == ["model.per_layer_model_projection"]
+    assert report["linears_outside_it"] == 0
+    codes = load_file(str(work / "checkpoint" / int4_gptq.CODES_NAME))
+    assert not any(k.startswith("model.per_layer_model_projection.") for k in codes)
+    assert any(".per_layer_projection." in k for k in codes)
 
 
 # -- the whole tuning step, on GPTQ's checkpoint -----------------------------------------------

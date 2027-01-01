@@ -16,8 +16,12 @@ In reading order:
   and bge-small-en-v1.5 exported from its checkpoint as a `.litertlm` or an ONNX graph;
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
+- a speech-to-text model: a Whisper as one `.litertlm` per precision, holding a two-signature
+  LiteRT graph, as that graph alone, a bare `.tflite` per precision, or as one
+  onnxruntime-genai folder per provider and precision;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
-  one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe.
+  one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe;
+  π0.5 as four LiteRT graphs, or four ONNX graphs, per recipe.
 
 ## A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
 
@@ -75,10 +79,29 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   invalid replies while the engine reported success. A bundle that could not be repacked
   is named in the limitations
   ([Limits on the numbers](limitations.md#limits-on-the-numbers));
-- for a checkpoint tuned on pictures (Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M,
-  InternVL3-1B), its vision encoder, and for a Gemma 4 E2B tuned on audio clips, its audio
-  encoder; a SmolVLM2 or InternVL3 bundle is typed `fast_vlm`, through litetune's own
-  litert-torch extension ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
+- for a checkpoint tuned on pictures (Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and
+  E4B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B), its vision encoder, and for a Gemma 4 or
+  Bolt checkpoint whose `config.json` has an `audio_config`, its audio encoder too, whichever of
+  the two it was tuned on; a SmolVLM2 or InternVL3 bundle is typed `fast_vlm`, through litetune's own
+  litert-torch extension ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips));
+- for every SmolVLM2-500M checkpoint, text-only ones too, a cache of 8192 tokens
+  (`--cache_length=8192`) where litetune's export otherwise gives 4096, read back from the bundle's
+  metadata (`max_num_tokens`) and from every signature's KV cache in its graph, and refused when
+  either differs; a `--cache_length`, `--cache_lengths` or
+  `--llm_metadata_max_num_tokens_override` of the caller's own is refused before the export,
+  since the graphs are built for `--cache_lengths` where it is set and the metadata says
+  `--cache_length` or the override. The checkpoint takes video, an
+  application can send a bundle anything its checkpoint takes, and its own recipe gives up to
+  64 frames of 64 soft tokens and three markers each, 4,288 tokens before any text; 8192 is
+  its `text_config.max_position_embeddings`. The KV cache doubles with it: 2 × 32 layers × 5
+  key-value heads × 64 dimensions is 20,480 values a token (`config.json`), 167,772,160 at 8192
+  tokens against 83,886,080 at 4096; how many bytes a value takes is the bundle's own KV type,
+  which litetune does not read. An application that runs such a bundle on a GPU that is not
+  Apple's must pass `max_num_tokens` (8192) itself: without it LiteRT-LM 0.21.0 takes a
+  bundle's `max_num_tokens` there only up to 4096, and above that sizes the session from the
+  prompt the engine was created with, 4096 for none (`runtime/engine/engine_settings.cc:477-495`
+  at v0.21.0). `verify` passes it for rows with a video
+  ([Video](models.md#video)).
 
 **What travels beside it.** A bundle is model, contract and report, and for a
 tool-calling model its declarations, because none of them can be recovered from
@@ -95,6 +118,15 @@ was inconclusive ([Decisions](tasks.md#decisions-a-model-that-chooses-among-opti
 For a structured-output model the contract carries the schema, its digest and
 what `verify` measured with the reply constrained to it
 ([Structured output](tasks.md#structured-output-json-by-a-schema)).
+For a model trained on rows with a video, given its `--train-metrics`, the contract's `video`
+says how to send it one: the recipe and the checkpoint revision it is of, the sampling, the most
+frames and where the question goes, the text the recipe writes around the frames, each frame
+as an image part (the bundle's `fast_vlm` processor has no video type), and for a `.litertlm`
+its tokens and the `max_num_tokens` an application must pass at least, read
+from the file's own LlmMetadata; for an ONNX folder, the most pictures its `convert.json` records
+`vision.onnx` taking in one run. A record of another recipe than the checkpoint's video spec is
+refused, and so is a `.litertlm` not built for 8192 tokens and a folder not recorded taking 64
+pictures in one run ([Video](models.md#video)).
 
 **What `verify` checks.** It runs the file on LiteRT-LM, on this machine's CPU or,
 with `--backend gpu`, its GPU, against the float model on the held-out rows. In
@@ -172,14 +204,17 @@ size do not change. How:
   on its own and closed with the turn's terminator. An LFM2.5-VL-450M, SmolVLM2-500M or
   InternVL3-1B row with a picture is rendered with its picture, as `tune` trained on it, and
   the language model is calibrated on that input, the picture spliced in by the
-  checkpoint's own vision tower; Gemma 4 E2B's rows calibrate on their text. Without either -- a checkpoint
+  checkpoint's own vision tower; so is a Gemma 4 or Nemotron 3.5 Bolt row with a picture, and
+  one with an audio clip with its clip, by the checkpoint's own audio tower, and a SmolVLM2-500M
+  row with a video with its frames, read with the recipe `tune` trained with. Without either -- a checkpoint
   `tune` did not write, a split not on this machine -- or with fewer than 16 usable
   rows, the model writes up to 256 rows itself, as a LoRA base does (below), and
   `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
-  Not for an LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on pictures,
-  whose rows the model would write as text: with no rows with their pictures its int4
-  recipes export nothing (GPTQ did not finish), and with fewer than 16 its int4 is rounded
-  to nearest and `int4-tuned` is not made.
+  Not for a Gemma 4, Bolt, LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on
+  pictures or audio clips, whose rows the model would write as text: with no rows with their
+  pictures or clips its int4 recipes export nothing (GPTQ did not finish), and with fewer than
+  16 its int4 is rounded to nearest (for LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B,
+  `int4-tuned` is then not made).
 - **GPTQ.** In torch, inside the export environment, layer by layer: each layer's
   input statistics are taken with the layers before it already quantised, and within a
   layer each group of weights that read one input (q, k and v; gate and up) with the
@@ -301,9 +336,13 @@ toward the float model's answers:
   language model gets the row's embeddings with the picture spliced in by the float model's own
   vision tower and projector, for teacher and student alike, and the KL is taken from the
   picture's last soft token on. The schedule is 160 steps at 2e-4, then 240 at
-  1e-4, batch 8. The step kept is the one whose held-back KL is least. The student computes as
+  1e-4, batch 8. The step kept is the one whose held-back KL is least, and the 10% below and
+  the KL the record reports are measured on those same rows: they are the kept step's own, not
+  a measurement on rows the choice did not see. The student computes as
   LiteRT-LM's CPU does: its inputs dynamic int8 a row, as XNNPACK makes them, its scales in the
-  format the bundle stores. A norm that takes more than its input (Qwen 3.5's gated norm) is
+  format the bundle stores. The token table, and on ONNX the output projection, which the
+  builder stores in 8 bits, are computed in float, so the KL leaves their rounding out; the
+  record names them (`student_in_float`). A norm that takes more than its input (Qwen 3.5's gated norm) is
   left as it is, and the record lists it.
 - **Kept only if it helps.** If the held-back KL does not fall by at least 10%, nothing is
   exported for the recipe, and the report says why: `int4` is that file already. The recipe's
@@ -328,6 +367,24 @@ and after, and what was trained, whether or not the tuning was kept. The measure
 [MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models), and those of checkpoints
 tuned on pictures under
 [Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
+
+A `convert litertlm` or `convert onnx` with `int4` or `int4-tuned` that is stopped part way
+(a machine that goes away) and run again with the same command and the same `--output-dir`
+does not redo what it finished. GPTQ's result is reused where the earlier attempt finished it
+for the same inputs: the checkpoint's files, the calibration rows and the pictures or clips
+they name, the step's settings, litetune's version and the environment it runs in. A changed
+input runs GPTQ again. The tuning saves its state at each check
+of the held-back rows and continues from the last one, to the result an uninterrupted run
+gives. Both are kept under `_litetune-int4-gptq/resume/` in the output directory. The check's
+text says when either was used, and so does the record: `exports[].int4.resume` for GPTQ under
+`convert litertlm`, and the tuning's `resumed_from_step`.
+A convert whose `int4` and `int4-tuned` recipes all pass (or whose tuning ran and gained too
+little) removes the checkpoints and the state kept there, its own and any an earlier run left for
+other inputs; any other ending, whatever stopped it, and a convert with neither recipe, leaves
+them for the rerun, and removing
+`_litetune-int4-gptq/resume/` frees that space.
+GPTQ itself is not resumed part way through its layers. One output directory serves one
+convert at a time.
 
 With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
 A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
@@ -440,10 +497,30 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
   flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
   that already exists is not written over.
+- **A `webgpu-fp16` or `webgpu-int8` folder adds up in float32.** Its `genai_config.json`
+  sets the WebGPU provider's `enableMatmulFp32Accumulation` to `"1"` in every session, which
+  the builder does not write. Without it, MatMul, Gemm and MatMulNBits add up float16 inputs in
+  float16. Measured on an Apple Silicon Mac's GPU against the float32 model on 1,000 rows,
+  on Qwen2.5-0.5B-Instruct, LFM2.5-350M, LFM2.5-230M, LFM2-700M and Gemma 3 270M: with it,
+  fp16 and int8 folders answered differently from the float model on fewer rows on all five
+  (Qwen2.5-0.5B-Instruct's fp16, 17 rows without it and 2 with it). An fp32 folder adds up in
+  float32 already, and an int4 folder is left without it: with it, int4 folders answered
+  differently from the float model on 177, 55, 147, 46 and 283 rows where they had on 175, 58,
+  158, 49 and 284, a change small against how far int4 is from the float model, with no
+  interval measured. On Qwen2.5-0.5B-Instruct the key cost prefill 3,694 → 3,452 tokens/s at
+  int4 and 4,348 → 3,875 at fp16 (−10.9 %); int8's speed was not measured.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
   (`onnx-export`: torch 2.16.0, transformers 5.27.1, onnxruntime 1.32.0); Python 3.12–3.14.
   For SmolVLM2-500M and InternVL3-1B, which the builder has no model for, it builds the
-  decoder and litetune writes the rest in its own layout (*Families*, below).
+  decoder and litetune writes the rest in its own layout (*Families*, below). Gemma 4 and
+  Nemotron 3.5 Bolt are built by Microsoft's mobius exporter (v0.2.0, commit `fe7043a1`) in an
+  environment of its own (`onnx-mobius`: torch 2.15.0, transformers 5.27.1, onnxruntime 1.32.0),
+  into the folder onnxruntime-genai loads as `gemma4`: `decoder/`, `embedding/`,
+  `vision_encoder/` and, for a checkpoint whose `config.json` has an `audio_config`,
+  `audio_encoder/`, with the processors the runtime reads a picture and a clip with. Its
+  `int8` and `int4` quantize the decoder layers after the float export (onnxruntime's
+  MatMulNBitsQuantizer, blocks of 32), with the output projection and the token and
+  per-layer embedding tables at 8 bits; the vision and audio towers stay float.
   Building needs no GPU.
 - **One folder per provider.** The builder names the execution provider in `genai_config.json`,
   which opens the session there, and builds a different graph for each. Two cross-provider runs
@@ -479,20 +556,32 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   and Qwen3-1.7B, Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, -350M,
   -1.2B-Instruct, -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, LFM2-700M, -2.6B and
   -2.6B-Exp, Qwen3.5-0.8B, -2B and -4B, MiniCPM5-1B, Granite 4.1 3B, LFM2.5-VL-450M,
-  SmolVLM2-500M and InternVL3-1B, from a local directory, each checked against its own
-  `config.json`. An LFM2.5-VL-450M folder also holds the vision and embedding
+  SmolVLM2-500M and InternVL3-1B, Gemma 4 E2B, E4B and 31B and Nemotron 3.5 Bolt E2B and E4B
+  (text, pictures and, where the checkpoint takes them, audio clips), from a local directory,
+  each checked against its own `config.json`. An LFM2.5-VL-450M folder also holds the vision and embedding
   models and a processor that resizes every picture to 512 x 512, as `tune` trained on it
   ([the note](notes/vlm-pictures.md#onnx)). A SmolVLM2-500M folder holds the same, built in
   litetune's own layout and typed `lfm2_vl`, since the builder has no SmolVLM2 model
   ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)), and an InternVL3-1B
-  folder likewise, with a processor at 448 x 448. Refused with the reason: a checkpoint trained
+  folder likewise, with a processor at 448 x 448. A SmolVLM2-500M folder's `vision.onnx` is
+  exported for up to 64 pictures in one run, where InternVL3-1B's takes 16, since
+  onnxruntime-genai runs every picture of a prompt through it at once and a video of the
+  checkpoint's recipe gives up to 64 frames. Its attention is onnxruntime's
+  `com.microsoft.MultiHeadAttention`, one node a layer, which the WebGPU plugin runs on the GPU
+  and onnxruntime 1.32.0's CPU provider in fp32, as a CPU folder's is, in blocks, without a
+  score matrix for each picture, where the CPU reports the size of its L2 cache and
+  `ORT_DISABLE_FLASH_ATTENTION` is not set (`multihead_attention.cc:206-221`); otherwise it
+  holds one, pictures × 12 heads × 1024 × 1024 in fp32 for SmolVLM2, for each layer as it runs
+  (`attention_cpu_base.h:144-145`). A graph whose
+  attention came out as Softmax is refused, since it holds every layer's scores for all the
+  pictures of a run. `convert onnx` checks two different pictures in one batch against each
+  alone, runs it once on 64, and records the rows and the script's peak memory in its report
+  ([Video](models.md#video)); InternVL3-1B's parts run the batch check too. Refused with the reason: a checkpoint trained
   with tool declarations of a model litetune records no tool path for ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime) lists those it does),
-  Qwen3-8B and Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 and Nemotron 3.5 Bolt
-  (whose `config.json` declares Gemma 4's `model_type`), EmbeddingGemma 2 (a bge-small-en-v1.5
-  fine-tune is exported as an embedding graph instead, [below](#an-embedding-model-exported-bge-small-en-v15)),
-  decision checkpoints, LoRA adapters and a checkpoint trained on pre-rendered prompts. Gemma 4's
-  reason was observed on 2026-12-06
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
+  Qwen3-8B and Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 26B-A4B and 12B
+  (not built through mobius here), EmbeddingGemma 2 (a bge-small-en-v1.5 fine-tune is exported as
+  an embedding graph instead, [below](#an-embedding-model-exported-bge-small-en-v15)), decision
+  checkpoints, LoRA adapters and a checkpoint trained on pre-rendered prompts.
   `convert litertlm`'s own flags are not `convert onnx`'s: its parser rejects them.
 - **MiniCPM5's tokenizer.** onnxruntime-extensions matches a pre-tokenizer pattern's
   alternatives against the ones it knows and hands the rest to `std::regex`, which has no
@@ -697,7 +786,7 @@ On banking77 the files are 135,987,200, 70,200,461, 40,419,328 and 21,807,104 by
 
 Instead of one `.litertlm` per task, a task can ship as a small LoRA file — a
 `.lora.tflite`, the adapter `tune --delivery adapter` trained, written by
-`convert litertlm --for-base` — that LiteRT-LM 0.20.0 attaches per session to one
+`convert litertlm --for-base` — that LiteRT-LM 0.20.0 and 0.21.0 attach per session to one
 shared base: a decision, text in and
 text out, structured output, FunctionGemma's tool calls through the runtime, and on Gemma 4 E2B rows
 with a picture or an audio clip. On Gemma 3 270M
@@ -890,7 +979,8 @@ the same form.
   BA to a quantised W. On Gemma 3 270M, over four int8 comparisons, the
   adapter's accuracy was within 2 points of the merged model's; the largest gap
   on any family was Gemma 4 E2B's on banking77, 3.0 points on 100 rows.
-- **Runtime.** The LoRA works in Google's prebuilt builds, the 0.20.0 PyPI wheel and
+- **Runtime.** The LoRA works in Google's prebuilt builds, the 0.20.0 and 0.21.0 PyPI wheels
+  ([the 0.21.0 probe](../MEASUREMENTS.md#on-litert-lm-0210)) and
   the C API library in LiteRT-LM's v0.20.1 release, and in litertlm_dart
   0.20.1, whose native libraries carry a backport that loads a text LoRA
   (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). The release's
@@ -955,7 +1045,9 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
   is refused, as is any other family — Gemma 4 and Qwen 3.5 with the defect that stops
   them, FunctionGemma because tool prompts have not been measured on this toolchain, and so
   is a checkpoint of any family that `tune` trained with tool declarations: a tool-calling
-  bundle has not been measured on this path, and its calibration would not render them.
+  bundle has not been measured on this path, and its calibration would not render them. A
+  language model whose checkpoint takes pictures or audio as well as text is refused too:
+  every bundle this path has compiled is of a text model, with no vision or audio tower.
   **Generation only:** a decision checkpoint is refused —
   option scoring rewinds the session to the prompt once per option, and LiteRT-LM's NPU
   executor rolls back one token only.
@@ -1026,7 +1118,9 @@ API from the same `native-v0.21.0` archive; the float reference runs here, as it
 
 - **Every prompt, twice on the phone:** first rendered through the bundle's template and
   tokenized as prefill tokenizes it, for the rendering check, which compares those ids and
-  the prefill count the runtime reports with the reference's on every prompt; then sent on
+  the prefill count the runtime reports with the reference's on every prompt (every prefill turn
+  of the prompt's conversation, but for a reply with channel content the last: the runtime
+  prefills that reply again without its thought, as Qwen3-0.6B's did on every row); then sent on
   a conversation of its own with `top_k` 1 and the decoding cap. With declarations the tool
   path runs constrained decoding off, and on where the runtime applies a grammar, as on the CPU.
 - **Proof it ran on the NPU:** the runner's logcat must show `prefill_128`, `decode` and
@@ -1035,8 +1129,8 @@ API from the same `native-v0.21.0` archive; the float reference runs here, as it
 - **Per row:** the manifest records milliseconds per prompt on the phone, from creating
   its conversation to closing it.
 - **Refused before the phone is used:** a decision checkpoint (option scoring rewinds to
-  the prompt, and the NPU executor rolls back one token only), rows with pictures,
-  pre-rendered prompts and `--lora-file`. Rows that give a schema run unconstrained and
+  the prompt, and the NPU executor rolls back one token only), rows with pictures, audio
+  clips or videos (the NPU file has no vision or audio encoder), pre-rendered prompts and `--lora-file`. Rows that give a schema run unconstrained and
   are scored `json-schema`, the constrained run recorded as not applicable; none has been
   measured on an NPU. A prompt longer than the bundle's longest
   calibration prompt is a limitation of the run.
@@ -1230,8 +1324,12 @@ litetune convert litertlm --model policy --output-dir conv --npu QCS8275
   the policy's pre- and post-processor files; and `convert.json`, which names the SoC, the
   compiler's versions and what was changed for float16. QCS8275 is the chip of the Arduino
   VENTUNO Q.
-- **Runs on** Linux x86-64 with `libc++1` and `libatomic1`. The first run builds the `npu-vla`
-  environment, which downloads Qualcomm's QAIRT.
+- **Runs on** Linux x86-64 with `libc++1` and `libatomic1`, and on a Mac where Docker runs: the
+  graph is exported and rewritten on the Mac and compiled in a Linux x86-64 container (emulated on
+  Apple silicon), which `convert.json` records with any workaround the emulator needed. On Apple
+  silicon that container's image is built with docker's buildx plugin (Homebrew:
+  `brew install docker-buildx`). The first run builds the `npu-vla` environment, which downloads
+  Qualcomm's QAIRT.
 - **How:** the policy is exported in float32, and three things in that graph that float16 on
   this NPU cannot hold or compile are rewritten: a norm whose squares pass 16384 on seeded random
   inputs is computed on the input scaled by a power of two, the attention mask's fill becomes
@@ -1239,9 +1337,7 @@ litetune convert litertlm --model policy --output-dir conv --npu QCS8275
   give the float32 graph's actions within 0.001 on the CPU and compute nothing past half of
   float16's range there, and the compile must put all of it on
   the NPU, or nothing is published.
-- **Takes** SmolVLA only, in float16 only: a GR00T N1.7 policy, another `--recipe` and
-  `--calibration-data` are refused. `verify` does not run the file; measure the policy's `fp16`
-  folder on the CPU.
+- **Takes** SmolVLA, in float16. Measure the policy's `fp16` folder on the CPU.
 - **On the board:** `pip install ai-edge-litert==2.4.1`, and from QAIRT 2.52
   `libQnnSystem.so`, `libQnnHtp.so` and `libQnnHtpV75Stub.so` (`lib/aarch64-oe-linux-gcc11.2`) and
   `libQnnHtpV75Skel.so` (`lib/hexagon-v75/unsigned`) in one directory `lib`, on
@@ -1335,6 +1431,136 @@ audio turn and its text answers did not change; a turn carrying both was
 answered for the image alone, as Google's own bundles answer it through the same
 runtime ([MEASUREMENTS.md](../MEASUREMENTS.md#towers-grafted-into-an-sm8850-npu-bundle)).
 
+## A Whisper: `convert litertlm`, `convert tflite` and `convert onnx`
+
+A Whisper ([Speech to text](tasks.md#speech-to-text-a-whisper)) converts with all three
+subcommands; `--model` being a Whisper (a folder `tune` wrote, a Whisper checkpoint folder, or
+`openai/whisper-tiny`, `-base` or `-small`) is what selects this path.
+
+```bash
+litetune convert litertlm --model tuned --output-dir conv     # fp32, fp16, int8, int4
+litetune convert tflite --model tuned --output-dir bare       # the same four, bare .tflite
+litetune convert onnx --model tuned --output-dir onnx         # cpu, cuda, webgpu × the same four
+```
+
+**LiteRT.** Each precision becomes `conv/<precision>/`: `model.litertlm` beside the checkpoint's
+tokenizer and processor files, the folder
+[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) is given. The
+container holds three sections: the graph (`TFLiteModel`, type `tf_lite_encoder_decoder`, its
+weights in it) and its speech-to-text metadata (`asr_model_type` Whisper and
+`decode_stop_token_id`, the tokenizer's `<|endoftext|>`), the two the app's Whisper container
+check reads, and the checkpoint's `tokenizer.json`. The language is the app's to choose and is not written in the
+file. `convert` reads each container back and requires exactly what it wrote, within what the app
+accepts: the `LITERTLM` preamble at version 1, those sections and fields and no others, every
+section inside the file, a graph with no NPU stamp that is the graph it exported byte for byte,
+and the tokenizer to be the checkpoint's
+(`stt litertlm container <precision>` in `convert.json`); `verify` copies the graph out of the
+container, as the app does, and runs it.
+
+**A bare `.tflite`.** `convert tflite` runs the same export and writes each precision as
+`bare/<precision>/model.tflite` beside the same tokenizer and processor files: the graph
+`convert litertlm` packs into its container, made by the same export from the same trained int4
+weights, for an app that loads a `.tflite` with LiteRT's CompiledModel. `convert` reads each file
+back and requires it to be the file the export wrote byte for byte, as it requires of the
+container's graph section, with no NPU stamp (`stt tflite graph <precision>` in `convert.json`,
+whose `format` is `tflite`); `verify --model bare/<precision>` (or its `model.tflite`) runs it as it is, with
+the same checks and the same report, which names the format. Everything below holds for both
+LiteRT formats.
+
+The graph has the layout of Google's
+`litert-community/whisper-*` files, which the app's Whisper profile runs: one stateless graph
+with two signatures,
+`encode(args_0 f32[1, 80, 3000]) -> output_0 f32[1, 1500, d]` and
+`decode(args_0 f32[1, 1500, d], args_1 i32[1, 128], args_2 f32[1, 1, 128, 128]) -> output_0 f32[1, 128, vocab]`,
+the decoder taking the caller's additive mask. Before export the encoder and decoder are checked
+against transformers; after it each file's prompt logits are compared with the float graph's,
+and only the fp32 file fails `convert` when they differ (the other files record the difference). What
+each precision stores (`convert.json` names it under `storage`):
+
+| Precision | Weights | Why |
+|---|---|---|
+| `fp32` | float32 | the export as it is |
+| `fp16` | fp16 weights, float32 embedding table; int8 where a float32 one makes the file larger than the fp32 file | LiteRT's Metal GPU delegate does not accept a float16 embedding table |
+| `int8` | int8 weights, activations quantized at run time (`dynamic_wi8_afp32`) | the weight-only int8 file is refused by the Metal GPU delegate |
+| `int4` | the fully connected weights int4 in blocks of 32; the embedding table int8 with one scale per row, one tensor with the output projection; the convolutions, position tables, norms and biases float32 | trained on its grid (QAT), then tuned, checked value for value in the file; one int8 copy of the table serves the lookup and the projection |
+
+int4 is trained on its grid (quantization-aware training) on the training clips of the split
+`tune` recorded, or `--calibration-data`: 96 clips choose the step, whole sentence groups, so
+no sentence read in them is trained on, and up to 3,000 of the rest train. Every fully
+connected weight, the encoder's and the decoder's, the output projection, which is the embedding
+table, among them, and their biases train as float weights seen through the grid the file holds
+them on (int4 in blocks of 32, each block's scale its largest value over 7 as the file stores
+it; int8 with one scale per row, its largest value over 127, for the output projection) and with
+each of their inputs rounded to int8 as the runtime's dynamic kernels round it, toward the float model's
+next-token distributions (KL, plus 0.2 times the transcript's cross-entropy), Adam at 1e-5 for the
+decoder and three times that for the encoder, 8 clips a step. The encoder's int4 weights start
+from GPTQ's integers on the inputs the float encoder gives them on 128 training clips, the rest
+from the nearest ones. The float model's encoder states are computed once per clip; the trained
+encoder runs on every step. Every 100 steps the KL on the 96 clips is measured, and once more
+after the last step; the weights kept are those of the lowest, the untrained ones included, and
+training stops after five measurements without a lower one, after 2000 steps, or after 14 passes
+over the clips. Each
+LayerNorm's scale and shift is moved into the weights it feeds first, so the converter cannot
+take the trained weights off the grid. Then the tuning trains one gain on every block's or
+output projection row's scale and those layers' biases, on up to 768 of the training clips: its
+steps run on the float32 products of scale and gain, and each check measures the KL on the same
+96 with the scales stored as the file stores them, moving one integer of a block to ±1 where that
+rounding leaves the block one the file would not give back exactly. It is kept only where it
+brings that KL at least 10% nearer. The KL `convert.json` records for the weights kept is that
+of the grid the LiteRT file holds; an ONNX folder whose output projection keeps its row scales at
+float16 rounds them once more, and its int4 check says how far that moves the projection. Both run on a
+CUDA GPU or the Mac's GPU when there is one, on the CPU otherwise, as `tune` chooses:
+`LITETUNE_DEVICE=cpu` puts them on the CPU, and on a Mac they run with `tune`'s MPS memory
+limits ([Which device each stage uses](reference.md#which-device-each-stage-uses)). `convert.json` records them
+under `int4.qat` and `int4.tuning`, and the int4 check names each one's KL and carries a caveat
+with the reason for one that left the weights as they were (too few clips, no lower KL, too
+small a gain). Without calibration clips the weights are rounded to nearest on the same grid, and
+the check says so. A local checkpoint is trained once for every format: the trained integers,
+scales and biases go to `stt-int4/` under `LITETUNE_CACHE_DIR`, keyed by the checkpoint, the
+clips and the settings, and a later `convert litertlm`, `convert tflite` or `convert onnx` of it
+with the same key reads them, trains nothing, and its int4 check says so
+([Where litetune keeps things](reference.md#where-litetune-keeps-things) names both folders a key keeps). The export runs in
+the `export` environment (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0,
+ai-edge-litert 2.4.1). It reads `--recipe`, `--output-dir`, `--calibration-data`, `--timeout-s`
+and `--no-provision`; every other `convert litertlm` or `convert tflite` flag is refused by name.
+
+**ONNX.** Each provider and precision becomes `onnx/<provider>-<precision>/`, onnxruntime-genai
+0.20.0's own Whisper build: `encoder.onnx`, a decoder with its key-value cache,
+`genai_config.json`, the audio front end's `audio_processor_config.json` and the tokenizer. An
+app hands the folder to `og.Model`, gives the runtime's processor the clip and the prompt, and
+decodes with the app's policy. The builder writes the token table twice, for the embedding
+lookup and for the output projection (`lm_head`); `convert` checks that the two are one matrix,
+makes the lookup read the projection's weight (a float `MatMul`'s through a `Gather`, a quantized
+one's blocks through a `GatherBlockQuantized` at the projection's bits) and removes the table.
+An int4 folder holds every fully connected weight of its encoder and decoder at int4, over the
+builder's own int4 build (`k_quant`, which puts every `MatMul` at 4 bits, the output projection
+included): as 4-bit `MatMulNBits` in blocks of 32, and the encoder's packed query, key and value
+weight, which the builder writes at float, as an INT4 `DequantizeLinear` in blocks of 32 along
+its input axis. The output projection, which is the embedding table, is an 8-bit `MatMulNBits`
+with one block and one scale per row, and the lookup reads those bytes, so the table is one int8
+tensor. The two convolutions, the position tables, the norms and the biases stay float. With a split recorded
+by `tune`, these are the weights QAT and the tuning made (above), the LiteRT int4 file's when
+a LiteRT convert ran first on the same checkpoint and clips, with their biases, and the LayerNorms
+moved into them are set to identity; the int4 check reads every written weight back from the
+saved graph and requires it to be what was written. A graph whose scales are float16 stores the
+output projection's row scales rounded to float16, so there it differs from the trained int8 grid
+the LiteRT file holds; `convert.json` records by how much (`head_storage_max_abs`), and the
+check's caveat names it. Without a split, the `MatMulNBits` are the
+builder's own rounding, the attention weights are rounded to nearest, each block's scale its
+largest value over 7, and the output projection is the embedding table rounded to nearest on its
+int8 grid, each row's scale its largest value over 127; the record says so. `convert.json`
+records each folder's rewrite under `graphs`, what every weight of an int4 folder's saved
+graphs is under `int4_weights`, and the tuning under `int4`; a folder whose record shows a
+weight held otherwise than this is not kept. In every int8 folder the encoder's packed attention weight
+is stored int8 in blocks of 32 behind a `DequantizeLinear` (`encoder_attention`); in a CPU int8
+or int4 folder, which the builder computes at float32, every other float tensor of at least
+1,024 values that no quantized op reads is stored at float16 behind a `Cast` back to float32
+(`float16_storage`). Every CPU
+folder decodes one training clip in onnxruntime-genai during `convert` (one second of silence
+when `tune` recorded no split), and the fp32 one must
+give the checkpoint's own tokens; a CUDA or WebGPU folder is run by `verify` where that provider
+is.
+
 ## A VLA policy: `convert litertlm` and `convert onnx`
 
 A SmolVLA policy ([Robot actions](tasks.md#robot-actions-a-vla-policy)) converts with the same
@@ -1376,7 +1602,7 @@ The precision names stand for the VLA path's own recipes, each one file for ever
 | `fp32` | `none` | no quantization | CPU; Metal GPU, fully |
 | `fp16` | `weight_only_wf16_fc_afp32` | float16 weights for the fully connected ops; the embedding table stays float32, which the Metal GPU delegate needs | CPU; Metal GPU, fully |
 | `int8` | `dynamic_wi8_flat16_afp32` | dynamic int8, except float16 for the weights of the fully connected ops that take a 3-D input to a 2-D output, which the Metal GPU delegate refuses as dynamic int8 | CPU; Metal GPU, fully |
-| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded. In a SmolVLA policy the block-32 integers are computed by GPTQ and, where there is a GPU, their scales are tuned; without one the vision encoder, the first eight text layers and three projections of the action path are int8 channelwise too ([below](#int4-by-gptq-for-a-vla-policy)) | CPU; Metal GPU, fully, with constant tensor sharing. In LIBERO it costs `lerobot/smolvla_libero` nothing that resolves ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)) |
+| `int4` | `dynamic_wi4b32_fc4_emb8_afp32` | every fully connected weight int4: in blocks of 32 where 32 divides its input dimension and it is wider than one block, otherwise with one scale per output channel (SmolVLA's 720-wide action expert, and a weight whose input is a single block of 32, which the Metal GPU delegate refuses in blocks); embeddings int8 per channel; convolutions, position tables, norms and biases float32. Both lists are read off the float graph and recorded, and the dtype audit fails a file holding an int8 or float linear weight, or an embedding table without one scale a row. In a SmolVLA policy every linear weight's integers are computed by GPTQ, the channelwise ones on one bf16 scale a row, and, where there is a GPU, their scales are tuned ([below](#int4-by-gptq-for-a-vla-policy)) | CPU; Metal GPU, fully, with constant tensor sharing. In LIBERO, the earlier int4 that kept the action expert at int8 cost `lerobot/smolvla_libero` nothing that resolves ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)) |
 
 A recipe name the LLM path takes (`dynamic_wi8_afp32`, say) is taken here too. `verify --model
 <output-dir>/<recipe>` runs the file on `--backend cpu`, `gpu` or `npu` through CompiledModel, with
@@ -1399,11 +1625,11 @@ part between them — the prompt template, the pad and image token ids, where th
 sit, the position rows past the prompt and the key mask; per recipe, each graph's dtype audit
 and parity against LeRobot's own module, and the four chained against the policy's
 `predict_action_chunk` on four seeded observations with the same noise. A prompt longer than
-256 tokens is refused, not cut. GR00T's `int4` also writes int8 channelwise every fully
-connected weight with a block of 32 whose int4 scale would be 0 in float16, which XNNPACK
-refuses (one weight of `nvidia/gr00t17-lerobot-libero_spatial-640`'s vision tower), and the
-audit checks each such weight. Its int4 weights are rounded to nearest: GPTQ (below)
-runs for SmolVLA only. On the GPU, `verify` turns constant tensor sharing on for every
+256 tokens is refused, not cut. GR00T's `int4` also writes with one scale per output channel
+every fully connected weight with a block of 32 whose int4 scale would be 0 in float16, which
+XNNPACK refuses in blocks (one weight of `nvidia/gr00t17-lerobot-libero_spatial-640`'s vision
+tower), and the audit checks each such weight. Its int4 weights are computed by GPTQ
+([below](#gptq-over-the-graphs-of-π05-and-gr00t)). On the GPU, `verify` turns constant tensor sharing on for every
 graph that holds no float embedding table: `vision`, `llm` and `head` always (they hold no table,
 and in `int4` they hold the blockwise weights the Metal delegate builds correctly only with it),
 `embed` in `int8` and `int4`.
@@ -1419,14 +1645,15 @@ values, the action decoder: the chunk's velocity). The host runs LeRobot's Euler
 the loop, and `num_inference_timesteps` (4) is the one the policy was trained with. Each graph
 keeps its weights in `<graph>.onnx.data` beside it. It runs in `vla-groot`, which carries onnx,
 onnxscript and ONNX Runtime at the `vla` environment's versions. The recipes, each made per graph
-by ONNX Runtime's tools from the float32 export:
+from the float32 export, `fp16` and `int8` by ONNX Runtime's tools, `int4` by litetune's own
+`MatMulNBits` writer:
 
 | `--recipe` | what it does |
 |---|---|
 | `fp32` | the float32 export |
 | `fp16` | float16 weights for every MatMul and Gemm and the embedding table, read through a Cast to float32; float32 compute |
 | `int8` | `MatMulNBits` with 8-bit weights, symmetric in blocks of 32, for every MatMul and Gemm weight, at `accuracy_level` 4: ONNX Runtime may quantize each one's float32 input to int8 to compute it; the graphs' inputs, outputs and other operators stay float32; the embedding table 8-bit |
-| `int4` | the same at 4 bits, with `accuracy_level` unset: computed in float32; the table 8-bit |
+| `int4` | the same at 4 bits, with `accuracy_level` unset: computed in float32; each weight's integers by GPTQ over the graphs ([below](#gptq-over-the-graphs-of-π05-and-gr00t)), a weight whose input 32 does not divide padded with zero columns to whole blocks; the table 8-bit |
 
 Before `int8` and `int4` quantize, each graph's Transposes of initializers are folded into constant
 weights and its constant Gemms (the timestep and AdaLN linears of `head_step`) are made MatMuls,
@@ -1442,59 +1669,179 @@ runs such a folder on ONNX Runtime's CPU execution provider, offline and in LIBE
 LiteRT folder. The numbers for `nvidia/gr00t17-lerobot-libero_spatial-640` are in
 MEASUREMENTS.md, *GR00T N1.7 as ONNX*.
 
+A π0.5 policy (`pi05` in its `config.json`) takes the same two commands and the same four
+recipes, in its own environment, `vla-pi05` (lerobot 0.7.1 with its `pi`, `peft` and `dataset`
+extras, `vla-litert-export`'s pins, and the ONNX exporter and runtime). `convert litertlm` writes four graphs per recipe, each
+with the signature `serving_default`: `embed.tflite` (the token embedding), `vision.tflite`
+(SigLIP and the projector on one camera's 224×224 image, run once per camera), `prefix.tflite`
+(Gemma 2B on every camera's image tokens and the prompt, to each layer's keys and values) and
+`head.tflite` (the action expert on those keys and values, the ten Euler steps unrolled, to the
+chunk of 50 actions). `convert onnx` writes the same first three and `step.onnx` in place of the
+head, one denoising step, the host running LeRobot's Euler loop as `convert.json`'s
+`interface.host.denoising` writes it. The host's part, recorded in the interface, is LeRobot's:
+the preprocessor, which writes the robot's state into the prompt as 256 bins and tokenizes with
+`google/paligemma-3b-pt-224` (a gated repository whose licence your Hugging Face account must
+have accepted), the prompt padded to the policy's `tokenizer_max_length` (200), the prefix's pad
+mask and positions, and the postprocessor. A folder converted from a `tune` output carries the
+tokenizer LeRobot saved into the tuned policy, as `tokenizer/` with the processor files, and its
+interface names that folder (`tokenizer_source` `folder`) instead of the Hub id; either way the
+interface records `tokenizer_fingerprint`, a sha256 of what the tokenizer computes, which a
+tuned policy's copy shares with the Hub tokenizer it was saved from and which keys `verify`'s
+closed-loop reference. `verify` holds the tokenizer the policy loads to that fingerprint, offline
+and in the closed loop. A camera the checkpoint declares empty is masked out of every attention,
+so the host feeds it zeros and skips the vision graph for it. Takes prompts up to
+`tokenizer_max_length`, and PaliGemma 2B with the Gemma 300M expert on square images with one
+normalization across preprocessor, postprocessor and config (the interface records all three).
+The interface's `n_action_steps` is the checkpoint's own; `closed_loop_n_action_steps` is the 10
+that `verify`'s LIBERO closed loop runs of each chunk. Each graph is compared with LeRobot's
+module and the four chained against `predict_action_chunk` with the same noise, as for GR00T; an
+fp32 whose chain is off by more than a thousandth of the mean |action|, or, for ONNX, whose
+cosine with the policy is under 0.9999, fails. Its LiteRT `int4` is GR00T's: computed
+by GPTQ ([below](#gptq-over-the-graphs-of-π05-and-gr00t)), every linear weight int4, with one scale per output channel for every fully
+connected weight whose input a block of 32 does not divide (SigLIP's MLP down projections, 4,304
+wide), every one with a block whose int4 scale would be 0 in float16 and every one a single block
+wide, and the weights each rule chose recorded in `convert.json`;
+its ONNX `int8` and `int4` are GR00T's `MatMulNBits`, an input a block does not divide padded to
+whole blocks, `int4` by GPTQ over the graphs as GR00T's, but for the embedding table: it is 8-bit with one scale per hidden column, read through a
+DequantizeLinear after the Gather, where GR00T's has one scale for the whole table, which moved
+π0.5's int8 actions far from the policy's ([notes/vla.md, *π0.5*](notes/vla.md#π05)).
+Its ONNX `fp16` is GR00T's too: the fp16 folder halves the download.
+`verify` runs either folder on the CPU or, with `--backend gpu`, on the GPU: the LiteRT graphs
+through CompiledModel's GPU accelerator in float32, on a Mac each graph without a float
+embedding table sharing its constants, all four fully accelerated; the ONNX graphs on
+onnxruntime's CUDA provider on Linux and its WebGPU provider elsewhere, the CPU fallback off and
+the run's profile read for where each operator ran, every operator on the GPU provider. The
+numbers for
+`lerobot/pi05_libero_finetuned_v044` are in MEASUREMENTS.md, *A robot policy: π0.5 in LIBERO*.
+
 #### int4 by GPTQ for a VLA policy
 
 A SmolVLA policy's `int4` is computed by GPTQ, as on the LLM path ([int4 by GPTQ](#int4-by-gptq)),
-with the policy's own data. What is done next depends on the machine, with no flag to set:
+with the policy's own data, and so is a π0.5 and a GR00T N1.7 policy's in `convert litertlm`
+([below](#gptq-over-the-graphs-of-π05-and-gr00t)). What is done next for SmolVLA depends on the
+machine, with no flag to set:
 
 - **With a GPU, the file is tuned and no layer is kept at int8 for accuracy.** `convert litertlm` and
   `convert onnx` put every linear layer on the four-bit grid of their format (in LiteRT the 720-wide
-  action expert stays int8, for blocks of 32 cannot hold it) and tune what is not an integer (the
+  action expert has one scale per output channel, for blocks of 32 cannot hold it) and tune what is not an integer (the
   scales, one bias per output, the norms) until the actions are close to the float policy's: 400
   steps of 8 frames, against the float policy on the same frames and noise. It takes CUDA or a
   Mac's GPU with 14 GB of memory free. On an M5 Pro the whole conversion took 55 minutes in ONNX
   and 59 in LiteRT; where tuning would take more than half of `--timeout-s`, it is given up and the
   file is made as without a GPU. It draws up to 800 frames of twelve episodes a task, and holds out
   a sixth of those episodes to choose the best step by. The integers stay GPTQ's.
-- **Without one, some layers stay at int8.** So does a policy that cannot be tuned: too few
+- **Without one, GPTQ's file is kept as it is.** Every linear layer is still four bits, in both
+  formats. So it is for a policy that cannot be tuned: too few
   episodes, or a tuning that brings the actions less than 10% nearer. `int4_weights.tuning` in
   `convert.json` says which was done and why, and so does the int4 check's line.
   `LITETUNE_DEVICE=cpu` asks for this file on a machine with a GPU.
+- **A tuned file the check does not keep is not replaced.** Where the tuned policy does not
+  export, or its file fails the script's own check, int4 is not written, in both formats: GPTQ
+  without tuning is not run after it, since that pass is on the CPU, and no other int4 file is
+  built in its place. The reason is in the int4 check and on the script's stderr as it happens;
+  `LITETUNE_DEVICE=cpu` asks for the untuned file.
 
-The file with int8 layers is made so:
+The untuned file is made so:
 
-- **The int8 layers.** The vision encoder, the first eight layers of the text model, and the
-  projections `state_proj`, `action_in_proj` and `action_time_mlp_in`: 131 linear layers of
-  `lerobot/smolvla_libero`. Each is found in the graph by its values, also where the converter
-  scaled it; one that is not found is named in the report, and the check's line reads `!`.
 - **Calibration frames.** 256 frames drawn (seed 0) evenly over the tasks of the training
   episodes of a split `prepare` wrote, two episodes a task and at least 32 in all: `--calibration-data split.json`, when given; otherwise the split
-  `tune` recorded in its `litetune.json`, when it is on this machine and hashes as recorded.
+  `tune` recorded in its `litetune.json`, when it is on this machine and hashes as recorded;
+  otherwise, for a policy that is not a `tune` output (a Hub policy downloaded as it is), the
+  split `prepare` writes with its defaults (seed 0, its held-out share per task) for the dataset
+  the policy's `train_config.json` names in `dataset.repo_id`, an owner/name Hub id: LeRobot's
+  local copy of it (under `$HF_LEROBOT_HOME`, by default `$HF_HOME/lerobot`), else the Hub. A
+  dataset folder of your own is given with `--calibration-data`, as a split `prepare` wrote. `verify` on that same default split scores the held-out
+  episodes, which GPTQ never reads.
   The dataset is held to the split's digests, as `tune` and `verify` hold it. Each frame goes
   through the policy's own preprocessor and `predict_action_chunk`, so every linear layer sees
   its input as the exported graph computes it, the action expert at each flow-matching step.
-- **GPTQ.** Each other linear layer the int4 rules write in blocks of 32 is computed by GPTQ from
-  its input's Hessian over those frames, in the order the policy runs them, each reading the
-  output of the layers already quantized. Frames run in batches of 16 where that leaves the
+- **GPTQ.** Every linear layer is computed by GPTQ from its input's Hessian over those frames,
+  in the order the policy runs them, each reading the output of the layers already quantized, on
+  the grid its rule writes: blocks of 32, or, in LiteRT, for a weight whose input 32 does not
+  divide (the 720-wide action expert) or that is one block wide, one scale per output channel,
+  rounded to a bf16 mantissa, with integers in [-7, 7], which litert-quantizer's channelwise
+  min-max int4 reads back to the same integers and scale. In ONNX every weight is in blocks of
+  32, the 720-wide ones padded with zero columns to whole blocks, as `MatMulNBits` stores an
+  input its block does not divide. Frames run in batches of 16 where that leaves the
   actions as they are. A LayerNorm whose output linear layers read directly is folded
   into them first, and kept only when the policy's actions on the trace inputs move by at most
   1e-4: the converter otherwise folds it into those weights itself and takes them off the grid.
   The policy with those weights is exported again and quantized with rules that read the
-  weights back instead of rounding them, plus the same rules as before for the weights 32 does
+  weights back instead of rounding them, plus the channelwise int4 rules for the weights 32 does
   not divide and the ones a single block wide. A weight the converter
-  multiplies by a constant keeps GPTQ's integers, its scales multiplied by the same constant.
+  multiplies by a constant keeps GPTQ's integers, its scales multiplied by the constant's size,
+  the integers negated for a negative one (SmolVLA's Euler step folded into its action
+  projection); a block weight holding -8 under a negative constant cannot be written so.
 - **The check.** Each int4 block-32 weight of the written file must equal a different weight
   GPTQ wrote, or hold several of them row after row, each whole (an exporter that fuses
-  weights); a GPTQ weight the file does not hold must be one the graph never reads, or one the
-  converter multiplied by a constant. A file that fails this is not published.
+  weights), and each channelwise int4 weight must hold a GPTQ weight's integers, or their
+  negation, its row scales that weight's times one factor: 1, or the constant the converter
+  folded into that same tensor of the float file. A GPTQ weight the file does not hold must be
+  one the graph never reads. A file that fails this is not published, and neither is one
+  holding a weight the int4 rule rounded to nearest, a constant multiple of a GPTQ weight
+  included.
 
-Where GPTQ cannot run -- no split, too few frames, no layer reached, a step that fails, or the
-quantizer refusing the weights -- `int4` is rounded to nearest, as before, and `convert.json`'s
-`int4_weights` says why; so does the check's line, which reads `!` instead of ✓ and carries
-the reason as its `caveat`. GR00T's int4 is the quantizer's rounding (GPTQ is not wired for
-its graphs), and its export line says so the same way. `int4_weights` also records the calibration
-split by name and digest, the frames and episodes, the layers GPTQ computed and the ones it
-rounded, the norms folded, the weights off the grid, and how the file compared.
+Where there is no split to calibrate on -- a policy that names no dataset in its
+`train_config.json`, a `tune` output whose recorded split is gone or changed, a named dataset
+`prepare` cannot split (the Hub not answering, the dataset not readable or not one a policy trains
+on) -- `int4` is not written and the run's other recipes are: the calibration check says why,
+failed where `prepare` failed and could not check otherwise, and what to do: run `litetune
+prepare` on your own LeRobot dataset, tune on its split and convert the tune output, or, for
+`convert litertlm`, give a split `prepare` wrote with `--calibration-data`; for a `tune` output
+whose split is no longer where its `litetune.json` records it, put the split back there. A split
+given with `--calibration-data` that cannot be read is an error: the run stops before it
+converts anything. A GPTQ step that
+stops part way, too few frames, a layer no frame reached, or the quantizer refusing GPTQ's
+weights leave `int4` unpublished the same way: its check could not check, and `convert.json`'s
+`int4_weights` says why. A block-32 int4 recipe asked for by its own name is rounded to nearest
+by the quantizer, and its build check reads `!` with that said. `int4_weights` records the
+calibration split by name and digest, the frames and episodes, the layers GPTQ computed, the
+norms folded, the weights off the grid, and how the file compared.
+
+#### GPTQ over the graphs of π0.5 and GR00T
+
+`convert litertlm --recipe int4` of a π0.5 or a GR00T N1.7 policy computes every linear layer its
+graphs read by GPTQ, on the calibration frames above (the same three sources, the same 256
+frames). Each frame goes through the policy's own preprocessor and `predict_action_chunk`,
+which records what each graph is fed; a frame of another prompt width, camera set, image grid or
+embodiment than the graphs were cut for is left out and counted. GPTQ then runs graph by graph,
+in the order the chain runs them: π0.5's vision graph on each camera's image, its prefix graph on
+the prefix built from the quantized vision graph's tokens, its action head on the quantized
+prefix's keys and values with the frame's noise; GR00T's vision graph, its language model on the
+quantized vision graph's features, its action head on the quantized language model's output.
+Within a graph the layers are quantized group by group, each group reading the output of the
+groups already on the grid, the per-layer blocks replayed one by one; a layer an action head
+calls at every flow-matching step is measured up to its last call of the frame. GPTQ and the
+calibration frames run torch on as many threads as the machine has logical CPUs (`os.cpu_count()`),
+whatever count the LiteRT parity runs keep. GR00T's frames are read before its action head is cut
+to the policy's embodiment, and GR00T's embodiment-specific weights of its action head and its
+vision patch projection are computed as linear layers too; the state encoder's, which run on
+one row, are written as FULLY_CONNECTED in int4's head graph so that int4's rules take them
+(the other recipes keep them as LeRobot's batch matmul). π0.5 leaves out a frame
+whose prompt its tokenizer would cut, as its export refuses one. A weight is put on the grid its
+rule writes: blocks of 32, or one scale a row where 32 does not divide its input, or where a
+block of 32 would have a float16 scale of zero. The three graphs are exported again from those
+weights and quantized with the readback rules, the embed graph from its float file, and the
+check above holds the four files together. The run's other recipes are built before GPTQ
+starts: a run that ends during GPTQ, at `--timeout-s` or by a crash, writes them, and `int4` is
+not written, its check saying why. A run that ends so after its whole answer is written is
+checked and written as one that exits normally.
+
+`convert onnx --recipe int4` runs the same GPTQ over its own graphs, on the split `tune`
+recorded or, for a Hub policy, prepare's default split of the dataset its `train_config.json`
+names (`convert onnx` takes no `--calibration-data`): π0.5's vision, prefix and step graphs,
+GR00T's vision, llm, head_prefix and head_step. The prefix (π0.5) and the language model (GR00T)
+are fed the rows of the recipe's own 8-bit embed graph. The step graph is calibrated at
+every step of the host's Euler loop, on the quantized prefix's keys and values (π0.5) or the
+quantized head_prefix's outputs (GR00T), each step's input the chunk the step graph computed
+before it was quantized. The grid is the ONNX one: symmetric blocks of 32, a weight whose input
+32 does not divide padded with zero columns to whole blocks. Each weight of a folded graph is
+matched to the layer it equals by value, GR00T's embodiment weights and its vision patch
+embedding included, and written as `MatMulNBits` holding GPTQ's integers; a weight no single
+layer equals, or whose layer no frame reached, would be rounded to nearest, and leaves `int4`
+unpublished with the weights named in its check.
+Every written graph is read back and must hold each packed weight as written, or nothing is
+published. Without GPTQ, `int4` is not written, as above.
 
 ```bash
 litetune convert onnx --model tuned --output-dir onnx \
@@ -1510,7 +1857,7 @@ made from the fp32 export:
 | `fp32` | the export as it is | standard ONNX operators (opset 18) |
 | `fp16` | every float32 initializer of at least 1024 values stored as float16 and read through a `Cast` to float32: float16 weights, float32 activations, the meaning `fp16` has in `convert litertlm`. It halves the file; ONNX Runtime 1.32.0's CPU provider folds each such `Cast` when it loads the graph, so the session holds those weights in float32 | `Cast` from float16 |
 | `int8` | every `MatMul` that reads a weight as `com.microsoft::MatMulNBits`: 8-bit weights, symmetric, blocks of 32, `accuracy_level` 4 (ONNX Runtime may quantize the operator's float32 input to int8 to compute it), after each `Transpose` of a weight is folded into the weight; the weights other operators read (a `Gemm`, a `Gather`, a `Conv`) stay float32 and the report names them | ONNX Runtime's `MatMulNBits` contrib operator |
-| `int4` | every MatMul and Gemm that reads a constant weight as `com.microsoft::MatMulNBits`: 4 bits, one float32 scale per row and block of input columns, `accuracy_level` unset, each weight packed once for every flow-matching step that reads it. Tuned on a GPU: every weight in blocks of 16 with a 4-bit zero point each, and the token table int8 with one scale a row. Without a GPU: symmetric blocks of 32, the layers `convert litertlm`'s int4 keeps at int8 in 8 bits, and SmolVLA's 720-wide action expert padded to whole blocks. The other float32 initializers as `fp16` writes them | ONNX Runtime's `MatMulNBits` contrib operator |
+| `int4` | every MatMul and Gemm that reads a constant weight as `com.microsoft::MatMulNBits`: 4 bits, one float32 scale per row and block of input columns, `accuracy_level` unset, each weight packed once for every flow-matching step that reads it, and the token table int8 with one scale a row. Tuned on a GPU: every weight in blocks of 16 with a 4-bit zero point each. Without a GPU: symmetric blocks of 32, SmolVLA's 720-wide action expert padded with zero columns to whole blocks. The other float32 initializers as `fp16` writes them | ONNX Runtime's `MatMulNBits` contrib operator |
 
 The `int4` integers are computed by GPTQ with the frames `convert litertlm` uses
 ([above](#int4-by-gptq-for-a-vla-policy)), of the training episodes of the split a
@@ -1518,9 +1865,10 @@ The `int4` integers are computed by GPTQ with the frames `convert litertlm` uses
 layers, each found by its value, so GPTQ's integers go into the file as they are; the
 written file is read back and must hold every packed weight as written, or nothing is published.
 `convert onnx` takes no `--calibration-data`: a policy that is not a `tune` output (a Hub
-policy downloaded as it is) has no split, its `int4` is rounded to nearest, and the int4 check's
-line reads `!` with the reason, as on the LiteRT path. In LIBERO, on `lerobot/smolvla_libero`,
-`fp16` and `int4` by GPTQ, tuned or with int8 layers, cost nothing that resolves
+policy downloaded as it is) is calibrated on the default split of the dataset its
+`train_config.json` names, as on the LiteRT path; for one with no such dataset `int4` is not
+written, and the other recipes are. In LIBERO, on `lerobot/smolvla_libero`, `fp16`, and `int4` by
+GPTQ tuned on a GPU as litetune 0.13.0 to 0.13.3 wrote it, cost nothing that resolves
 ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)). It runs in the `vla` environment (Python
 3.12 to 3.14, run on 3.12), and `verify` runs such a folder on ONNX Runtime's CPU execution
 provider only.

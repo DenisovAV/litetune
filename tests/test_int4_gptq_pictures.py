@@ -162,6 +162,68 @@ def test_each_picture_row_is_the_language_models_input_with_the_picture_spliced_
     assert not model.language_model.hooks
 
 
+class _Gemma4Model(_VisionLanguageModel):
+    """As `_VisionLanguageModel`, handing its language model per-layer inputs too, as Gemma 4's
+    multimodal model does."""
+
+    def __call__(self, input_ids, attention_mask, use_cache, **extra):
+        ids = np.asarray(input_ids)
+        per_layer = np.stack([ids * 100, ids * 1000], axis=-1)[..., None].astype(np.float32)
+        original = list(self.language_model.hooks)
+
+        def wrap(hook):
+            def with_per_layer(mod, args, kwargs):
+                return hook(mod, args, {**kwargs, "per_layer_inputs": per_layer.view(_Tensor)})
+
+            return with_per_layer
+
+        self.language_model.hooks[:] = [wrap(h) for h in original]
+        try:
+            return super().__call__(input_ids, attention_mask, use_cache, **extra)
+        finally:
+            self.language_model.hooks[:] = original
+
+
+def test_a_gemma_4_picture_row_keeps_its_per_layer_inputs(script):
+    torch = _np_torch()
+    model = _Gemma4Model()
+    example = ([3, 99, 4], [-100, -100, 4], {"pixel_values": _t(np.full((1, 2), 0.5))})
+    (row,) = script.picture_rows(model, torch, model.language_model, [example])
+    assert row["embeds"].tolist() == [[[3, 30], [0.5, 990], [4, 40]]]
+    assert row["per_layer"].shape == (1, 3, 2, 1)
+    assert row["per_layer"][0, :, :, 0].tolist() == [[300, 3000], [9900, 99000], [400, 4000]]
+
+
+def test_a_row_without_per_layer_inputs_carries_none(script):
+    torch = _np_torch()
+    model = _VisionLanguageModel()
+    example = ([3, 99], [-100, 4], {"pixel_values": _t(np.zeros((1, 2)))})
+    (row,) = script.picture_rows(model, torch, model.language_model, [example])
+    assert "per_layer" not in row
+
+
+def test_per_layer_inputs_are_padded_with_zeros_under_the_same_mask(script):
+    torch = _np_torch()
+    a = {
+        "ids": [1, 2],
+        "embeds": np.ones((1, 2, 2), dtype=np.float32),
+        "per_layer": np.arange(1, 5, dtype=np.float32).reshape(1, 2, 2, 1),
+    }
+    b = {
+        "ids": [3],
+        "embeds": np.ones((1, 1, 2), dtype=np.float32),
+        "per_layer": np.full((1, 1, 2, 1), 7.0, dtype=np.float32),
+    }
+    inputs, mask = script.model_inputs(torch, [a, b], 0)
+    assert set(inputs) == {"inputs_embeds", "attention_mask", "per_layer_inputs"}
+    assert inputs["per_layer_inputs"].shape == (2, 2, 2, 1)
+    assert inputs["per_layer_inputs"][..., 0].tolist() == [
+        [[1, 2], [3, 4]],
+        [[7, 7], [0, 0]],
+    ]
+    assert mask.tolist() == [[1, 1], [1, 0]]
+
+
 def test_a_language_model_given_no_embeddings_is_refused(script):
     torch = _np_torch()
     model = _VisionLanguageModel(give_embeds=False)
@@ -736,14 +798,40 @@ def test_a_record_that_is_not_its_models_is_refused_not_read_as_text(tmp_path):
         int4_gptq.checkpoint_pictures(str(model))
 
 
-def test_gemma_4_e2b_trained_on_pictures_calibrates_on_their_text_as_measured(tmp_path):
-    # Its language model takes per-layer inputs from the token ids beside the embeddings,
-    # which the picture rows' seam does not carry (`PictureSpec.gptq_pictures`).
+_GEMMA4_BASES = (
+    "google/gemma-4-E2B-it",
+    "google/gemma-4-E4B-it",
+    "google/gemma-4-31B-it",
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+)
+
+
+@pytest.mark.parametrize("base", _GEMMA4_BASES)
+def test_a_gemma_4_picture_checkpoint_calibrates_on_its_pictures(tmp_path, base):
+    # Its language model is given the per-layer inputs beside the embeddings
+    # (`picture_rows`), so its GPTQ calibrates on the rows with their picture.
+    from litetune import llm_images
+
+    spec = llm_images.picture_spec_for(base)
+    assert spec is not None and spec.gptq_pictures
+    model, _ = _tuned(tmp_path, base, records=False)
+    expected = _expected(spec)
+    assert int4_gptq.checkpoint_pictures(str(model)) == expected
+    data = _picture_rows(tmp_path)
+    gptq = _spec_of(tmp_path, model, data)
+    assert gptq["images"] == expected and gptq["data_dir"] == str(data.parent)
+    # Gemma 4's rules name no class: `AutoModelForCausalLM` maps `gemma4` to
+    # `Gemma4ForConditionalGeneration` in transformers 5.27.1, the model with its towers.
+    assert "auto_model" not in gptq
+
+
+def test_a_gemma_4_picture_checkpoint_is_not_calibrated_on_text_rows(tmp_path):
     model, _ = _tuned(tmp_path, "google/gemma-4-E2B-it")
-    assert "images" in json.loads((model / "litetune.json").read_text(encoding="utf-8"))
-    assert int4_gptq.checkpoint_pictures(str(model)) is None
-    spec = _spec_of(tmp_path, model, _picture_rows(tmp_path, text=True, rows=20))
-    assert "images" not in spec and "data_dir" not in spec
+    weights = _run(tmp_path, model, _picture_rows(tmp_path, text=True, rows=20))
+    assert weights.unfinished
+    assert "was trained on pictures, and the calibration rows" in weights.reason
+    assert not (tmp_path / "work").exists()
 
 
 def test_a_text_checkpoints_spec_is_what_it_was(tmp_path):
@@ -836,3 +924,99 @@ def test_rows_whose_pictures_the_split_holds_go_to_the_script(tmp_path):
     model, _ = _tuned(tmp_path)
     spec = _spec_of(tmp_path, model, _picture_rows(tmp_path))
     assert spec["images"]
+
+
+def _video_rows(tmp_path, rows=20):
+    """Rows that each name a video, as a split `prepare` wrote for SmolVLM2 names them."""
+    data = tmp_path / "videos" / "rows.jsonl"
+    data.parent.mkdir(exist_ok=True)
+    row = {"prompt": "p", "completion": "c", "video": "video/m.json", "video_sha256": "a" * 64}
+    data.write_text((json.dumps(row) + "\n") * rows, encoding="utf-8")
+    return data
+
+
+@pytest.mark.parametrize(
+    ("base", "reason"),
+    [("Qwen/Qwen3-0.6B", None), ("Qwen/Qwen3.5-0.8B", "takes a video as pairs of frames")],
+)
+def test_a_text_checkpoint_is_not_calibrated_on_rows_with_a_video(tmp_path, base, reason):
+    # Its rows are rendered as their text: a video among them is refused by name, not
+    # calibrated on as the row's text.
+    model, _ = _tuned(tmp_path, base, pictures=False)
+    weights = _run(tmp_path, model, _video_rows(tmp_path))
+    assert weights.unfinished
+    assert weights.reason.startswith("the calibration rows (")
+    assert f"20 of the rows carry a video, and {model} is not" in weights.reason
+    assert "would fit its int4 to answers to videos the model never sees" in weights.reason
+    if reason is not None:
+        assert reason in weights.reason
+    assert not (tmp_path / "work").exists()
+
+
+def _record_decision(model):
+    """Records a decision in `model`'s litetune.json, as `tune` writes it; returns it."""
+    from litetune.decisions import decision_from
+
+    decision = decision_from({"question": "Which?", "options": [{"id": "a"}, {"id": "b"}]}, "q")
+    sidecar = json.loads((model / "litetune.json").read_text(encoding="utf-8"))
+    sidecar |= {"decision": decision.as_dict(), "decision_sha256": decision.digest()}
+    (model / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    return decision
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_the_recorded_split_of_a_decision_checkpoint_holds_only_decision_prompts(tmp_path, damaged):
+    model, split = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
+    decision = _record_decision(model)
+    second = decision.render("x<|eot_id|>") + "\n" if damaged else decision.render("another")
+    rows = [
+        {"prompt": decision.render("a fine state"), "completion": "a"},
+        {"prompt": second, "completion": "a"},
+    ]
+    split.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    discovered = int4_gptq.calibration_source(str(model), None)
+    assert discovered.origin == int4_gptq.FROM_TUNE
+    problem = int4_gptq.decision_rows_problem(str(model), discovered)
+    if damaged:
+        assert problem is not None
+        assert "line 2: the prompt is not a state rendered with the decision" in problem
+        assert _run(tmp_path, model).unfinished
+    else:
+        assert problem is None
+    # Given by --calibration-data, the same file keeps today's reading: a row that does not
+    # end with the decision is taken as it is.
+    given = int4_gptq.calibration_source(str(model), split)
+    assert int4_gptq.decision_rows_problem(str(model), given) is None
+
+
+@pytest.mark.parametrize(("state", "refused"), [("x<|eot_id|>", True), ("a state", False)])
+def test_a_decision_checkpoint_is_not_calibrated_on_a_state_tune_would_refuse(
+    tmp_path, state, refused
+):
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
+    decision = _record_decision(model)
+    data = tmp_path / "rows.jsonl"
+    # The row in question second, after a valid one: a reader that stops early misses it.
+    rows = [
+        {"prompt": decision.render("a fine state"), "completion": "a"},
+        {"prompt": decision.render(state), "completion": "a"},
+        {"prompt": "plain text", "completion": "c"},
+    ]
+    data.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    source = int4_gptq.CalibrationSource(data, "data", "the rows")
+    problem = int4_gptq.decision_rows_problem(str(model), source)
+    if refused:
+        assert problem is not None and "line 2: the prompt contains '<|eot_id|>'" in problem
+        weights = _run(tmp_path, model, data)
+        assert weights.unfinished and "line 2: the prompt contains '<|eot_id|>'" in weights.reason
+    else:
+        assert problem is None
+
+
+def test_rows_without_a_video_and_rows_the_model_writes_are_no_video_problem(tmp_path):
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
+    text = _picture_rows(tmp_path, text=True)
+    source = int4_gptq.CalibrationSource(text, "data", "the rows")
+    assert int4_gptq.unseen_video_problem(str(model), source) is None
+    none = int4_gptq.CalibrationSource(None, int4_gptq.SELF_GENERATED, "the model's own")
+    assert int4_gptq.unseen_video_problem(str(model), none) is None

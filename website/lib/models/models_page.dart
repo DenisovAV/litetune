@@ -7,12 +7,13 @@ import '../theme/brand.dart';
 import 'embedding_models.dart';
 import 'llm_models.dart';
 import 'robot_models.dart';
+import 'speech_models.dart';
 
-/// The three tabs of `/models`, each a route of its own.
+/// The four tabs of `/models`, each a route of its own.
 ///
 /// The site builds in `static` mode with no client components, so the switch
-/// between them cannot be a tab that swaps content in the browser. It is two
-/// links to two pre-rendered pages that share this layout, and the half a page
+/// between them cannot be a tab that swaps content in the browser. It is
+/// links to pre-rendered pages that share this layout, and the half a page
 /// renders is the one its link is drawn active for. That also gives each half
 /// its own address, title and description, which a script-driven tab would
 /// not.
@@ -31,6 +32,11 @@ enum ModelsTab {
     path: '/models/robots',
     label: 'Robot policies',
     heading: 'Robot policies converted and checked with litetune',
+  ),
+  speech(
+    path: '/models/speech',
+    label: 'Speech',
+    heading: 'Speech-to-text models tuned and checked with litetune',
   );
 
   const ModelsTab({
@@ -48,12 +54,14 @@ enum ModelsTab {
   /// The page's h1, one per half so that no two pages share one. Each claims
   /// only what [ModelsPage.intro] says of every card -- compared with its
   /// float reference -- plus, for the embedding half, that its cards are
-  /// fine-tunes (`EmbeddingModels.measured`).
+  /// fine-tunes (`EmbeddingModels.measured`), and for the speech half that its
+  /// cards are tuned by litetune (`SpeechModels`).
   final String heading;
 }
 
-/// `/models` and `/models/embeddings`: the models litetune has measured end to
-/// end, language models and embedding models behind one switch.
+/// `/models` and its other tabs: the models litetune has measured end to end,
+/// language models, embedding models, robot policies and speech-to-text
+/// models behind one switch.
 class ModelsPage extends StatelessComponent {
   const ModelsPage({required this.version, required this.tab, super.key});
 
@@ -87,6 +95,7 @@ class ModelsPage extends StatelessComponent {
             ModelsTab.llm => const LlmModels(),
             ModelsTab.embeddings => const EmbeddingModels(),
             ModelsTab.robots => const RobotModels(),
+            ModelsTab.speech => const SpeechModels(),
           },
         ]),
       ]),

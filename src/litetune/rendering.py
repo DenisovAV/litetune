@@ -46,7 +46,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from litetune import devices, envs, llm_audio
+from litetune import devices, envs, llm_audio, llm_video
 from litetune.checks import Check
 from litetune.evaluate import cpu_cache_dir, lora_spec
 from litetune.events import EventStream
@@ -132,6 +132,9 @@ _RUNTIME_SCRIPT = (
     # `audio_message`, the turn the candidate is sent for a row with an audio
     # clip, as its driver sends it.
     + llm_audio.AUDIO_MESSAGE_SOURCE
+    # `video_message`, the turn the candidate is sent for a row with a video, as its driver
+    # sends it: its frames as pictures.
+    + llm_video.VIDEO_ENTRY_SOURCE
     + r'''
 
 def section_types(path):
@@ -274,7 +277,9 @@ def main():
         with engine.create_conversation(**conversation_args) as renderer:
             for index, prompt in enumerate(spec["prompts"]):
                 message = prompt
-                if pictures:
+                if pictures and is_video(pictures[index]):
+                    message = video_message(prompt, pictures[index])
+                elif pictures:
                     message = picture_message(prompt, pictures[index])
                 elif clips:
                     message = audio_message(prompt, clips[index])
@@ -350,6 +355,8 @@ from pathlib import Path
     # `audio_turn`, the turn `tune` and the reference render for a row with an
     # audio clip.
     + llm_audio.AUDIO_CLIP_SOURCE
+    # `video_entry_turn`, the turn `tune` and the reference render for a row with a video.
+    + llm_video.VIDEO_ENTRY_SOURCE
     + r"""
 
 def main():
@@ -372,13 +379,29 @@ def main():
                 audio_turn(prompt), chat_template=template, tokenize=False,
                 add_generation_prompt=True,
             )
+            # A runtime that writes its own text around each clip (`onnx_verify.TrainedIds`):
+            # the clip's placeholder as that runtime gives it.
+            form = spec.get("audio_form")
+            if form is not None:
+                if text.count(form[0]) != 1:
+                    raise ValueError("the template wrote the audio part %d times as %r"
+                                     % (text.count(form[0]), form[0]))
+                text = text.replace(form[0], form[1])
             add_special = False
         elif template is not None:
             # A row with a picture, as `tune` renders it: one user turn, the
             # picture and then the text, in the bundle's template. Its image
-            # placeholder stays one token here; the processor expands it.
-            messages = [{"role": "user", "content": [
-                {"type": "image"}, {"type": "text", "text": prompt}]}]
+            # placeholder stays one token here; the processor expands it. A row
+            # with a video is its turn (`video_entry_turn`): an image part for
+            # each frame, the manifest's text between them, then the text.
+            video = (spec.get("videos") or [None] * len(spec["prompts"]))[index]
+            parts = 1
+            if video is not None:
+                content, frames = video_entry_turn(prompt, video)
+                parts = len(frames)
+            else:
+                content = [{"type": "image"}, {"type": "text", "text": prompt}]
+            messages = [{"role": "user", "content": content}]
             text = tok.apply_chat_template(
                 messages, chat_template=template, tokenize=False, add_generation_prompt=True
             )
@@ -386,9 +409,9 @@ def main():
             # template (`onnx_own_layout`): its part, as this tokenizer spells it.
             form = spec.get("image_form")
             if form is not None:
-                if text.count(form[0]) != 1:
-                    raise ValueError("the template wrote the image part %d times as %r"
-                                     % (text.count(form[0]), form[0]))
+                if text.count(form[0]) != parts:
+                    raise ValueError("the template wrote the image part %d times as %r, for %d"
+                                     % (text.count(form[0]), form[0], parts))
                 text = text.replace(form[0], form[1])
             add_special = False
         else:
@@ -405,6 +428,18 @@ if __name__ == "__main__":
     sys.exit(main())
 """
 )
+
+
+def video_spec(images: Sequence[Mapping[str, Any]] | None) -> dict[str, Any]:
+    """The reference script's `videos`, each row's video entry or None, where any row carries a
+    video (`llm_video.video_entry`); nothing for any other split, whose spec stays what it was."""
+    if not any(llm_video.is_video_entry(i) for i in images or ()):
+        return {}
+    return {
+        "videos": [
+            llm_video.script_entry(i) if llm_video.is_video_entry(i) else None for i in images or ()
+        ]
+    }
 
 
 class RenderingProbeError(RuntimeError):
@@ -798,9 +833,7 @@ class RenderingProbe:
             **lora_spec(self.lora_file, self.lora_rank),
         }
         if pictures:
-            runtime_spec["images"] = [
-                {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images or ()
-            ]
+            runtime_spec["images"] = [llm_video.script_entry(i) for i in self.images or ()]
         elif clips:
             runtime_spec["audio"] = [
                 {"path": str(c["path"]), "sha256": str(c["sha256"])} for c in self.audio or ()
@@ -835,6 +868,7 @@ class RenderingProbe:
                 **({"template": self.template} if pictures or clips else {}),
                 **({"media": "audio"} if clips and not pictures else {}),
                 **({"chat_template": self.chat_template} if self.chat_template else {}),
+                **video_spec(self.images),
             },
             events,
         )

@@ -9,7 +9,10 @@ refuses, exits non-zero, times out. The script's helpers import nothing and are
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -180,8 +183,10 @@ def _write_split(path: Path, decision: Decision, rows: list[tuple[str, str]]) ->
     return path
 
 
-def _rows(n: int, labels: tuple[str, ...] = OPTIONS) -> list[tuple[str, str]]:
-    return [(f"customer message {i}", labels[i % len(labels)]) for i in range(n)]
+def _rows(
+    n: int, labels: tuple[str, ...] = OPTIONS, text: str = "customer message"
+) -> list[tuple[str, str]]:
+    return [(f"{text} {i}", labels[i % len(labels)]) for i in range(n)]
 
 
 @dataclass
@@ -200,7 +205,7 @@ def _split(
 ) -> Split:
     decision = decision or _decision()
     train = train if train is not None else _rows(20)
-    heldout = heldout if heldout is not None else _rows(6)
+    heldout = heldout if heldout is not None else _rows(6, text="held-out message")
     root = tmp_path / "split"
     root.mkdir(exist_ok=True)
     decision_path = root / "decision.json"
@@ -309,7 +314,7 @@ def test_the_script_is_given_the_states_not_the_rendered_prompts(toolchain, spli
     assert len(rows) == 20
     assert all("Question:" not in r["text"] for r in rows)
     heldout = [json.loads(line) for line in Path(spec["heldout_rows"]).read_text().splitlines()]
-    assert len(heldout) == 6
+    assert len(heldout) == 6 and heldout[0]["text"] == "held-out message 0"
 
 
 def test_the_run_happens_in_embed_train(toolchain, split, tmp_path):
@@ -499,6 +504,50 @@ def test_a_model_other_than_embeddinggemma_2_is_refused(split, tmp_path):
         _request(split, tmp_path, model="google/embeddinggemma-300m")
 
 
+@pytest.mark.parametrize("model", ["google/embeddinggemma-2", "BAAI/bge-small-en-v1.5"])
+def test_a_split_whose_rows_carry_a_clip_is_refused(toolchain, tmp_path, model):
+    s = _split(tmp_path)
+    lines = s.train.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0]) | {"audio": "clips/x.wav"}
+    s.train.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(EmbeddingTuneError, match=r"1 row\(s\) of the training split .* 'audio'"):
+        run_embedding_tune(_request(s, tmp_path, model=model))
+    assert toolchain.calls == []
+
+
+def test_verify_refuses_a_held_out_split_whose_rows_carry_a_clip(tmp_path):
+    from litetune.embedding_verify import _read_states
+
+    s = _split(tmp_path)
+    lines = s.heldout.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0]) | {"audio": "clips/x.wav"}
+    s.heldout.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(EmbeddingTuneError, match=r"1 row\(s\) of the held-out split .* 'audio'"):
+        _read_states(s.heldout, _decision(), "held-out")
+
+
+@pytest.mark.parametrize("model", ["google/embeddinggemma-2", "BAAI/bge-small-en-v1.5"])
+def test_a_split_whose_rows_carry_a_video_is_refused(toolchain, tmp_path, model):
+    s = _split(tmp_path)
+    lines = s.train.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0]) | {"video": "video/m.json"}
+    s.train.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(EmbeddingTuneError, match=r"1 row\(s\) of the training split .* 'video'"):
+        run_embedding_tune(_request(s, tmp_path, model=model))
+    assert toolchain.calls == []
+
+
+def test_verify_refuses_a_held_out_split_whose_rows_carry_a_video(tmp_path):
+    from litetune.embedding_verify import _read_states
+
+    s = _split(tmp_path)
+    lines = s.heldout.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0]) | {"video": "video/m.json"}
+    s.heldout.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(EmbeddingTuneError, match="no embedding model litetune tunes sees a video"):
+        _read_states(s.heldout, _decision(), "held-out")
+
+
 def test_another_revision_is_refused(split, tmp_path):
     with pytest.raises(EmbeddingTuneError, match="914f7f89"):
         _request(split, tmp_path, revision="main")
@@ -531,6 +580,45 @@ def test_a_row_not_rendered_with_the_decision_is_refused(toolchain, split, tmp_p
     )
     with pytest.raises(EmbeddingTuneError, match=r"train\.jsonl:1"):
         run_embedding_tune(_request(split, tmp_path))
+
+
+def test_a_rendered_state_holding_control_text_is_refused(toolchain, split, tmp_path):
+    rows = [json.loads(line) for line in split.train.read_text(encoding="utf-8").splitlines()]
+    rows[0]["prompt"] = "x<img>" + rows[0]["prompt"][rows[0]["prompt"].index("\n\nQuestion:") :]
+    split.train.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    with pytest.raises(EmbeddingTuneError, match=r"train\.jsonl:1: the prompt contains '<img>'"):
+        run_embedding_tune(_request(split, tmp_path))
+    assert toolchain.calls == []
+
+
+def test_a_text_in_both_splits_is_refused(toolchain, split, tmp_path):
+    train = split.train.read_text(encoding="utf-8").splitlines()
+    split.heldout.write_text(
+        split.heldout.read_text(encoding="utf-8") + train[0] + "\n", encoding="utf-8"
+    )
+    with pytest.raises(
+        EmbeddingTuneError, match=r"1 text\(s\) are in both the training split"
+    ) as e:
+        run_embedding_tune(_request(split, tmp_path))
+    assert toolchain.calls == []
+    # Named by digest, never by the row's text.
+    assert re.search(r"whitespace collapsed: [0-9a-f]{64}\)", str(e.value))
+    assert json.loads(train[0])["prompt"] not in str(e.value)
+    assert "customer message 0" not in str(e.value)
+
+
+def test_a_text_differing_only_in_whitespace_is_in_both_splits():
+    from litetune.embedding_tune import texts_in_both
+
+    both = texts_in_both([LabelledText("a  b ", "x")], [LabelledText(" a\tb", "y")])
+    assert both == [hashlib.sha256(b"a b").hexdigest()]
+
+
+def test_the_held_out_split_given_as_the_training_data_is_refused(toolchain, split, tmp_path):
+    # `--data split/heldout.jsonl` with no `--heldout`: both name the same file.
+    with pytest.raises(EmbeddingTuneError, match=r"are in both the training split"):
+        run_embedding_tune(_request(split, tmp_path, data=split.heldout))
+    assert toolchain.calls == []
 
 
 def test_a_missing_heldout_split_is_refused(toolchain, split, tmp_path):
@@ -671,7 +759,9 @@ def test_any_other_model_goes_to_the_llm_path_with_its_defaults(dispatched, spli
     assert "embedding" not in dispatched
     request = dispatched["llm"]
     assert (request.method, request.epochs, request.batch_size) == ("full", 1.0, 8)
-    assert (request.max_seq_length, request.seed) == (1024, 0)
+    # Not declared: `TuneRequest.seq_length` decides it once the split's media are known, 1024
+    # for a split without a video (`tune.DEFAULT_MAX_SEQ_LENGTH`).
+    assert (request.max_seq_length, request.seed) == (None, 0)
     assert (request.lora_rank, request.lora_alpha, request.lora_dropout) == (16, 32, 0.05)
     assert request.attn_implementation == "eager"
 
@@ -690,12 +780,7 @@ def test_a_local_embeddinggemma_path_is_not_the_embedding_path(dispatched, split
         ["--lora-rank", "8"],
         ["--lora-alpha", "16"],
         ["--lora-dropout", "0.1"],
-        ["--learning-rate", "1e-4"],
-        ["--epochs", "1"],
-        ["--batch-size", "4"],
         ["--micro-batch-size", "2"],
-        ["--max-seq-length", "256"],
-        ["--seed", "1"],
         ["--attn-implementation", "sdpa"],
         ["--prompt-mode", "runtime_rendered"],
         ["--force-prompt-mode"],
@@ -709,6 +794,65 @@ def test_an_llm_flag_is_refused_by_name_not_ignored(dispatched, split, tmp_path,
     err = capsys.readouterr().err
     assert extra[0] in err
     assert "measured embedding recipe" in err
+
+
+def test_without_a_recipe_flag_the_run_is_the_measured_recipe(dispatched, split, tmp_path):
+    assert main(_argv(split, tmp_path)) == 0
+    request = dispatched["embedding"]
+    assert request.overrides == {}
+    assert request.recipe == RECIPE
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "field", "expected"),
+    [
+        ("--learning-rate", "1e-4", "learning_rate", 1e-4),
+        ("--epochs", "4", "epochs", 4),
+        ("--batch-size", "16", "batch_size", 16),
+        ("--seed", "3", "seed", 3),
+        ("--max-seq-length", "256", "max_seq_length", 256),
+    ],
+)
+def test_a_recipe_flag_sets_that_value_and_nothing_else(
+    dispatched, split, tmp_path, flag, value, field, expected
+):
+    assert main(_argv(split, tmp_path, flag, value)) == 0
+    request = dispatched["embedding"]
+    assert request.overrides == {field: expected}
+    assert request.recipe == dataclasses.replace(RECIPE, **{field: expected})
+    assert type(getattr(request.recipe, field)) is type(getattr(RECIPE, field))
+
+
+def test_a_part_of_an_epoch_is_refused_for_an_embedding_run(dispatched, split, tmp_path, capsys):
+    assert main(_argv(split, tmp_path, "--epochs", "2.5")) == 4
+    assert dispatched == {}
+    assert "whole epochs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "said"),
+    [
+        ({"epochs": 0}, "--epochs"),
+        ({"batch_size": 0}, "--batch-size"),
+        ({"max_seq_length": True}, "--max-seq-length"),
+        ({"learning_rate": float("nan")}, "--learning-rate"),
+        ({"learning_rate": 0.0}, "--learning-rate"),
+        ({"seed": -1}, "--seed"),
+    ],
+)
+def test_a_recipe_value_out_of_range_is_refused_by_its_flag(split, tmp_path, kwargs, said):
+    with pytest.raises(EmbeddingTuneError, match=said):
+        _request(split, tmp_path, **kwargs)
+
+
+def test_four_epochs_reach_the_script_and_the_record(toolchain, split, tmp_path):
+    result = run_embedding_tune(_request(split, tmp_path, epochs=4))
+    assert result.ok
+    (spec,) = toolchain.specs
+    assert spec["recipe"] == {**RECIPE.as_dict(), "epochs": 4}
+    record = json.loads((tmp_path / "tuned" / "model" / "litetune.json").read_text())
+    assert record["recipe"]["epochs"] == 4
+    assert result.as_dict()["request"]["recipe"]["epochs"] == 4
 
 
 def test_resume_is_refused_because_an_embedding_run_keeps_no_checkpoint(
@@ -1188,3 +1332,67 @@ def test_a_report_path_inside_an_unclaimed_directory_is_refused(split, tmp_path)
     with pytest.raises(OSError, match="is not this run's"):
         write(result, out / "report.json")
     assert list(out.iterdir()) == []
+
+
+# --- review round: bounds, types, the token limit's note, a given 0 -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "said"),
+    [
+        ({"seed": 2**32}, "--seed"),
+        ({"seed": 1.5}, "--seed"),
+        ({"seed": "3"}, "--seed"),
+        ({"learning_rate": True}, "--learning-rate"),
+        ({"learning_rate": "1e-4"}, "--learning-rate"),
+        ({"epochs": 2.0}, "--epochs"),
+    ],
+)
+def test_a_recipe_value_of_the_wrong_type_is_refused_by_its_flag(split, tmp_path, kwargs, said):
+    with pytest.raises(EmbeddingTuneError, match=said):
+        _request(split, tmp_path, **kwargs)
+
+
+def test_the_largest_seed_numpy_takes_is_accepted(split, tmp_path):
+    assert _request(split, tmp_path, seed=2**32 - 1).recipe.seed == 2**32 - 1
+
+
+def test_an_integer_learning_rate_is_given_to_the_script_as_a_float(split, tmp_path):
+    recipe = _request(split, tmp_path, learning_rate=1).recipe
+    assert recipe.learning_rate == 1.0 and type(recipe.learning_rate) is float
+
+
+@pytest.mark.parametrize(
+    ("given", "says"),
+    [
+        (None, None),
+        (128, None),
+        (64, "is cut at 64 without a count"),
+        (256, "trains as at 128"),
+    ],
+)
+def test_a_given_token_limit_is_said_against_what_prepare_measured(
+    toolchain, split, tmp_path, given, says
+):
+    result = run_embedding_tune(_request(split, tmp_path, max_seq_length=given))
+    assert result.ok
+    notes = [n for n in result.limitations if "--max-seq-length" in n]
+    if says is None:
+        assert notes == []
+    else:
+        assert len(notes) == 1 and says in notes[0]
+        assert toolchain.specs[0]["recipe"]["max_seq_length"] == given
+
+
+@pytest.mark.parametrize("flag", ["--lora-rank", "--lora-alpha", "--micro-batch-size"])
+def test_a_given_zero_is_refused_by_name_not_read_as_absent(
+    dispatched, split, tmp_path, capsys, flag
+):
+    assert main(_argv(split, tmp_path, flag, "0")) == 4
+    assert dispatched == {}
+    assert flag in capsys.readouterr().err
+
+
+def test_a_given_zero_dropout_is_refused_by_name(dispatched, split, tmp_path, capsys):
+    assert main(_argv(split, tmp_path, "--lora-dropout", "0")) == 4
+    assert "--lora-dropout" in capsys.readouterr().err

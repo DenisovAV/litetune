@@ -340,6 +340,31 @@ const Map<String, SectionHome> kSectionHomes = {
     docs: null,
     date: '2026-12-24',
   ),
+  'smolvlm2-500m-on-video-clevrer': (
+    models: ['smolvlm2-500m'],
+    docs: null,
+    date: '2026-12-28',
+  ),
+  'gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips': (
+    models: [
+      'gemma-4-e2b',
+      'gemma-4-e4b',
+      'nemotron-3-5-bolt-e2b',
+      'nemotron-3-5-bolt-e4b',
+    ],
+    docs: null,
+    date: '2026-12-26',
+  ),
+  'whisper-tiny-base-and-small-on-fleurs-in-eight-languages': (
+    models: ['whisper-tiny', 'whisper-base', 'whisper-small'],
+    docs: null,
+    date: '2026-12-31',
+  ),
+  'speech-to-text-whisper-on-fleurs-swahili': (
+    models: ['whisper-tiny', 'whisper-base', 'whisper-small'],
+    docs: null,
+    date: '2026-12-27',
+  ),
   'a-robot-policy-smolvla-in-libero': (
     models: ['smolvla'],
     docs: null,
@@ -349,6 +374,11 @@ const Map<String, SectionHome> kSectionHomes = {
     models: ['gr00t-n1-7'],
     docs: null,
     date: '2026-12-13',
+  ),
+  'a-robot-policy-π05-in-libero': (
+    models: ['pi05'],
+    docs: null,
+    date: '2026-12-25',
   ),
 };
 

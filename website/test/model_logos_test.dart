@@ -5,6 +5,7 @@ import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/model_logos.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:test/test.dart';
 
 /// A PNG's size, from its IHDR chunk.
@@ -20,6 +21,7 @@ void main() {
     ...LlmModels.measured,
     ...EmbeddingModels.measured,
     ...RobotModels.measured,
+    ...SpeechModels.measured,
   ];
 
   test('every card has a logo', () {
@@ -65,5 +67,12 @@ void main() {
     expect(nameOf('google/gemma-3-270m-it'), 'Gemma');
     expect(nameOf('google/embeddinggemma-2'), 'Gemma');
     expect(nameOf('nvidia/gr00t17-lerobot-libero_spatial-640'), 'Isaac GR00T');
+    for (final size in ['tiny', 'base', 'small']) {
+      expect(nameOf('openai/whisper-$size'), 'OpenAI');
+    }
+    expect(
+      nameOf('lerobot/pi05_libero_finetuned_v044'),
+      'Physical Intelligence',
+    );
   });
 }

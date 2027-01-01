@@ -33,6 +33,7 @@ const String kPypiUrl = 'https://pypi.org/project/litetune/';
 const List<String> kKeywords = [
   'fine-tuning',
   'LoRA',
+  'QLoRA',
   'LiteRT-LM',
   '.litertlm',
   'LiteRT',
@@ -42,6 +43,8 @@ const List<String> kKeywords = [
   'Qwen',
   'LFM2',
   'Nemotron',
+  'Granite',
+  'MiniCPM',
   'bge-small-en-v1.5',
   'embeddings',
   'quantization',
@@ -54,13 +57,19 @@ const List<String> kKeywords = [
   'onnxruntime-genai',
   'tool calling',
   'multimodal',
+  'vision-language model',
+  'SmolVLM2',
+  'InternVL3',
   'Android',
   'Flutter',
   'robotics',
   'VLA',
   'SmolVLA',
   'GR00T',
+  'π0.5',
   'LeRobot',
+  'Whisper',
+  'speech to text',
 ];
 
 /// The one sentence that says what litetune is, in the "X is a Y that Z"
@@ -74,9 +83,11 @@ const String kSummary =
     'runtimes — LiteRT-LM, as a whole model or a small LoRA file on a shared '
     'base, ONNX Runtime GenAI, or ONNX Runtime for an embedding model — '
     'and checks the converted file against the model it came from, on CPU, GPU '
-    'and NPU. A SmolVLA or GR00T N1.7 robot policy goes the same way, to LiteRT '
+    'and NPU. A SmolVLA, GR00T N1.7 or π0.5 robot policy goes the same way, to '
+    'LiteRT '
     'or ONNX, checked on its actions and on the tasks it completes in a '
-    'simulator.';
+    'simulator, and so does a Whisper speech-to-text model, checked on word '
+    'error rate.';
 
 /// Each page's `<title>` and meta description. Public because `/llms.txt`
 /// describes the pages with the same words.
@@ -91,7 +102,7 @@ const String kSummary =
 /// 155. It names
 /// the three runtimes `convert` writes for: LiteRT-LM and ONNX Runtime GenAI
 /// for a language model (`convert litertlm`, `convert onnx`), LiteRT for a
-/// robot policy (`convert litertlm` of SmolVLA or GR00T N1.7). It is the
+/// robot policy (`convert litertlm` of SmolVLA, GR00T N1.7 or π0.5). It is the
 /// page's `og:description` and `twitter:description` too ([seoHead] passes
 /// one string to all three), so a link preview and a results page say the
 /// same thing. It is not [kSummary]: that sentence describes the application
@@ -122,9 +133,9 @@ const String kMeasurementsTitle =
 /// bge-small-en-v1.5 are measured too and left out: naming them as well takes
 /// the description past 155 characters.
 const String kMeasurementsDescription =
-    'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 after '
-    'conversion for LiteRT-LM and ONNX, and VLA task success, with '
-    'intervals.';
+    'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5, EmbeddingGemma 2 and '
+    'Whisper after conversion for LiteRT-LM and ONNX, and VLA task success, '
+    'with intervals.';
 
 const String kModelsTitle =
     'Gemma, Qwen and other LLMs for LiteRT-LM and ONNX — litetune';
@@ -134,6 +145,9 @@ const String kEmbeddingsTitle =
 
 const String kRobotsTitle =
     'Robot policies (VLA) for LiteRT and ONNX — litetune';
+
+const String kSpeechTitle =
+    'Whisper speech to text for LiteRT-LM and ONNX — litetune';
 
 /// The families on the cards, in card order: each card's name without its
 /// size and variant -- `Gemma 3 270M` and `Gemma 3 1B` are `Gemma 3`.
@@ -192,12 +206,22 @@ final String kEmbeddingsDescription =
     'deciders, as a .litertlm or an ONNX graph, and checked against float on '
     'CPU and GPU.';
 
-/// SmolVLA and GR00T N1.7 converted to LiteRT and to ONNX and checked against
-/// the float policy offline and by task success in LIBERO (MEASUREMENTS.md
-/// measures both formats on both policies).
+/// SmolVLA, GR00T N1.7 and π0.5 converted to LiteRT and to ONNX and checked
+/// against the float policy offline and by task success in LIBERO
+/// (MEASUREMENTS.md: both formats on SmolVLA and GR00T in LIBERO; π0.5's
+/// four recipes against the float policy in `convert` and through offline
+/// `verify`, and its LiteRT and ONNX int8 in LIBERO).
 const String kRobotsDescription =
-    'SmolVLA and GR00T N1.7 robot policies, converted to LiteRT and ONNX, '
+    'SmolVLA, GR00T N1.7 and π0.5 robot policies, converted to LiteRT and ONNX, '
     'checked against the float policy offline and by task success in LIBERO.';
+
+/// Whisper tiny, base and small tuned with LoRA, converted to a .litertlm, to
+/// a bare .tflite and to ONNX and checked against the tuned checkpoint on word
+/// error rate (docs/tasks.md, *Speech to text: a Whisper*; `SpeechModels`).
+const String kSpeechDescription =
+    'Whisper tiny, base and small tuned on speech with LoRA, converted to '
+    '.litertlm, .tflite and ONNX, and checked against the tuned model on word '
+    'error rate.';
 
 /// A model page's `<h1>`, and its title before the site's name: the model,
 /// what litetune does to it, the formats it converts it to ([ModelFormat],
@@ -208,7 +232,8 @@ const String kRobotsDescription =
 /// run behind a card is a fine-tune, so the word is the run's; a robot
 /// policy's card is a checkpoint its publisher fine-tuned and litetune
 /// converted, so its page says "converted", and it measures task success in
-/// LIBERO's simulator rather than a cost on held-out rows.
+/// LIBERO's simulator rather than a cost on held-out rows. A Whisper's card is
+/// a run litetune tuned, so it takes the fine-tune shape.
 String modelPageHeading(ModelPageEntry entry) {
   final run = entry.run;
   final formats = _list([for (final format in run.formats) format.label]);
@@ -229,16 +254,25 @@ String modelPageTitle(ModelPageEntry entry) =>
 /// is a beans fine-tune, every other exact-text card a banking77 one and
 /// FunctionGemma's tool-call card a tool-call one (`model_pages_test.dart`
 /// holds each page's section to the word); the
-/// count is the card's own (`how`).
+/// count is the card's own (`how`), held-out rows or, for a Whisper, held-out
+/// clips.
 String modelPageDescription(ModelPageEntry entry) {
   final run = entry.run;
   final formats = _list([for (final format in run.formats) format.label]);
   final rows = RegExp(r'([\d,]+) held-out rows').firstMatch(run.how)?.group(1);
   final measured = rows == null ? '' : ' on $rows held-out rows';
+  final heldOutClips = RegExp(
+    r'([\d,]+) held-out [A-Za-z ]*clips',
+  ).firstMatch(run.how)?.group(1);
+  final clips = heldOutClips == null ? '' : ' on $heldOutClips held-out clips';
   return switch (entry.tab) {
     ModelsTab.llm =>
+      // A run tuned on text, pictures and clips has three held-out counts,
+      // which the card's own line names; the description names none.
       '${run.name} fine-tuned ${modelTask(run)}, converted to $formats: '
-          'conversion cost$measured, with intervals.',
+          'conversion cost'
+          '${run.how.contains('pictures and clips') ? '' : measured}, '
+          'with intervals.',
     // An embedding model with an ONNX file is one litetune exports from the
     // checkpoint itself; one without is grafted into Google's own .litertlm
     // (`embedding_models.py`: `EXPORT` writes both, `GRAFT` refuses ONNX).
@@ -252,14 +286,22 @@ String modelPageDescription(ModelPageEntry entry) {
     ModelsTab.robots =>
       '${run.name} converted by litetune to $formats: task success in LIBERO '
           'against the float policy, with intervals.',
+    ModelsTab.speech =>
+      '${run.name} converted by litetune to $formats: word error '
+          'rate$clips against the checkpoint it came from.',
   };
 }
 
 /// What a language model's measured run was fine-tuned for, from its scorer.
 String modelTask(MeasuredRun run) => run.how.startsWith('tool-call')
     ? 'for tool calls'
+    : run.how.startsWith('exact-text scoring of pictures') &&
+          run.how.contains('video clips')
+    ? 'on bean leaves and on video questions'
     : run.how.startsWith('exact-text scoring of pictures')
     ? 'to label images of bean leaves'
+    : run.how.startsWith('exact-text') && run.how.contains('pictures and clips')
+    ? 'on banking77, beans and Speech Commands'
     : run.how.startsWith('exact-text')
     ? 'as a banking77 intent classifier'
     : throw StateError('${run.name}: no task for the scorer "${run.how}"');
@@ -293,8 +335,8 @@ const String kQuickstartDescription =
 /// own and `/measurements` is where a score is read.
 const Map<String, String> kDocsTitles = {
   'data': 'Training data for litetune: JSONL rows, LeRobot episodes',
-  'models': 'Models litetune takes: LLMs, embeddings, VLAs, images, audio',
-  'tasks': 'Tuning, JSON, tool calls, decisions, robot actions: litetune',
+  'models': 'Models: LLMs, embeddings, Whisper, VLAs, image, audio, video',
+  'tasks': 'Tuning, JSON, tool calls, decisions, speech, robot actions',
   'formats': 'What litetune ships: .litertlm, ONNX, LoRA, NPU, LiteRT',
   'apps': 'Load a litetune model in your app: runtimes and setup',
   'verify': 'What litetune verify checks against the float model',
@@ -309,16 +351,16 @@ const Map<String, String> kDocsDescriptions = {
       'episode.',
   'models':
       'Which language models each litetune path accepts, the embedding '
-      'models, SmolVLA and GR00T N1.7 robot policies, and rows with an image '
-      'or an audio clip.',
+      'models, Whisper, SmolVLA, GR00T N1.7 and π0.5, and rows with images, '
+      'audio or video.',
   'tasks':
-      'How to tune (full, LoRA, QLoRA, a LoRA file) and what the model does: '
-      'prompt to completion, JSON by a schema, tool calls, decisions, robot '
-      'actions.',
+      'How to tune (full, LoRA, QLoRA, a LoRA file) and what a model does: '
+      'completion, JSON by a schema, tool calls, decisions, speech to text, '
+      'robot actions.',
   'formats':
       'The .litertlm file and its precisions, the bundle step, ONNX folders, '
-      'LoRA files, NPU targets, Gemma 4 towers, and a robot '
-      "policy's LiteRT and ONNX files.",
+      'LoRA files, NPU targets, Gemma 4 towers, Whisper, and LiteRT and ONNX '
+      'for VLAs.',
   'apps':
       'Which runtimes and apps load what litetune converts, what the app sets '
       'up, holding a reply to a schema, and serving a tool-calling model.',
@@ -326,9 +368,9 @@ const Map<String, String> kDocsDescriptions = {
       'How verify compares a converted model with the float model, how to see '
       'which held-out rows were wrong, and what litetune checks for you.',
   'limitations':
-      "What is broken, the limits on litetune's numbers, the conditions on a "
-      '4-bit base, int4 by GPTQ, Qwen 3.5, Gemma 4, Bolt, LFM and VLAs, what '
-      'is not built.',
+      'What is broken, the limits on the numbers, the conditions on a 4-bit '
+      'base, int4 by GPTQ, Qwen 3.5, Gemma 4, Bolt, LFM, Whisper and VLAs, '
+      'what is not built.',
   'reference':
       'Install in detail, the runtime each litetune version measures on, the '
       'device each stage uses, LoRA on a 4-bit base (QLoRA), --resume, flags and exit '

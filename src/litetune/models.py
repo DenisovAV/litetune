@@ -491,12 +491,12 @@ class ModelRules:
     # split, for a family whose state a session on a shared Engine may not
     # reset; empty for every other family. A decision for such a family is
     # scored on an Engine of its own per option, never rewound
-    # (`decision_verify.METHOD_FRESH_ENGINE`), and its section says so.
+    # (`decision_section.METHOD_FRESH_ENGINE`), and its section says so.
     engine_per_prompt_reason: str = ""
     # Why a score the runtime computes after rewinding a session -- a decision's
     # options, a LoRA file's twin -- is not taken for this family, where verify
     # still shares one Engine across prompts; empty for every other family. Such
-    # scoring then goes an Engine per option (`decision_verify.METHOD_FRESH_ENGINE`),
+    # scoring then goes an Engine per option (`decision_section.METHOD_FRESH_ENGINE`),
     # as for a family with an `engine_per_prompt_reason`.
     rewind_refused_reason: str = ""
     # Whether this family's packed template ends every generation prompt by opening
@@ -741,13 +741,17 @@ _NO_CONTAINER_GRANITE = (
 )
 
 # And the one family that mapping does not cover at all.
-# Sourced: google-ai-edge/LiteRT-LM#3165, open, and its fix #3945, closed unmerged on
-# 2026-10-21 because the change moved to an internal CL that has not landed.
+# Sourced: google-ai-edge/LiteRT-LM#3165, open; e1f86b05 (from #3945, in v0.20.0 and v0.21.0);
+# and v0.21.0's `llm_litert_compiled_model_executor.cc`: `Reset()` resets the state buffers,
+# `RestoreContext` and `SetCurrentStep` reach it at step 0, and for a step between 0 and the last
+# one `SetCurrentStep` moves `current_step` and leaves the buffers. The prompts one Engine
+# answered otherwise before v0.20.0: MEASUREMENTS.md, "A shared Engine carries Qwen 3.5's state".
 _ENGINE_PER_PROMPT_REASON = (
-    "Qwen3.5's gated-delta-net layers carry recurrent state, and on a shared LiteRT-LM Engine "
-    "a new conversation that shares a prefix with the previous one skips the shared tokens and "
-    "rewinds only the step counter, not that state, so it can continue from the previous "
-    "conversation's (google-ai-edge/LiteRT-LM#3165, open; its fix, #3945, has not landed): "
+    "Qwen3.5's gated-delta-net layers carry recurrent state. LiteRT-LM v0.20.0 zeroes it for a "
+    "new conversation and a rewind to step 0 (e1f86b05); as of v0.21.0 a rewind to a later step "
+    "moves the step counter and not that state, so what follows continues from a state the "
+    "rewind should have taken back (google-ai-edge/LiteRT-LM#3165, open). Before v0.20.0 a new "
+    "conversation on a shared Engine could continue from the previous one's state too, and "
     "held-out prompts share their instructions, so one answer could depend on the prompts "
     "scored before it. verify builds an Engine for every "
     "prompt and closes it before the next, which costs an engine load per prompt and is "
@@ -1988,6 +1992,22 @@ _SMOLVLM2_NO_TOOL_PATH_REASON = (
     "train or for the runtime to read"
 )
 
+# The cache every SmolVLM2-500M bundle is exported with, text-only ones too: the checkpoint
+# takes video, and a bundle is given whatever the application sends it.
+SMOLVLM2_CACHE_LENGTH = "8192"
+
+# Sourced: tests/fixtures/hf_configs/HuggingFaceTB--SmolVLM2-500M-Video-Instruct.json, the
+# checkpoint's config.json at 4cde9d20 (`text_config.max_position_embeddings` 8192), and
+# `llm_video.SMOLVLM2_500M_VIDEO` (64 frames, 64 soft tokens and 3 markers each).
+_SMOLVLM2_CACHE_REASON = (
+    "the checkpoint takes video, and its own recipe gives up to 64 frames of 64 soft tokens and "
+    "three markers each: 4,288 tokens before the timestamps and the question between them, "
+    "already more than the 4096 litetune otherwise exports (EXPORTER_SETTINGS). "
+    "8192 is the checkpoint's text_config.max_position_embeddings (config.json at 4cde9d20). "
+    "Every bundle gets it, text-only ones too, because an application can send a bundle any "
+    "input its checkpoint takes"
+)
+
 # Sourced: HuggingFaceTB/SmolVLM2-500M-Video-Instruct's int8 export for text alone through
 # `fast_vlm_export.SMOLVLM2_SOURCE` on 2026-12-23.
 _SMOLVLM2_TEXT_EXTENSION_REASON = (
@@ -3044,6 +3064,9 @@ RULES: tuple[ModelRules, ...] = (
                 value=packaged_template(SMOLVLM2_TEMPLATE_FILE),
                 reason=_SMOLVLM2_TEMPLATE_REASON,
             ),
+            RequiredFlag(
+                name="--cache_length", value=SMOLVLM2_CACHE_LENGTH, reason=_SMOLVLM2_CACHE_REASON
+            ),
         ),
         lora_container="text_model",
         lora_container_reason=_SMOLVLM2_LORA_CONTAINER_REASON,
@@ -3713,6 +3736,12 @@ def identify(model: str) -> ModelRules | None:
     """
     hint = hint_for(model)
     return rules_for_hint(hint)
+
+
+def identify_name(name: str) -> ModelRules | None:
+    """`identify` of `name` as a name alone, never read as a local folder: what the rules say
+    of a Hub id whatever the working directory holds."""
+    return rules_for_hint(ModelHint(model=name, text=_normalise(name)))
 
 
 def identify_trained_from(base: str) -> ModelRules | None:

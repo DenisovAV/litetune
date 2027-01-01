@@ -259,14 +259,117 @@ def test_a_run_json_that_does_not_describe_this_run_fails(phone, tmp_path, chang
     assert says in gen.mode(llm_npu_verify.TEXT_MODE).failure
 
 
-def test_the_prefill_count_is_the_last_turns_and_a_missing_one_is_said(phone, tmp_path):
+def _thinking(prompt: str, constrained: bool) -> dict[str, Any]:
+    # Qwen3-0.6B's reply on the NPU with its thought turned off: an empty thought, two newlines.
+    return {**_answer(prompt, constrained), "channels": {"thought": "\n\n"}}
+
+
+def test_the_prompts_prefill_is_every_turn_but_the_one_after_the_thought(phone, tmp_path):
+    phone.reply_for = _thinking
     phone.benchmark_for[llm_npu_verify.TEXT_MODE] = {
-        "prefill": [{"tokens": 128, "tps": 1.0}, {"tokens": 7, "tps": 1.0}]
+        "prefill": [{"tokens": 41, "tps": 1.0}, {"tokens": 5, "tps": 1.0}]
     }
     gen = _generation(phone, tmp_path)
     gen.run(PROMPTS)
-    assert {r.prefill_tokens for r in gen.mode(llm_npu_verify.TEXT_MODE).rows} == {7}
+    rows = gen.mode(llm_npu_verify.TEXT_MODE).rows
+    assert {(r.prefill_tokens, r.prefill_turns, r.after_thought) for r in rows} == {
+        (41, (41, 5), 5)
+    }
+    assert llm_npu_verify._engine(gen, llm_npu_verify.TEXT_MODE)[
+        "rows_prefilling_after_the_thought"
+    ] == len(PROMPTS)
 
+
+def test_a_later_turn_without_a_thought_counts_as_the_prompts(phone, tmp_path):
+    phone.benchmark_for[llm_npu_verify.TEXT_MODE] = {
+        "prefill": [{"tokens": 41, "tps": 1.0}, {"tokens": 3, "tps": 1.0}]
+    }
+    gen = _generation(phone, tmp_path)
+    gen.run(PROMPTS)
+    rows = gen.mode(llm_npu_verify.TEXT_MODE).rows
+    assert {(r.prefill_tokens, r.after_thought) for r in rows} == {(44, None)}
+    assert (
+        llm_npu_verify._engine(gen, llm_npu_verify.TEXT_MODE)["rows_prefilling_after_the_thought"]
+        == 0
+    )
+
+
+def test_a_thinking_reply_with_one_prefill_turn_counts_that_turn(phone, tmp_path):
+    phone.reply_for = _thinking
+    phone.benchmark_for[llm_npu_verify.TEXT_MODE] = {"prefill": [{"tokens": 41, "tps": 1.0}]}
+    gen = _generation(phone, tmp_path)
+    gen.run(PROMPTS)
+    rows = gen.mode(llm_npu_verify.TEXT_MODE).rows
+    assert {(r.prefill_tokens, r.after_thought) for r in rows} == {(41, None)}
+
+
+def test_an_empty_channel_is_no_thought(phone, tmp_path):
+    phone.reply_for = lambda p, c: {**_answer(p, c), "channels": {"thought": ""}}
+    phone.benchmark_for[llm_npu_verify.TEXT_MODE] = {
+        "prefill": [{"tokens": 41, "tps": 1.0}, {"tokens": 3, "tps": 1.0}]
+    }
+    gen = _generation(phone, tmp_path)
+    gen.run(PROMPTS)
+    rows = gen.mode(llm_npu_verify.TEXT_MODE).rows
+    assert {(r.prefill_tokens, r.after_thought) for r in rows} == {(44, None)}
+
+
+def _row(**over: Any) -> dict[str, Any]:
+    return {"index": 0, "rendered": "r", "ids": [1, 2], "reply": None, "ms": 1.0, **over}
+
+
+@pytest.mark.parametrize(
+    "prefill",
+    [
+        [],
+        [{"tps": 1.0}, {"tokens": 5}],
+        [{"tokens": None}, {"tokens": 5}],
+        [{"tokens": True}, {"tokens": 5}],
+        [{"tokens": "128"}, {"tokens": 5}],
+        [5, {"tokens": 5}],
+        {"tokens": 5},
+        None,
+    ],
+)
+def test_a_prefill_turn_without_a_count_is_said_and_no_other_turn_stands_in(prefill):
+    row = llm_npu_verify.PhoneRow.read(0, _row(benchmark={"prefill": prefill}), {})
+    assert row.prefill_tokens is None and row.prefill_turns == ()
+    assert row.benchmark_error and "names no prefill count" in row.benchmark_error
+
+
+def test_a_prefill_turn_of_no_tokens_is_a_count():
+    row = llm_npu_verify.PhoneRow.read(0, _row(benchmark={"prefill": [{"tokens": 0}]}), {})
+    assert row.prefill_tokens == 0 and row.benchmark_error is None
+
+
+def test_the_turn_after_the_thought_is_the_last_one():
+    reply = json.dumps({"role": "assistant", "content": "x", "channels": {"thought": "t"}})
+    turns = [{"tokens": 41}, {"tokens": 3}, {"tokens": 5}]
+    row = llm_npu_verify.PhoneRow.read(0, _row(reply=reply, benchmark={"prefill": turns}), {})
+    assert (row.prefill_tokens, row.prefill_turns, row.after_thought) == (44, (41, 3, 5), 5)
+
+
+def test_the_runners_own_benchmark_error_is_kept():
+    row = llm_npu_verify.PhoneRow.read(
+        0, _row(benchmark={"prefill": []}, benchmark_error="get_benchmark_info failed"), {}
+    )
+    assert row.benchmark_error == "get_benchmark_info failed"
+    row = llm_npu_verify.PhoneRow.read(0, _row(benchmark=None, conversation_error="no memory"), {})
+    assert row.benchmark_error is None and row.prefill_tokens is None
+
+
+@pytest.mark.parametrize("later", [None, "5", {"tps": 1.0}, "garbage"])
+def test_a_later_turn_without_a_count_is_said(phone, tmp_path, later):
+    phone.reply_for = _thinking
+    turn = later if not isinstance(later, str) or later == "garbage" else {"tokens": later}
+    phone.benchmark_for[llm_npu_verify.TEXT_MODE] = {"prefill": [{"tokens": 41}, turn]}
+    gen = _generation(phone, tmp_path)
+    gen.run(PROMPTS)
+    rows = gen.mode(llm_npu_verify.TEXT_MODE).rows
+    assert all(r.prefill_tokens is None and r.benchmark_error for r in rows)
+
+
+def test_a_missing_benchmark_is_said(phone, tmp_path):
     other = tmp_path / "b"
     other.mkdir()
     phone.benchmark_for[llm_npu_verify.TEXT_MODE] = None
@@ -577,6 +680,35 @@ def test_equal_renderings_and_prefill_counts_pass_on_every_prompt(phone, tmp_pat
     check = comparison.check()
     assert check.outcome.value == "passed", check.detail
     assert comparison.prefill_sent == 3 and len(comparison.prefill) == 3
+
+
+def test_a_prefill_after_the_thought_channel_closes_is_not_read_as_the_prompts(phone, tmp_path):
+    # Qwen3-0.6B on the NPU (LiteRT-LM 0.21.0): every reply's benchmark held the prompt's turn,
+    # then one of 4-5 tokens after its thought channel closed.
+    phone.reply_for = _thinking
+    phone.later_prefills[llm_npu_verify.TEXT_MODE] = [5]
+    comparison = _probe(phone, tmp_path, _reference).observe(PROMPTS)
+    check = comparison.check()
+    assert check.outcome.value == "passed", check.detail
+    assert comparison.prefill_sent == 3 and len(comparison.prefill) == 3
+
+
+@pytest.mark.parametrize(
+    ("thinking", "extra", "later"),
+    [
+        (False, 0, [3]),  # a turn of its own with no thought to explain it
+        (True, 1, [5]),  # a token outside the rendering, then the thought's turn
+        (True, 0, [3, 5]),  # a turn of its own before the thought's
+    ],
+)
+def test_tokens_the_runtime_prefills_in_a_later_turn_fail(phone, tmp_path, thinking, extra, later):
+    if thinking:
+        phone.reply_for = _thinking
+    phone.extra_prefill[llm_npu_verify.TEXT_MODE] = extra
+    phone.later_prefills[llm_npu_verify.TEXT_MODE] = later
+    comparison = _probe(phone, tmp_path, _reference).observe(PROMPTS)
+    assert comparison.check().outcome.value == "failed"
+    assert {m.kind for m in comparison.mismatches} == {"prefill"}
 
 
 def test_a_token_the_runtime_prefills_outside_the_rendering_fails(phone, tmp_path):

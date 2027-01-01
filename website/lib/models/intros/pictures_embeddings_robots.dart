@@ -127,7 +127,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "smolvlm2-500m": (
     about:
-        "SmolVLM2-500M-Video is a multimodal model developed by Hugging Face that takes images and text and generates text, for tasks such as answering questions about media, comparing visual content or transcribing text from images. It is based on Idefics3, with SigLIP as its image encoder and SmolLM2 as its text decoder. Its config gives the text model a context of 8,192 tokens, and the card lists English as its language.",
+        "SmolVLM2-500M-Video is a multimodal model developed by Hugging Face that takes videos, images and text and generates text, for tasks such as answering questions about media, comparing visual content or transcribing text from images. It is based on Idefics3, with SigLIP as its image encoder and SmolLM2 as its text decoder. Its config gives the text model a context of 8,192 tokens, and the card lists English as its language.",
     licence: (
       name: "Apache License 2.0",
       link: "https://www.apache.org/licenses/LICENSE-2.0",
@@ -184,6 +184,45 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
             verdict: CostVerdict.noise,
             source:
                 "three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b",
+          ),
+        ],
+      ),
+      (
+        text:
+            "Fine-tuned with LoRA on its text decoder on CLEVRER's descriptive questions about 101 clips, split by clip, 797 rows for training and 307 held out, each asked to answer in one word: the float model answered 0.4984 of the 307 held-out rows exactly in transformers.",
+        sources: ["smolvlm2-500m-on-video-clevrer"],
+        rows: [
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro CPU",
+            precision: "int8",
+            float: "0.4984",
+            cost: "−0.0261 [−0.0625, +0.0082]",
+            verdict: CostVerdict.noise,
+            source: "smolvlm2-500m-on-video-clevrer",
+          ),
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro CPU",
+            precision: "int4 by GPTQ",
+            float: "0.4984",
+            cost: "+0.0065 [−0.0310, +0.0445]",
+            verdict: CostVerdict.noise,
+            source: "smolvlm2-500m-on-video-clevrer",
+          ),
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro GPU",
+            precision: "int8",
+            float: "0.4984",
+            cost: "−0.0098 [−0.0405, +0.0197]",
+            verdict: CostVerdict.noise,
+            source: "smolvlm2-500m-on-video-clevrer",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI, Apple M5 Pro CPU",
+            precision: "int8, `cpu-int8` folder",
+            float: "0.4984",
+            cost: "0.0000 [−0.0235, +0.0235]",
+            verdict: CostVerdict.noise,
+            source: "smolvlm2-500m-on-video-clevrer",
           ),
         ],
       ),
@@ -542,7 +581,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
         rows: [
           (
             runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
-            precision: "int4 by GPTQ, tuned on a GPU",
+            precision: "int4 as litetune 0.13.0–0.13.3 wrote it on a GPU",
             float: "0.8350",
             cost: "−0.0075 ±0.0357",
             verdict: CostVerdict.noise,
@@ -550,7 +589,8 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
-            precision: "int4 by GPTQ, some layers kept at int8",
+            precision:
+                "int4 as litetune 0.13.0–0.13.3 wrote it without a GPU, some layers at int8",
             float: "0.8350",
             cost: "−0.0100 ±0.0346",
             verdict: CostVerdict.noise,
@@ -590,7 +630,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
           ),
           (
             runtime: "ONNX Runtime 1.32.0, x86-64 CPU",
-            precision: "int4 by GPTQ, tuned on a GPU",
+            precision: "int4 as litetune 0.13.0–0.13.3 wrote it on a GPU",
             float: "0.8350",
             cost: "−0.0050 ±0.0353",
             verdict: CostVerdict.noise,
@@ -598,7 +638,8 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
           ),
           (
             runtime: "ONNX Runtime 1.32.0, x86-64 CPU",
-            precision: "int4 by GPTQ, some layers kept at int8",
+            precision:
+                "int4 as litetune 0.13.0–0.13.3 wrote it without a GPU, some layers at int8",
             float: "0.8350",
             cost: "−0.0050 ±0.0318",
             verdict: CostVerdict.noise,
@@ -648,7 +689,8 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.3.0, x86-64 CPU",
-            precision: "int4, `dynamic_wi4b32_fb8_emb8_afp32`",
+            precision:
+                "int4 as a litetune 0.11.2 development build wrote it, `dynamic_wi4b32_fb8_emb8_afp32`",
             float: "0.93",
             cost: "−0.0100 ±0.0519",
             verdict: CostVerdict.noise,
@@ -690,5 +732,39 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
       ),
     ],
     headline: "int4 (LiteRT): −0.0100 ±0.0519",
+  ),
+  "pi05": (
+    about:
+        "π0.5 is a Vision-Language-Action (VLA) model with open-world generalization from Physical Intelligence, co-trained on robot demonstrations and large-scale multimodal data, and this checkpoint, trained and evaluated on LIBERO tasks, is a LeRobot fine-tune of lerobot/pi05_libero_base on HuggingFaceVLA/libero. It takes camera images of 256×256 pixels, a robot state of 8 values and a language instruction, and returns a chunk of 50 actions of 7 values each by flow matching; its config builds it on PaliGemma's gemma_2b with a gemma_300m action expert.",
+    licence: (
+      name: "Gemma Terms of Use",
+      link: "https://ai.google.dev/gemma/terms",
+    ),
+    tasks: [
+      (
+        text:
+            "LeRobot's own fine-tune, converted in four recipes and measured by task success in LIBERO's four suites, 400 episodes a side, its LiteRT and ONNX int8 on an x86-64 CPU. The float policy, in torch on the CPU, succeeded in 0.9600 of its episodes.",
+        sources: ["a-robot-policy-π05-in-libero"],
+        rows: [
+          (
+            runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
+            precision: "int8, `dynamic_wi8_flat16_afp32`",
+            float: "0.9600",
+            cost: "−0.0125 ±0.0177",
+            verdict: CostVerdict.noise,
+            source: "a-robot-policy-π05-in-libero",
+          ),
+          (
+            runtime: "ONNX Runtime 1.32.0, x86-64 CPU",
+            precision: "int8, `matmul_nbits_int8_b32`",
+            float: "0.9600",
+            cost: "−0.0050 ±0.0170",
+            verdict: CostVerdict.noise,
+            source: "a-robot-policy-π05-in-libero",
+          ),
+        ],
+      ),
+    ],
+    headline: "int8 (LiteRT): −0.0125 ±0.0177",
   ),
 };

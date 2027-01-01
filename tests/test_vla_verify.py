@@ -15,13 +15,14 @@ import subprocess
 import sys
 import types
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from vla_processors import write_processors
 
+from litetune import container as containers
 from litetune import vla_verify
 from litetune.checks import Outcome
 from litetune.events import Event, EventStream
@@ -70,9 +71,16 @@ class FakeEnv:
     """A stage environment that runs nothing: `handler` returns what the script would write."""
 
     def __init__(
-        self, name: str, handler: Handler, ready: bool = True, refusal: str | None = None
+        self,
+        name: str,
+        handler: Handler,
+        ready: bool = True,
+        refusal: str | None = None,
+        stderr: str = "",
     ) -> None:
         self.name = name
+        # What the script's runtime writes on stderr, a GPU adapter line among it.
+        self._stderr = stderr
         self._handler = handler
         self._ready = ready
         self._refusal = refusal
@@ -105,7 +113,8 @@ class FakeEnv:
         code, report = self._handler(spec)
         if report is not None:
             Path(spec["report"]).write_text(json.dumps(report), encoding="utf-8")
-        return subprocess.CompletedProcess(args, code, "", "" if code == 0 else "boom")
+        said = self._stderr + ("" if code == 0 else "boom")
+        return subprocess.CompletedProcess(args, code, "", said)
 
 
 def sample(
@@ -179,6 +188,8 @@ STEP_LIMITS = {"libero_spatial": 280, "libero_object": 280, "libero_goal": 300, 
 
 
 PROCESSOR_COMMIT = "5f2b0c1d" * 5
+TOKENIZER_COMMIT = "35e4f464" * 5
+TOKENIZER_FINGERPRINT = "ab" * 32
 
 
 def listing(
@@ -266,6 +277,16 @@ def sim_handler(
                 # A GR00T listing resolves its processor model's commit (`list_tasks`).
                 pinned = {"model": spec["groot_processor_model"], "revision": PROCESSOR_COMMIT}
                 report = {**report, "groot_processor": pinned}
+            if spec.get("pi05_tokenizer_model") and "pi05_tokenizer" not in report:
+                # A π0.5 listing resolves its tokenizer's commit (`list_tasks`).
+                pinned = {
+                    "source": "hub",
+                    "model": spec["pi05_tokenizer_model"],
+                    "requested": None,
+                    "revision": TOKENIZER_COMMIT,
+                    "fingerprint": TOKENIZER_FINGERPRINT,
+                }
+                report = {**report, "pi05_tokenizer": pinned}
             return 0, report
         told = spec.get("reference_device" if spec["side"] == "reference" else "candidate_device")
         ran = device or told or "cpu"
@@ -693,6 +714,41 @@ def test_gate_agrees_with_verify_gate_everywhere(threshold: float | None, tmp_pa
             assert gate(cost, threshold)[0] is expected, (value, ci95, threshold)
 
 
+# Four of 100 rows lost and none won: 0.04 within [+0.0015, +0.0984], and its mirror. The
+# interval is not symmetric, so value ± ci95 (ci95 the larger side, 0.0584) reads another
+# verdict on each: these are the cases where a gate reading it would be wrong.
+_LOST_FOUR = ([True] * 100, [False] * 4 + [True] * 96)
+
+
+@pytest.mark.parametrize(
+    ("mirror", "threshold", "status"),
+    [
+        (False, 0.0, Status.FAILED_GATE),  # lower +0.0015 is above 0; value - ci95 is not
+        (True, 0.01, Status.PASSED),  # upper -0.0015 is within 0.01; value + ci95 is not
+        (True, 0.0, Status.PASSED),
+    ],
+)
+def test_both_gates_read_an_asymmetric_interval_by_its_ends(
+    mirror: bool, threshold: float, status: Status, tmp_path: Path
+) -> None:
+    from litetune.metrics import paired_difference
+
+    a, b = _LOST_FOUR
+    cost = paired_difference(b, a) if mirror else paired_difference(a, b)
+    assert cost.value - cost.ci95 < cost.lower or cost.upper < cost.value + cost.ci95
+    got, check, _ = gate(cost, threshold)
+    assert got is status and check is not None
+    shown = f"{cost.lower:+.4f}..{cost.upper:+.4f}"
+    assert shown in check.detail and "±" not in check.detail
+    verify_request = VerifyRequest(
+        model=tmp_path / "m", reference="r", data=tmp_path / "d", max_conversion_cost=threshold
+    )
+    run = _Run(request=verify_request, events=EventStream(echo_json=False))
+    assert _gate(run, verify_request, cost) is status
+    (entry,) = run.manifest["gates"]
+    assert shown in entry["detail"] and "±" not in entry["detail"]
+
+
 @pytest.mark.parametrize(
     ("successes", "floored"), [(0, True), (20, True), (21, False), (400, False)]
 )
@@ -873,6 +929,11 @@ def test_the_closed_loop_decides_the_verdict(
     assert metric[0].data["value"] == pytest.approx(drop / 400)
     # d/400 > 1.96·√d/400 exactly when d > 3.84
     assert metric[0].data["resolved"] is (drop >= 4)
+    drop_entry = closed["success_drop"]
+    assert (metric[0].data["low"], metric[0].data["high"]) == (
+        pytest.approx(drop_entry["low"], abs=1e-6),
+        pytest.approx(drop_entry["high"], abs=1e-6),
+    )
 
 
 def test_manifest_shape(tmp_path: Path) -> None:
@@ -1121,19 +1182,20 @@ def test_a_threshold_on_a_floored_reference_is_a_harness_outcome(tmp_path: Path)
 
 @pytest.mark.parametrize(
     "threshold, status",
-    [(0.0, Status.INCONCLUSIVE), (0.005, Status.INCONCLUSIVE), (0.0075, Status.PASSED)],
+    [(0.0, Status.INCONCLUSIVE), (0.0094, Status.INCONCLUSIVE), (0.0096, Status.PASSED)],
 )
 def test_no_discordant_episode_does_not_prove_a_zero_cost(threshold, status) -> None:
     from litetune.metrics import paired_difference
 
     same = [True] * 330 + [False] * 70
     cost = paired_difference(same, same)
-    # The shared helper gives the rule of three itself now (`metrics.paired_difference`).
-    assert cost.discordant == 0 and cost.ci95 == pytest.approx(3 / 400)
+    # The shared helper's interval reaches z²/(n + z²) here (`metrics.paired_difference`).
+    reach = Z95**2 / (400 + Z95**2)
+    assert cost.discordant == 0 and cost.upper == pytest.approx(reach)
     got, check, entry = vla_verify.gate(cost, threshold)
     assert got is status
-    assert entry["ci95"] == pytest.approx(3 / 400)
-    assert entry["ci95_rule"].startswith("rule of three")
+    assert entry["ci95"] == pytest.approx(reach, abs=1e-6)
+    assert entry["ci95_rule"].startswith("Tango's score interval")
 
 
 def test_with_discordant_episodes_the_gate_reads_the_paired_interval() -> None:
@@ -1143,7 +1205,12 @@ def test_with_discordant_episodes_the_gate_reads_the_paired_interval() -> None:
     b = [False] * 4 + [True] * 326 + [False] * 70
     cost = paired_difference(a, b)
     _, _, entry = vla_verify.gate(cost, 0.5)
-    assert entry["ci95"] == cost.ci95 and entry["ci95_rule"].startswith("McNemar")
+    assert entry["ci95"] == pytest.approx(cost.ci95, abs=1e-6)
+    assert entry["ci95_rule"].startswith("Tango's score interval")
+    assert (entry["low"], entry["high"]) == (
+        pytest.approx(cost.lower, abs=1e-6),
+        pytest.approx(cost.upper, abs=1e-6),
+    )
 
 
 def test_both_sides_at_the_ceiling_are_gated_with_a_note(tmp_path: Path) -> None:
@@ -1363,7 +1430,7 @@ def test_summarise_reads_a_measured_manifest(tmp_path: Path) -> None:
     assert text.startswith(f"status: {result.status.value}")
     assert "offline normalized: mean |Δ|" in text
     assert "LIBERO success, reference: 1 ±0" in text
-    assert "success drop: 0.05 ±" in text
+    assert "success drop: 0.05 [+" in text
     assert "discordant; resolved)" in text
     assert "gate conversion_cost: could_not_check" in text
 
@@ -3550,7 +3617,9 @@ def test_a_resolved_success_drop_is_said_loudly_and_leaves_the_status_alone(
     assert drop["resolved"] and drop["value"] == pytest.approx(0.25)
     assert result.status is Status.PASSED
     (loud,) = [t for t in result.manifest["limitations"] if t.startswith(COST_RESOLVED)]
-    assert loud.startswith(f"{COST_RESOLVED}: ONNX fp32 loses 0.2500 of LIBERO task success (±")
+    assert loud.startswith(
+        f"{COST_RESOLVED}: ONNX fp32 loses 0.2500 of LIBERO task success (95 % interval [+"
+    )
     assert "100 discordant" in loud and "not a drop-in replacement" in loud
     lines = vla_verify.summarise(result.manifest)
     assert lines[1] == f"  ⚠ {loud}"
@@ -3594,3 +3663,488 @@ def test_unmatched_cameras_carry_the_limitations_every_missing_closed_loop_carri
     result = run_vla_verify(request(tree, ok_offline(), sim))
     for text in vla_verify.LIMITATIONS[2:]:
         assert text in result.manifest["limitations"]
+
+
+# -- the closed loop in a container (`litetune.container`) ----------------------------------------
+
+
+def _smoke(reference_finishes: bool = True, candidate_finishes: bool = True):
+    keys = [(s, 0, 0) for s in LIBERO_SUITES]
+    return (
+        episodes({k: reference_finishes for k in keys}),
+        episodes({k: candidate_finishes and k[0] != "libero_10" for k in keys}),
+    )
+
+
+def _in_container(
+    tmp_path: Path, monkeypatch, handler, tree_root: Path | None = None, **overrides: Any
+):
+    from test_container import FakeDocker
+
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    fake = FakeDocker()
+    inside = FakeEnv("vla-sim", handler)
+    mounts: list[list[tuple[str, bool]]] = []
+
+    def entry(rest, made):
+        if rest[0] == "provision":
+            answer = {"ready": True, "identity": "simid", "machine": "aarch64", "versions": {}}
+            return subprocess.CompletedProcess(rest, 0, json.dumps(answer), "")
+        assert rest[:3] == ["run", "vla-sim", "--"], rest
+        mounts.append(made["mounts"])
+        return inside.run(rest[3:])
+
+    fake.entry = entry
+    fields = {"sim_env": None, "platform": "darwin", "docker": fake.docker, **overrides}
+    tree = make_tree(tree_root or tmp_path)
+    return request(tree, ok_offline(), **fields), inside, mounts, fake
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_on_a_mac_with_docker_the_closed_loop_runs_the_smoke_protocol(tmp_path, monkeypatch):
+    req, inside, mounts, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "smoke", closed.get("reason")
+    assert closed["protocol"]["protocol"] == "smoke" and closed["episodes"] == 4
+    assert closed["finished"] == {"reference": 4, "candidate": 3}
+    assert "success" not in closed and "success_drop" not in closed
+    rollouts = [s for s in inside.specs if s["mode"] == "rollouts"]
+    assert {s["side"] for s in rollouts} == {"reference", "candidate"}
+    for spec in rollouts:
+        assert spec["episodes_per_task"] == 1
+        assert set(spec["tasks_per_suite"].values()) == {1}
+    (gate,) = [g for g in result.manifest["gates"] if g["name"] == "conversion_cost"]
+    assert gate["outcome"] == Outcome.UNCHECKED.value and gate["detail"] == vla_verify.SMOKE_GATE
+    assert vla_verify.SMOKE_LIMITATION in result.manifest["limitations"]
+    assert result.status is Status.UNMEASURED
+    container_record = result.manifest["container"]
+    assert container_record["platform"] == "linux/arm64" and container_record["emulated"] is False
+    lines = "\n".join(vla_verify.summarise(result.manifest))
+    assert "smoke protocol in a linux/arm64 container" in lines
+    assert "libero_10 task 0" in lines and "candidate did not finish" in lines
+    assert "success" not in lines.lower().split("smoke")[1], "never a success rate"
+    assert not any(line.rstrip().endswith("—") for line in lines.splitlines())
+    assert "closed loop: smoke" not in lines, "the smoke lines say it, once"
+    work = str(tmp_path / "cache" / "container-work")
+    for one in mounts:
+        # One written folder, the run's own; the reference and hub caches stay the host's.
+        (written,) = [f for f, ro in one if not ro]
+        assert Path(written).parent == Path(work)
+        assert not any(f.startswith(str(tmp_path / "hub")) for f, _ in one)
+        assert not any(f == str(Path.home()) for f, _ in one)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_relative_paths_reach_the_container_as_absolute_ones(tmp_path, monkeypatch):
+    # The container starts in its own working folder: a relative path names nothing there.
+    req, inside, mounts, _ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.chdir(tmp_path)
+    req = replace(
+        req,
+        model=Path(os.path.relpath(req.model, tmp_path)),
+        reference=Path(os.path.relpath(req.reference, tmp_path)),
+    )
+    result = run_vla_verify(req)
+    assert result.manifest["closed_loop"]["status"] == "smoke"
+    for spec in inside.specs:
+        assert Path(spec["policy"]).is_absolute()
+        for key in ("onnx", "litert"):
+            if key in spec:
+                assert Path(spec[key]).is_absolute(), (key, spec[key])
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_the_closed_loop_in_a_container_gets_the_cpus_of_dockers_machine(tmp_path, monkeypatch):
+    monkeypatch.setattr(vla_verify._os, "cpu_count", lambda: 32)
+    req, inside, *_ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    result = run_vla_verify(req)
+    rollouts = [s for s in inside.specs if s["mode"] == "rollouts"]
+    assert rollouts and {s["threads"] for s in rollouts} == {6}
+    assert result.manifest["threads"]["closed_loop"] == {"count": 6, "from": "docker info"}
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_threshold_cannot_be_applied_to_a_smoke_run(tmp_path, monkeypatch):
+    req, *_ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()), max_conversion_cost=0.1)
+    result = run_vla_verify(req)
+    assert result.status is Status.FAILED_HARNESS
+    assert outcomes(result.manifest)[vla_verify.GATE_CHECK] == Outcome.UNCHECKED.value
+
+
+def test_the_smoke_reference_has_its_own_cache_key(tmp_path, monkeypatch):
+    protocol = {"suites": list(LIBERO_SUITES), "episodes_per_task": 10}
+    listed = vla_verify.LiberoTasks(
+        tasks={s: ((0, "x", 3), (1, "y", 3)) for s in LIBERO_SUITES}, width=48, max_length=48
+    )
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    (policy / vla_verify.POLICY_CONFIG).write_text("{}")
+    (policy / vla_verify.POLICY_WEIGHTS).write_bytes(b"w")
+    common = dict(
+        policy=policy,
+        processors=(),
+        listed=listed,
+        listing_versions={},
+        render={},
+        sim_env=FakeEnv("vla-sim", lambda spec: (0, None)),
+        device="cpu",
+        threads_per_child=4,
+        listing_gl={},
+        assets_sha256=None,
+    )
+    full = vla_verify.reference_key_fields(protocol=protocol, **common)
+    assert "name" not in full["protocol"], "the full protocol's key is what it was"
+    smoke = vla_verify.reference_key_fields(
+        protocol={**protocol, "episodes_per_task": 1, "protocol": "smoke"},
+        **{**common, "listed": listed.first(1)},
+    )
+    assert smoke["protocol"]["name"] == "smoke" and smoke != full
+
+
+def test_no_docker_keeps_the_linux_only_reason_and_says_why_there_is_no_container(tmp_path):
+    tree = make_tree(tmp_path)
+    result = run_vla_verify(request(tree, ok_offline(), sim_env=None, platform="darwin"))
+    reason = result.manifest["closed_loop"]["reason"]
+    assert result.manifest["closed_loop"]["status"] == "not_run"
+    assert "Linux only" in reason and "there is no docker command" in reason
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_container_that_cannot_start_leaves_the_offline_result_with_dockers_words(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    fake.unshared.add(os.path.abspath(req.model))
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "not_run" and "not shared" in closed["reason"]
+    assert result.status is Status.UNMEASURED
+    assert result.manifest["offline"]["status"] == "measured"
+    # Named before the environment, the long half: nothing was provisioned.
+    assert not [c for c in fake.containers.values() if "provision" in c["command"]]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_work_folder_docker_does_not_share_falls_back_and_the_loop_runs(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fake.unshared.add(str(containers.work_root()))
+    result = run_vla_verify(req)
+    fallback = tmp_path / "home" / "Library" / "Caches" / "litetune" / containers.WORK_FOLDER
+    assert result.manifest["container"]["work_folder"] == "user-caches"
+    loops = [c for c in fake.containers.values() if "vla_libero" in " ".join(c["command"])]
+    assert loops, "the closed loop ran"
+    probes = [
+        c
+        for c in fake.containers.values()
+        if c["command"][:2] == ["sh", "-c"] and str(fallback) in c["command"]
+    ]
+    assert len(probes) == 1, "the work folder is probed once a run"
+    for c in loops:
+        (written,) = [f for f, ro in c["mounts"] if not ro]
+        assert Path(written).parent == fallback
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_no_shared_work_folder_is_named_before_provisioning_and_the_offline_result_stands(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fallback = tmp_path / "home" / "Library" / "Caches" / "litetune" / containers.WORK_FOLDER
+    fake.unshared |= {str(containers.work_root()), str(fallback)}
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.UNMEASURED and "LITETUNE_CACHE_DIR" in closed["reason"]
+    assert closed["status"] == "not_run" and result.manifest["offline"]["status"] == "measured"
+    assert not [c for c in fake.containers.values() if "provision" in c["command"]]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_policy_in_the_hub_cache_mounts_its_repository_and_nothing_else_of_it(
+    tmp_path, monkeypatch
+):
+    repo = tmp_path / "hub" / "models--lerobot--smolvla_libero"
+    other = tmp_path / "hub" / "models--someone--private"
+    (other / "blobs").mkdir(parents=True)
+    (other / "blobs" / "secret").write_text("private weights")
+    req, _, mounts, fake = _in_container(
+        tmp_path, monkeypatch, sim_handler(*_smoke()), tree_root=repo / "snapshots" / "rev"
+    )
+    result = run_vla_verify(req)
+    assert result.manifest["closed_loop"]["status"] == "smoke"
+    every = {f for c in fake.containers.values() for f, _ in c["mounts"]}
+    assert str(repo) in every
+    assert not any(f.startswith(str(other)) or f == str(tmp_path / "hub") for f in every)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_without_auto_provisioning_an_environment_already_built_is_used(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(
+        tmp_path, monkeypatch, sim_handler(*_smoke()), auto_provision=False
+    )
+    from litetune import container as containers_module
+
+    tag = containers_module.image_tag(
+        containers_module.dockerfile(containers_module.envs.VLA_SIM.system_requirements, False),
+        "arm64",
+    )
+    fake.images[tag] = "sha256:there arm64"
+    result = run_vla_verify(req)
+    assert result.manifest["closed_loop"]["status"] == "smoke", result.manifest["closed_loop"]
+    asked = [c["command"] for c in fake.containers.values() if "provision" in c["command"]]
+    assert asked and all("--check" in c for c in asked), "only asked, never built"
+    assert not [c for c in fake.calls if c[1] == "build"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_without_auto_provisioning_a_missing_image_is_named_and_never_built(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(
+        tmp_path, monkeypatch, sim_handler(*_smoke()), auto_provision=False
+    )
+    result = run_vla_verify(req)
+    assert result.status is Status.UNMEASURED
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "not_run" and "is not built" in closed["reason"]
+    assert not [c for c in fake.calls if c[1] == "build"]
+
+
+def test_the_smoke_protocol_counts_its_own_episodes():
+    keys = {(s, 0, 0, SEED) for s in LIBERO_SUITES}
+    report = {
+        "episodes": [
+            {"suite": s, "task_id": 0, "episode_index": 0, "seed": SEED, "success": True}
+            for s in LIBERO_SUITES
+        ]
+    }
+    per_suite = vla_verify.SMOKE_PROTOCOL.per_suite
+    assert vla_verify.protocol_problem(report, "reference", keys, per_suite) is None
+    assert "not 400" in str(vla_verify.protocol_problem(report, "reference", keys))
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_script_is_written_over_a_link_a_container_planted_never_through_it(tmp_path):
+    victim = tmp_path / "victim.py"
+    victim.write_text("host's own")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "side.py").symlink_to(victim)
+    (work / "side.json").symlink_to(victim)
+    env = FakeEnv("vla-sim", lambda spec: (0, {"ok": True}))
+    vla_verify.run_script(env, "print('x')", {"mode": "tasks"}, work, "side", 60)
+    assert victim.read_text() == "host's own"
+    assert not (work / "side.py").is_symlink() and (work / "side.py").read_text() == "print('x')"
+
+
+class _UnsaidStart:
+    """A stage env whose docker could not say whether it started the container, after the
+    script ran (`writes`) or without it."""
+
+    name = "vla-sim"
+
+    def __init__(self, writes: bool):
+        self.writes = writes
+
+    def run(self, args, timeout=None, env=None):
+        spec = json.loads(Path(args[-1]).read_text())
+        if self.writes:
+            Path(spec["report"]).write_text('{"ok": true, "tasks": ["t"]}')
+        proc = subprocess.CompletedProcess(args, 3, "", "the script's own stderr")
+        raise containers.ContainerError("docker did not say whether the container started", proc)
+
+
+def test_a_start_docker_could_not_vouch_for_counts_when_the_script_reported(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "side.out").write_text('{"ok": true, "stale": true}')
+    ran = vla_verify.run_script(_UnsaidStart(True), "x", {"mode": "tasks"}, work, "side", 60)
+    assert not ran.container_failed and ran.report == {"ok": True, "tasks": ["t"]}
+    assert ran.failure is not None and "exited 3" in ran.failure
+    unsaid = vla_verify.run_script(_UnsaidStart(False), "x", {"mode": "tasks"}, work, "side", 60)
+    assert unsaid.container_failed and "did not say whether" in (unsaid.failure or "")
+    assert unsaid.report == {}, "the earlier run's report is not this run's"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_report_the_container_left_as_a_link_is_not_read(tmp_path):
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"ok": true, "planted": true}')
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def plant(spec):
+        Path(spec["report"]).symlink_to(secret)
+        return 0, None
+
+    env = FakeEnv("vla-sim", plant)
+    run = vla_verify.run_script(env, "x", {"mode": "tasks"}, work, "side", 60)
+    assert "planted" not in run.report
+    assert run.failure is not None and "could not be read" in run.failure
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_an_environment_the_container_cannot_provision_leaves_the_offline_result(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    fake.entry = lambda rest, made: subprocess.CompletedProcess(rest, 1, "", "no network")
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run"
+    assert result.manifest["offline"]["status"] == "measured"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_listing_container_docker_cannot_create_leaves_the_offline_result(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    provisioned = fake.entry
+
+    def entry(rest, made):
+        answer = provisioned(rest, made)
+        # Provisioned; the next container, the task listing's, docker refuses to create.
+        fake.create_fails = "docker: Error response from daemon: no space left on device"
+        return answer
+
+    fake.entry = entry
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run"
+    assert "no space left" in closed["reason"]
+    assert result.manifest["offline"]["status"] == "measured"
+
+
+def _failing_after(fake, script: str, **failure: str):
+    """Docker fails (`create_fails`, `start_fails`) from the container after `script`'s on."""
+    inner = fake.entry
+
+    def entry(rest, made):
+        answer = inner(rest, made)
+        if any(str(a).endswith(f"{script}.py") for a in rest):
+            for name, said in failure.items():
+                setattr(fake, name, said)
+        return answer
+
+    fake.entry = entry
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_listing_container_docker_cannot_start_leaves_the_offline_result(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    provisioned = fake.entry
+
+    def entry(rest, made):
+        answer = provisioned(rest, made)
+        if rest[0] == "provision":  # the next container, the listing's, docker cannot start
+            fake.start_fails = "Error response from daemon: failed to create task: runc failed"
+        return answer
+
+    fake.entry = entry
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run"
+    assert "listing LIBERO's tasks" in closed["reason"]
+    assert "did not start the step's container" in closed["reason"]
+    assert result.manifest["offline"]["status"] == "measured"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+@pytest.mark.parametrize("failure", ["create_fails", "start_fails"])
+def test_a_first_rollout_docker_cannot_run_leaves_the_offline_result(
+    tmp_path, monkeypatch, failure
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    _failing_after(fake, "vla_libero_tasks", **{failure: "Error response from daemon: no space"})
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run"
+    assert closed["reason"].startswith("reference: ")
+    assert result.manifest["offline"]["status"] == "measured"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_candidate_docker_cannot_run_after_a_reference_that_ran_is_a_harness_failure(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    _failing_after(fake, "vla_closed_loop_reference", create_fails="no space left on device")
+    result = run_vla_verify(req)
+    assert result.status is Status.FAILED_HARNESS
+    assert result.manifest["closed_loop"]["status"] == "failed"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_candidate_docker_cannot_run_after_a_reused_reference_leaves_the_offline_result(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    first = run_vla_verify(req)
+    assert first.manifest["closed_loop"]["status"] == "smoke", first.manifest["closed_loop"]
+    req, _, _, fake = _in_container(tmp_path / "again", monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    _failing_after(fake, "vla_libero_tasks", create_fails="no space left on device")
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    # The listing ran, then docker failed: the reference came from the cache, not a container.
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run", closed
+    assert closed["reason"].startswith("candidate: ")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_provisioning_error_is_masked_in_the_reason_and_the_log(tmp_path, monkeypatch, caplog):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+
+    def provision(self, events=None, build=None):
+        # Not docker's answer (masked where it is read): an error the provisioning raised itself.
+        raise RuntimeError("pip: Authorization: Bearer abcdefgh12345678")
+
+    monkeypatch.setattr(containers.Plan, "provision", provision)
+    with caplog.at_level("INFO"):
+        result = run_vla_verify(req)
+    assert result.manifest["closed_loop"]["status"] == "not_run"
+    assert "abcdefgh12345678" not in json.dumps(result.manifest)
+    assert "abcdefgh12345678" not in caplog.text and "Authorization: ***" in caplog.text

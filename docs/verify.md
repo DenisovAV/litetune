@@ -5,9 +5,11 @@ before conversion, passed as `--reference` — on held-out rows. The rest of the
 calls it the float model; "twin" says that it is the converted model's own source
 and not another checkpoint. The converted model
 is a `.litertlm`, a folder `convert onnx` wrote, or a base with a LoRA file
-(`--lora-file`) — or a robot policy's LiteRT or ONNX folder, compared on its actions and on the
-tasks it completes in a simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)) — run on the CPU, on the GPU (`--backend gpu`), or on the NPU a file
-was compiled for (`--backend npu`). That is what makes
+(`--lora-file`) — or a Whisper's `.litertlm`, `.tflite` or ONNX folder, compared on word error rate
+([Speech to text](tasks.md#speech-to-text-a-whisper)), or a robot policy's LiteRT or ONNX folder,
+compared on its actions and on the tasks it completes in a simulator
+([Robot actions](tasks.md#robot-actions-a-vla-policy)) — run on the CPU, on the GPU (`--backend gpu`), or on the NPU a file
+was compiled for (`--backend npu`; a Whisper's graph runs on the CPU or the GPU). That is what makes
 the difference between the two the conversion cost rather than a mixture of that
 and whatever training did, and the verdict is the exit code
 ([Exit codes](reference.md#exit-codes)). Point it at a different checkpoint — an
@@ -29,16 +31,33 @@ file. A `.litertlm` with no `source.json` — from an earlier litetune, another 
 `reference.twin` in the manifest. With `--lora-file` the record is not read: it names what the
 base was converted from, and the adapter's twin is the tuned checkpoint.
 
+A Whisper's `convert.json` records the sha256 of the checkpoint's weights and `config.json`;
+`verify` compares them with the reference's and, when they differ, measures no cost: the run is
+`unmeasured`, or `failed_harness` under `--max-conversion-cost`. Without those digests on both
+sides (a Hub id, or a folder from before the record) the manifest says under `limitations` that
+the reference was not shown to be the file's source, and under `--max-conversion-cost` the run
+is `failed_harness`.
+
+A Whisper ONNX folder's files are compared with the sha256 its `convert onnx` recorded. A file
+added beside them that loading the folder could read (a graph, external data, a config, a
+tokenizer) fails the harness; hidden files such as Finder's `.DS_Store`, and reports (`.md`,
+`.log`, `.csv`, a `.json` named as no config or tokenizer) are passed over. A folder whose record
+holds no file digests is measured with that said under `limitations`, and is `failed_harness`
+under `--max-conversion-cost`.
+
 A decision model's verify reads the record too, and an embedding file's when one is there
 (embedding converts write none: their convert.json ties the file to its checkpoint). On those
 paths a record that shows another checkpoint, or cannot be read, refuses the run with
 `failed_harness`, since they gate on agreement with the reference. Robot policies do not read
 it.
 
-The interval is McNemar's paired one, except that it is never narrower than 3/n: rows on which
-the two sides never disagreed bound the cost, they do not show it is zero (the rule of three),
-so 64 agreeing rows read as 0.0000 ±0.0469 and pass `--max-conversion-cost 0.05`, not
-`--max-conversion-cost 0`. It is never wider than 1. `--max-conversion-cost` takes a finite
+The interval is Tango's score interval for a paired difference, and a gate reads its two ends.
+Rows on which the two sides never disagreed bound the cost, they do not show it is zero: with
+no disagreement the ends are ±z²/(n + z²), about ±3.84/n, so 73 agreeing rows read as 0.0000
+within [−0.0500, +0.0500] and pass `--max-conversion-cost 0.05`, 72 do not, and none pass
+`--max-conversion-cost 0`. Whether the interval holds zero is McNemar's test, so a gate at 0
+and whether a difference is resolved read as they did under the earlier interval, except on one
+to three rows that all favour the candidate, which passed a gate at 0 then and do not now. `--max-conversion-cost` takes a finite
 number.
 
 When the converted model scores worse than its float twin and the 95 % interval of
@@ -47,7 +66,7 @@ marked `⚠ conversion cost resolved: …`, with the metric, the value, the inte
 the number of rows (for a VLA policy, episodes) the two sides disagreed on; the
 manifest carries the same text among its `limitations`. That holds on every path:
 every scorer of a language model's answers (`exact-text`, `tool-call` and `json-schema`, a LoRA
-file included), decisions, embeddings and VLA policies. It is a warning, not a verdict: it changes no status
+file included), decisions, embeddings, Whisper's word error rate and VLA policies. It is a warning, not a verdict: it changes no status
 and no exit code, and a resolved improvement is not warned about.
 
 If you already have a `.litertlm` or an ONNX folder and the checkpoint it came from,
@@ -59,6 +78,34 @@ and host reuses it rather than generating it again
 ([Where litetune keeps things](reference.md#where-litetune-keeps-things)). Packaging the model with what
 `verify` measured is `bundle`'s job:
 [A tool-calling model, and the bundle step](formats.md#a-tool-calling-model-and-the-bundle-step).
+
+## Rows with a video
+
+For a checkpoint `tune` trained on rows with a video (SmolVLM2-500M, [Video](models.md#video)),
+`verify` takes held-out rows with a video, each the frames and the text between them that
+`prepare` wrote, and refuses them for a reference whose record says it was trained on no video
+or by another recipe. Both sides get the frames as pictures of one user turn, as `tune` trained
+them: the float reference through the checkpoint's own processor, 64 soft tokens a frame, with
+the recipe's text between the frames; a `.litertlm` on LiteRT-LM as one image part a frame, the
+PNG's bytes, with text parts between them, never a video part, and with `max_num_tokens` 8192,
+the bundle's own, which LiteRT-LM on the GPU outside Apple platforms does not take from the bundle
+([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)); an ONNX
+folder on onnxruntime-genai as the images of one prompt, one placeholder a frame. `--backend npu`
+refuses them: `convert litertlm --npu` compiles no vision encoder. Rows with a video are refused
+for a reference with no video spec (Gemma 4, Qwen 3.5, a text model), whose split is read without
+them, rather than scored as their text. A row whose turn on LiteRT-LM fills the engine's
+`max_num_tokens` is that row's error, naming the tokens and the limit: LiteRT-LM ends a decode at
+a full cache as at a stop token (`runtime/core/tasks.cc:155-157` at v0.21.0), and its Python
+binding ends the stream on the engine's "Max number of tokens reached" without raising it
+(`python/litert_lm/conversation.py:646-653`), so the answer would be cut where the reference's is
+not.
+
+That is the runtime's message shape, not what an application can send through flutter_edge_ai
+today. flutter_edge_ai puts a message's images before or after its text and none between them
+(`multimodal_order.dart:5-21`), and its `videoFrames` send LiteRT-LM a video item, which
+LiteRT-LM 0.21.0 expands only for a Qwen4 bundle and refuses for SmolVLM2's `fast_vlm`. So a
+video number from `verify` says what the converted model does with the turn it was trained on,
+sent as the runtime takes it; an application gets it once it can send text between pictures.
 
 ## Which rows were wrong
 
@@ -79,6 +126,15 @@ scores were counted from. To see the converted model's misses:
 
 ```bash
 jq -c 'select(.candidate_wrong)' rows.jsonl
+```
+
+A run that stops at the liveness checks (`failed_smoke`: empty answers, say) scores nothing,
+and the file then holds the converted model's answer on every row it ran, unscored:
+`candidate` has `text`, `empty` and `returncode`, and the reference's side is `null`. To see
+the empty ones:
+
+```bash
+jq -c 'select(.candidate.empty)' rows.jsonl
 ```
 
 The file stays local: the manifest records its path, sha256 and counts, and the
@@ -133,7 +189,7 @@ Each of these was paid for once, by an artifact that looked fine and was not.
 | `lfm2` (LFM2 700M, 2.6B and 2.6B Exp, LFM2.5 1.2B JP-202606) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with the list of tools between LFM2's markers if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `lfm2.5-2.6b` (LFM2.5 2.6B) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with a generation prompt that opens a think block if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `lfm2.5-vl` (LFM2.5-VL 450M) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with litetune's edits for LFM2.5-VL-450M; for a checkpoint tuned on pictures, the same file as `tune` kept it>`, `--extension_modules=<litetune's litert-torch module>`; for a checkpoint tuned on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
-| `smolvlm2` (SmolVLM2 500M) | `--jinja_chat_template_override=<the checkpoint's own template with its image part as LiteRT-LM's FastVLM processor reads it>`, `--extension_modules=<litetune's litert-torch module>`; on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
+| `smolvlm2` (SmolVLM2 500M) | `--jinja_chat_template_override=<the checkpoint's own template with its image part as LiteRT-LM's FastVLM processor reads it>`, `--extension_modules=<litetune's litert-torch module>`, `--cache_length=8192`; on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
 | `internvl3` (InternVL3 1B) | `--jinja_chat_template_override=<the checkpoint's own template with its image part as LiteRT-LM's FastVLM processor reads it>`, `--extension_modules=<litetune's litert-torch module>`; on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
 
 A checkpoint `tune` trained with tool declarations, of a family with the runtime's tool path,
@@ -334,7 +390,7 @@ base, inspect, or ship on its own.
 `<output-dir>/model`: safetensors, the tokenizer, and a `litetune.json` naming the base model,
 the revision it loaded (the commit a Hub id resolved to, or the one a Hugging Face cache snapshot
 directory names) and the prompt mode. With the default merged delivery it is saved in the dtype it trained in
-(bfloat16 unless `--dtype float32`, or on MPS, where the default is float32), and its
+(bfloat16 unless `--dtype float32`, or on MPS, where the default is float32 but for a base held in 4 bits or one that fits only in bfloat16), and its
 `config.json` carries `use_cache: false`, set for training and not reset. A LoRA run also keeps
 the PEFT adapter in `<output-dir>/adapter`, and the run's record is `<output-dir>/metrics.json`.
 With `--delivery adapter` the adapter also carries `litetune-adapter.json`, the record

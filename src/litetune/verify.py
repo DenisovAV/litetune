@@ -50,9 +50,11 @@ from litetune import (
     llm_images,
     llm_npu,
     llm_npu_verify,
+    llm_video,
     metrics,
     models,
     onnx_convert,
+    onnx_mobius,
     onnx_own_layout,
     onnx_verify,
     structured,
@@ -100,6 +102,7 @@ from litetune.liveness import (
     liveness_tier,
     unterminated_count,
 )
+from litetune.llm_images import MediaRef
 from litetune.metrics import (
     REASONING_BLOCKS,
     SCORERS,
@@ -115,6 +118,7 @@ from litetune.metrics import (
     read_row_target,
     reasoning_unclosed,
     resolved_cost_limitation,
+    rows_short_of,
     runtime_calls,
     score_parsed,
     strip_reasoning,
@@ -721,7 +725,9 @@ def _unavailable_modes(backend: ToolPathBackend) -> dict[str, dict[str, Any]]:
 class PictureInputs:
     """What both sides need for rows with a picture: the pictures, the template, the budget."""
 
-    images: tuple[dict[str, str], ...]
+    # Each row's picture as `{"path", "sha256"}`, or for a row with a video its manifest's
+    # entry (`llm_video.video_entry`), whose frames both sides are given as pictures.
+    images: tuple[dict[str, Any], ...]
     template: str
     vision_tokens: int
     template_sha256: str
@@ -729,6 +735,9 @@ class PictureInputs:
     # until it reports, and when it never does. The backend asked for is beside it.
     requested_vision_backend: str = "cpu"
     candidate_vision_backend: str | None = None
+    # Rows with a video: the recipe the checkpoint was trained by and the frames the rows
+    # give (`_video_facts`); `None` for pictures.
+    video: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -739,10 +748,31 @@ class PictureInputs:
             "requested_vision_backend": self.requested_vision_backend,
             "candidate_vision_backend": self.candidate_vision_backend,
             "reference_environment": envs.TRAIN_VISION.name,
+            # Only for rows with a video, so a picture run's record is what it was.
+            **({"video": dict(self.video)} if self.video is not None else {}),
         }
 
 
 PICTURES_CHECK = "rows with a picture can be compared"
+VIDEOS_CHECK = "rows with a video can be compared"
+
+VIDEOS_COMPARED = (
+    "the held-out rows carry videos, each the frames `prepare` sampled by recipe {recipe} with "
+    "the checkpoint's own text between them, and both sides are given its frames as pictures "
+    "of one turn, as `tune` trained them: the reference through the checkpoint's own processor "
+    "at {tokens} soft tokens a frame, the candidate as one image part a frame, its PNG's bytes, "
+    "with text parts between them, never a video part. That is the runtime's message shape: "
+    "flutter_edge_ai orders a message's images before or after its text and puts no text "
+    "between them (multimodal_order.dart:5-21), so an application cannot send these turns "
+    "through it today"
+)
+
+VIDEO_MAX_NUM_TOKENS = (
+    "the candidate engine was given max_num_tokens {tokens}, the bundle's own, for rows with a "
+    "video: LiteRT-LM uses a smaller one on the GPU outside Apple platforms unless it is given "
+    "one, and the one it is given in place of the bundle's anywhere (engine_settings.cc:477-495 "
+    "at 0.21.0), so an application must pass at least as many"
+)
 VISION_BACKEND_CHECK = "picture backends keep the requested safeguards"
 
 PICTURES_COMPARED = (
@@ -808,15 +838,22 @@ PICTURE_PREFILL_UNCHECKED = (
 def _picture_inputs(
     request: VerifyRequest, split: Split
 ) -> tuple[Check | None, PictureInputs | None]:
-    """Why the split's pictures cannot be compared, or what both sides are given for them."""
+    """Why the split's pictures cannot be compared, or what both sides are given for them. A
+    split of rows with a video is held to the same, its frames being the pictures, and to the
+    checkpoint's video record (`_video_entries`)."""
     images = split.images or ()
+    videos = split.videos or ()
+    check = VIDEOS_CHECK if videos else PICTURES_CHECK
 
     def refused(reason: str) -> tuple[Check, None]:
         return (
             Check.failed(
-                PICTURES_CHECK,
+                check,
                 reason,
-                observed={"reference": request.reference, "pictures": len(images)},
+                observed={
+                    "reference": request.reference,
+                    **({"videos": len(videos)} if videos else {"pictures": len(images)}),
+                },
             ),
             None,
         )
@@ -871,13 +908,65 @@ def _picture_inputs(
         template = llm_images.checked_template(request.reference, record)
     except llm_images.ImageRowError as exc:
         return refused(str(exc))
+    entries: tuple[dict[str, Any], ...] = tuple(
+        {"path": str(i.file), "sha256": i.sha256} for i in images
+    )
+    video: dict[str, Any] | None = None
+    if videos:
+        read = _video_entries(request, videos)
+        if isinstance(read, str):
+            return refused(read)
+        entries, video = read
     return None, PictureInputs(
-        images=tuple({"path": str(i.file), "sha256": i.sha256} for i in images),
+        images=entries,
         template=template,
         vision_tokens=int(record["vision_tokens"]),
         template_sha256=str(record["template_sha256"]),
         requested_vision_backend=request.backend,
+        video=video,
     )
+
+
+def _video_entries(
+    request: VerifyRequest, videos: Sequence[MediaRef]
+) -> str | tuple[tuple[dict[str, Any], ...], dict[str, Any]]:
+    """Why the split's videos cannot be compared, or each row's entry for the scripts
+    (`llm_video.video_entry`) and what the report records of them: the reference's video record
+    held to its spec (`llm_video.video_record`), and each distinct manifest read as the scripts
+    read it, its frames' bytes included (`llm_video.read_manifest`)."""
+    try:
+        record = llm_video.video_record(request.reference)
+    except (OSError, ValueError) as exc:  # llm_video.VideoRecordError among them
+        return f"the reference's record of its videos could not be read: {exc}"
+    spec = llm_video.video_spec_for(request.reference)
+    if record is None or spec is None:
+        return (
+            f"the held-out rows carry videos, and {request.reference} records no training on "
+            "video: the reference is the checkpoint `tune` trained on rows like these, whose "
+            "litetune.json names the recipe their frames were sampled by"
+            f"{model_dir_hint(request.reference)}"
+        )
+    frames: dict[str, int] = {}
+    for ref in videos:
+        if ref.sha256 in frames:
+            continue
+        try:
+            manifest = llm_video.read_manifest(ref.file, ref.sha256, spec)
+        except (OSError, ValueError) as exc:
+            return f"the video {ref.relative!r}: {exc}"
+        frames[ref.sha256] = len(manifest["frame_paths"])
+    counts = [frames[ref.sha256] for ref in videos]
+    facts = {
+        "recipe": spec.recipe,
+        "revision": spec.revision,
+        "sampling": dict(spec.sampling),
+        "max_frames": spec.max_frames,
+        "order": spec.order,
+        "rows": len(videos),
+        "videos": len(frames),
+        "frames": {"min": min(counts), "max": max(counts), "total": sum(counts)},
+    }
+    return tuple(llm_video.video_entry(ref.file, ref.sha256, spec) for ref in videos), facts
 
 
 @dataclass(frozen=True)
@@ -891,13 +980,16 @@ class AudioInputs:
     # 0.20.0 give differently, by `llm_audio.reference_tokens` and
     # `llm_audio.runtime_tokens`: read from both sides' source, not measured.
     tokens_differ: int
+    # Where the candidate's audio encoder runs: LiteRT-LM's backend, or for an ONNX folder the
+    # execution provider it was built for, which runs its speech model too.
+    audio_backend: str = AUDIO_BACKEND
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "clips": len(self.clips),
             "distinct": len({c["sha256"] for c in self.clips}),
             "template_sha256": self.template_sha256,
-            "audio_backend": AUDIO_BACKEND,
+            "audio_backend": self.audio_backend,
             "tokens_differ": self.tokens_differ,
             "reference_environment": envs.TRAIN_AUDIO.name,
             # What the reference's script returned from `check_audio_padding`;
@@ -947,8 +1039,13 @@ AUDIO_ATTENTION_UNSHOWN = (
 )
 
 
-def _audio_inputs(request: VerifyRequest, split: Split) -> tuple[Check | None, AudioInputs | None]:
-    """Why the split's audio clips cannot be compared, or what both sides are given for them."""
+def _audio_inputs(
+    request: VerifyRequest, split: Split, onnx: bool = False, provider: str | None = None
+) -> tuple[Check | None, AudioInputs | None]:
+    """Why the split's audio clips cannot be compared, or what both sides are given for them.
+    `onnx`: the candidate is an ONNX folder, which runs its audio model on the provider it was
+    built for (`onnx_verify.audio_refusal` held it to the reference's features), so the
+    LiteRT-LM backend rule below is not its."""
     clips = split.audio_clips or ()
 
     def refused(reason: str) -> tuple[Check, None]:
@@ -996,7 +1093,7 @@ def _audio_inputs(request: VerifyRequest, split: Split) -> tuple[Check | None, A
             "the held-out rows carry audio clips, and --scorer tool-call was asked. litetune "
             "measures an audio row's answer as text: drop --scorer"
         )
-    if request.backend != AUDIO_BACKEND:
+    if not onnx and request.backend != AUDIO_BACKEND:
         return refused(
             f"the held-out rows carry audio clips, and --backend {request.backend} was asked. "
             f"litetune measures them with LiteRT-LM's {AUDIO_BACKEND.upper()} backend for both "
@@ -1028,6 +1125,7 @@ def _audio_inputs(request: VerifyRequest, split: Split) -> tuple[Check | None, A
         template=template,
         template_sha256=str(record["template_sha256"]),
         tokens_differ=differ,
+        audio_backend=provider if onnx and provider else AUDIO_BACKEND,
     )
 
 
@@ -1168,13 +1266,13 @@ NPU_PICTURES = (
     "--backend npu measures text: the held-out rows carry pictures, and `convert litertlm --npu` "
     "compiles no vision encoder"
 )
-ONNX_AUDIO = (
-    "an ONNX folder is measured on text: the held-out rows carry audio clips, and "
-    "`convert onnx` builds no audio encoder"
-)
 NPU_AUDIO = (
     "--backend npu measures text: the held-out rows carry audio clips, and "
     "`convert litertlm --npu` compiles no audio encoder"
+)
+NPU_VIDEO = (
+    "--backend npu measures text: the held-out rows carry videos, whose frames are pictures, and "
+    "`convert litertlm --npu` compiles no vision encoder"
 )
 
 
@@ -1241,7 +1339,7 @@ def build_backends(
     if request.backend == "npu":
         return _npu_backends(request, rendered)
     if onnx_convert.is_onnx_folder(Path(request.model)):
-        return _onnx_backends(request, pictures, rendered)
+        return _onnx_backends(request, pictures, rendered, audio)
     # Rows with a picture: the reference and the rendering check's tokenizer in
     # the environment that has the image processor, each given the pictures and
     # the bundle template; the candidate the pictures' bytes.
@@ -1404,11 +1502,13 @@ def _onnx_backends(
     request: VerifyRequest,
     pictures: PictureInputs | None = None,
     declarations: list | None = None,
+    audio: AudioInputs | None = None,
 ) -> BackendPair:
     """onnxruntime-genai on the folder as the candidate and the rendering check's runtime side
     (`onnx_verify`); the reference as on every path. Rows with a picture: the reference and the
     rendering check's tokenizer in the environment with the image processor, given the pictures
     and the template `tune` trained with, as for a bundle; the candidate the pictures' files.
+    Rows with an audio clip likewise, in the environment `tune` trained them in.
     `declarations`, on the tool path only: every side renders them, and the candidate's replies
     are read as calls (`onnx_verify.OnnxToolPathBackend`)."""
     provider = onnx_convert.provider_of(Path(request.model))
@@ -1418,15 +1518,25 @@ def _onnx_backends(
     images = pictures.images if pictures is not None else None
     template = pictures.template if pictures is not None else None
     reference_env = envs.TRAIN_VISION if pictures is not None else envs.TRAIN
+    clips = audio.clips if audio is not None else None
+    if audio is not None:
+        template = audio.template
+        reference_env = envs.TRAIN_AUDIO
     text = onnx_verify.OnnxTextBackend(
         folder=Path(request.model),
         decode=request.decode,
         provider=provider,
         env=onnx_verify.RUNTIME_ENVS[provider],
+        # Pillow is in the reference's environment for rows with a picture, not in `TRAIN`.
+        picture_env=reference_env if pictures is not None else envs.TRAIN_VISION,
         images=images,
         image_token=_folder_image_token(request) if pictures is not None else None,
         vision_tokens=pictures.vision_tokens if pictures is not None else None,
         reference_around=_reference_around(request)[0] if pictures is not None else None,
+        audios=clips,
+        audio_token=llm_audio.AUDIO_TOKEN if audio is not None else None,
+        reference_audio_around=(_reference_audio_around(request)[0] if audio is not None else None),
+        trained_ids=_trained_ids(request, pictures, audio, reference_env),
         declarations=declarations,
     )
     candidate: GenerationBackend = (
@@ -1455,6 +1565,7 @@ def _onnx_backends(
             images=images,
             template=template,
             vision_tokens=pictures.vision_tokens if pictures is not None else None,
+            audio=clips,
         ),
         # The rendering check loads the folder with its providers cleared, on the CPU, whatever
         # it is built for: the tokenizer and template are the same, so the CPU environment serves.
@@ -1469,6 +1580,7 @@ def _onnx_backends(
             reference_env=reference_env,
             images=images,
             template=template,
+            audio=clips,
             image_form=_own_image_form(request, pictures),
         ),
     )
@@ -1509,6 +1621,15 @@ def _reference_around(request: VerifyRequest) -> tuple[tuple[int, int, int] | No
     (`onnx_verify.reference_picture_ids`). The folder's processor is held to these, so that a
     folder whose tokenizer moved a marker's name onto another id does not pass on its own word."""
     spec = llm_images.checkpoint_spec(request.reference)
+    exporter = onnx_convert.exporter_for(spec.family)
+    if isinstance(exporter, onnx_mobius.MobiusPath):
+        # mobius' folder: the Gemma 4 processor's markers, the spec's.
+        markers, unread = onnx_verify.reference_picture_ids(
+            request.reference, (spec.start_of_image, spec.image_token, spec.end_of_image)
+        )
+        if markers is None:
+            return None, unread
+        return (markers[0], markers[1], markers[2]), None
     layout = onnx_own_layout.layout_for(spec.family)
     theirs = {ours: name for name, ours in (layout.renames if layout is not None else {}).items()}
     start, end = onnx_verify.PICTURE_MARKERS
@@ -1519,6 +1640,50 @@ def _reference_around(request: VerifyRequest) -> tuple[tuple[int, int, int] | No
     return (ids[0], ids[1], ids[2]), None
 
 
+def _reference_audio_around(request: VerifyRequest) -> tuple[tuple[int, ...] | None, str | None]:
+    """`_reference_around` for a clip: the reference's ids for the Gemma 4 processor's audio
+    markers and its soft token (`llm_audio`)."""
+    names = (llm_audio.START_OF_AUDIO, llm_audio.AUDIO_TOKEN, llm_audio.END_OF_AUDIO)
+    ids, unread = onnx_verify.reference_picture_ids(request.reference, names)
+    return (ids, None) if ids is not None else (None, unread)
+
+
+def _trained_ids(
+    request: VerifyRequest,
+    pictures: PictureInputs | None,
+    audio: AudioInputs | None,
+    reference_env: envs.StageEnv,
+) -> onnx_verify.TrainedIds | None:
+    """For a folder mobius built, where its processor ids are held to the reference's own: the
+    reference's tokenizer rendering each row with the template `tune` trained with, a clip's
+    placeholder written with the runtime's wrap (`onnx_mobius.MobiusPath.runtime_wrap`), which
+    training did not have, so that the ids are held to exactly that difference. None for any
+    other folder, whose processor ids are held to its rendering (`onnx_verify.RUNTIME_SCRIPT`)."""
+    if pictures is None and audio is None:
+        return None
+    exporter = onnx_convert.exporter_for(llm_images.checkpoint_spec(request.reference).family)
+    if not isinstance(exporter, onnx_mobius.MobiusPath):
+        return None
+    if audio is not None:
+        before, after = exporter.runtime_wrap.get("audio", ("", ""))
+        token = llm_audio.AUDIO_TOKEN
+        return onnx_verify.TrainedIds(
+            reference=request.reference,
+            env=reference_env,
+            template=audio.template,
+            media="audio",
+            form=(token, before + token + after) if before or after else None,
+        )
+    assert pictures is not None
+    return onnx_verify.TrainedIds(
+        reference=request.reference,
+        env=reference_env,
+        template=pictures.template,
+        media="picture",
+        form=None,
+    )
+
+
 def _own_image_form(
     request: VerifyRequest, pictures: PictureInputs | None
 ) -> tuple[str, str] | None:
@@ -1527,7 +1692,12 @@ def _own_image_form(
     (`onnx_own_layout.OwnLayout.reference_image_form`); `None` otherwise."""
     if pictures is None:
         return None
-    layout = onnx_own_layout.layout_for(llm_images.checkpoint_spec(request.reference).family)
+    family = llm_images.checkpoint_spec(request.reference).family
+    exporter = onnx_convert.exporter_for(family)
+    if isinstance(exporter, onnx_mobius.MobiusPath):
+        # The folder's template writes the image part bare (`onnx_mobius.folder_template`).
+        return exporter.folder_image_part
+    layout = onnx_own_layout.layout_for(family)
     return layout.reference_image_form if layout is not None else None
 
 
@@ -2473,7 +2643,7 @@ def structured_refusal(request: VerifyRequest, split: Split, contract: Any) -> s
             "the held-out rows give a 'schema', and --declarations was given. A structured-output "
             "model answers with a JSON value, never with a tool call"
         )
-    if split.images or split.audio_clips:
+    if split.images or split.audio_clips or split.videos:
         return (
             "the held-out rows give a 'schema' and media. litetune measures structured output on "
             "text rows only"
@@ -2806,36 +2976,54 @@ def _verify_artifact(
 
     # -- the split ---------------------------------------------------------
     with guard("held-out data") as sink:
-        # A row's audio clip is read only when the reference is of Gemma 4
-        # E2B's family, the one family litetune trains on audio: for any other,
-        # an `audio` column is not a clip, as before audio rows.
-        split = load_split(
-            request.data,
-            limit=request.limit,
-            media=llm_audio.split_media_for(request.reference),
-        )
+        # A row's audio clip is read only when the reference takes clips; for any other
+        # reference a split with one is refused, not scored as the row's text. A row's video is
+        # read for a reference with a video spec, whose frames both sides are given as pictures.
+        media = llm_video.split_media_for(request.reference)
+        split = load_split(request.data, limit=request.limit, media=media)
+        unheard = 0 if "audio" in media else llm_audio.audio_rows_in(request.data)
+        # As for a clip: a reference without a video spec reads no row's video, so a split
+        # with one is refused, not scored as the rows' text (`tune` refuses it alike).
+        unseen = 0 if "video" in media else llm_video.video_rows_in(request.data)
         sink.append(
-            Check.passed(
+            Check.failed(
+                "held-out data",
+                f"{unheard} of the split's rows carry an audio clip, and {request.reference} "
+                f"is not {llm_audio.audio_models()}, the models litetune trains on audio "
+                "clips; scored as their text alone, the rows would measure answers to clips "
+                "the model never hears",
+                observed={"data": str(request.data), "rows": unheard},
+            )
+            if unheard
+            else Check.failed(
+                "held-out data",
+                llm_video.unseen_videos(request.reference, unseen, "measure"),
+                observed={"data": str(request.data), "rows": unseen},
+            )
+            if unseen
+            else Check.passed(
                 "held-out data",
                 f"{split.n} examples ({len(split.labelled)} labelled), content {split.id}",
                 observed=split.as_dict(),
             )
         )
-    if not run.record(sink[0]).conclusive:
+    if run.record(sink[0]).outcome is not Outcome.PASSED:
         return run.finish(Status.ERROR)
-
     run.manifest["data"] = split.as_dict()
     if npu_bundle is not None and split.images:
         run.record(Check.failed("candidate", NPU_PICTURES))
         return run.finish(Status.FAILED_HARNESS)
-    if onnx is not None and split.images:
+    if npu_bundle is not None and split.videos:
+        run.record(Check.failed("candidate", NPU_VIDEO))
+        return run.finish(Status.FAILED_HARNESS)
+    if onnx is not None and (split.images or split.videos):
         # A folder without its convert.json is taken for the reference's family, which the
         # comparability check above has held it to where convert.json names one.
-        reference_rules = models.identify(request.reference)
-        refused = onnx_verify.picture_refusal(
-            onnx.path,
-            onnx.family or (reference_rules.family if reference_rules is not None else None),
-        )
+        refused = onnx_verify.picture_refusal(onnx.path, _onnx_family(onnx, request))
+        if refused is None and split.videos:
+            # A video's frames reach the vision graph in one run: the folder's own record must
+            # say it takes as many as the spec gives.
+            refused = _onnx_frames_refusal(onnx, request)
         if refused is None:
             # What the folder's processor is held to around each picture: the reference's ids.
             refused = _reference_around(request)[1]
@@ -2843,8 +3031,15 @@ def _verify_artifact(
             run.record(Check.failed("candidate", refused))
             return run.finish(Status.FAILED_HARNESS)
     if onnx is not None and split.audio_clips:
-        run.record(Check.failed("candidate", ONNX_AUDIO))
-        return run.finish(Status.FAILED_HARNESS)
+        refused = onnx_verify.audio_refusal(
+            onnx.path, _onnx_family(onnx, request), request.reference
+        )
+        if refused is None:
+            # What the folder's processor is held to in place of each clip: the reference's ids.
+            refused = _reference_audio_around(request)[1]
+        if refused is not None:
+            run.record(Check.failed("candidate", refused))
+            return run.finish(Status.FAILED_HARNESS)
     if npu_bundle is not None and split.audio_clips:
         run.record(Check.failed("candidate", NPU_AUDIO))
         return run.finish(Status.FAILED_HARNESS)
@@ -3034,21 +3229,32 @@ def _verify_artifact(
     # from the checkpoint's record, and a record or a processor that is not the
     # one the pictures were trained through leaves nothing to compare.
     pictures: PictureInputs | None = None
-    if split.images is not None:
+    if split.images is not None or split.videos is not None:
         refusal, pictures = _picture_inputs(request, split)
         if refusal is not None:
             run.record(refusal)
             return run.finish(Status.FAILED_HARNESS)
         assert pictures is not None
+        video = pictures.video
         accepted = Check.passed(
-            PICTURES_CHECK,
-            f"{len(pictures.images)} rows with a picture; the reference's processor files and "
-            f"the bundle template (sha256 {pictures.template_sha256[:12]}) are the ones `tune` "
-            "recorded",
+            VIDEOS_CHECK if video is not None else PICTURES_CHECK,
+            (
+                f"{video['rows']} rows with a video, {video['videos']} videos of "
+                f"{video['frames']['min']} to {video['frames']['max']} frames by recipe "
+                f"{video['recipe']}"
+                if video is not None
+                else f"{len(pictures.images)} rows with a picture"
+            )
+            + "; the reference's processor files and the bundle template (sha256 "
+            f"{pictures.template_sha256[:12]}) are the ones `tune` recorded",
             observed=pictures.as_dict(),
         )
         run.record(accepted)
         run.manifest["harness"]["pictures"] = pictures.as_dict()
+        if video is not None:
+            run.limitation(
+                VIDEOS_COMPARED.format(recipe=video["recipe"], tokens=pictures.vision_tokens)
+            )
         if onnx is not None:
             run.limitation(onnx_verify.PICTURES_COMPARED.format(tokens=pictures.vision_tokens))
         else:
@@ -3060,7 +3266,12 @@ def _verify_artifact(
     # trained them through, and the backends it measured them on.
     audio: AudioInputs | None = None
     if split.audio_clips is not None:
-        refusal, audio = _audio_inputs(request, split)
+        refusal, audio = _audio_inputs(
+            request,
+            split,
+            onnx=onnx is not None,
+            provider=onnx.execution_provider if onnx is not None else None,
+        )
         if refusal is not None:
             run.record(refusal)
             return run.finish(Status.FAILED_HARNESS)
@@ -3075,11 +3286,14 @@ def _verify_artifact(
             )
         )
         run.manifest["harness"]["audio"] = audio.as_dict()
-        run.limitation(AUDIO_COMPARED)
-        run.limitation(AUDIO_PREFILL_UNCHECKED)
-        run.limitation(
-            AUDIO_TOKENS_DIFFER.format(differ=audio.tokens_differ, clips=len(audio.clips))
-        )
+        if onnx is not None:
+            run.limitation(onnx_verify.audio_compared(_onnx_family(onnx, request)))
+        else:
+            run.limitation(AUDIO_COMPARED)
+            run.limitation(AUDIO_PREFILL_UNCHECKED)
+            run.limitation(
+                AUDIO_TOKENS_DIFFER.format(differ=audio.tokens_differ, clips=len(audio.clips))
+            )
 
     # -- a LoRA file on a base with slots ------------------------------------
     # Before the generation: the file is checked against the base and shown
@@ -3411,6 +3625,14 @@ def _verify_artifact(
             run.limitation(PICTURE_THREADS.format(text=text))
         elif candidate.engine.get("vision_backend") is None:
             run.limitation(PICTURE_BACKEND_UNKNOWN)
+        if pictures.video is not None and "max_num_tokens_sent" in candidate.engine:
+            tokens = candidate.engine.get("max_num_tokens_sent")
+            run.limitation(
+                VIDEO_MAX_NUM_TOKENS.format(tokens=tokens)
+                if tokens
+                else "the candidate's driver reported no max_num_tokens given to the engine for "
+                "rows with a video, so which cache length they ran at is not recorded"
+            )
     if audio is not None:
         threads = candidate.engine.get("cpu_threads") or {}
         used = threads.get("threads") if isinstance(threads, Mapping) else None
@@ -3459,6 +3681,15 @@ def _verify_artifact(
     if live.outcome is Outcome.UNCHECKED:
         return run.finish(Status.FAILED_HARNESS)
     if live.outcome is Outcome.FAILED:
+        # The rows it ran, unscored, where they were asked for: which rows were empty or ran
+        # on is what a reader needs to find why, and the manifest names only counts.
+        if request.dump_rows is not None and not pair.candidate.scores_structurally:
+            _dump_rows(
+                run,
+                request.dump_rows,
+                lambda: verify_rows.unscored_rows(split.examples, candidate.generations),
+                unscored=True,
+            )
         return run.finish(Status.FAILED_SMOKE)
 
     # -- do we need the reference? ----------------------------------------
@@ -3972,7 +4203,14 @@ def _verify_artifact(
         "sign": "positive conversion_cost means the converted model scores below the reference",
     }
     if isinstance(cost, Difference):
-        events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
+        events.metric(
+            "conversion_cost",
+            cost.value,
+            ci95=cost.ci95,
+            low=cost.lower,
+            high=cost.upper,
+            resolved=cost.resolved,
+        )
         if not cost.resolved:
             run.limitation(cost.detail)
         said = resolved_cost_limitation(
@@ -4257,8 +4495,39 @@ def _rows_not_reached(request: VerifyRequest, manifest: dict[str, Any], status: 
         )
 
 
-def _dump_rows(run: _Run, path: Path, rows_for: Callable[[], Sequence[Mapping[str, Any]]]) -> None:
-    """Write the rows file and record it, or record why it was not written.
+def _onnx_frames_refusal(onnx: onnx_convert.OnnxFolder, request: VerifyRequest) -> str | None:
+    """Why the folder cannot be sent the held-out rows' videos, or None: the reference has a
+    video spec, and the folder's convert.json records its vision graph taking that spec's
+    `max_frames` in one run (`onnx_convert.folder_frames_problem`)."""
+    spec = llm_video.video_spec_for(request.reference)
+    if spec is None:
+        return (
+            f"the held-out rows carry videos, and {request.reference} is not "
+            f"{llm_video.video_models()}, the models litetune trains on video"
+        )
+    problem = onnx_convert.folder_frames_problem(onnx, spec.max_frames)
+    return f"the held-out rows carry videos, and {problem}" if problem is not None else None
+
+
+def _onnx_family(onnx: onnx_convert.OnnxFolder, request: VerifyRequest) -> str | None:
+    """The family an ONNX folder is read as: its convert.json's, else the reference's, which
+    the comparability check holds it to where convert.json names one."""
+    if onnx.family is not None:
+        return onnx.family
+    rules = models.identify(request.reference)
+    return rules.family if rules is not None else None
+
+
+def _dump_rows(
+    run: _Run,
+    path: Path,
+    rows_for: Callable[[], Sequence[Mapping[str, Any]]],
+    *,
+    unscored: bool = False,
+) -> None:
+    """Write the rows file and record it, or record why it was not written. `unscored`: the
+    rows of a run that ended before anything was scored (`verify_rows.unscored_rows`), said so
+    in the record (`unscored`), which `verify_rows.pointer` reads.
 
     Not a verdict: the measurement is complete by the time this runs, so a file
     that could not be written leaves the status alone and is named in the
@@ -4267,7 +4536,10 @@ def _dump_rows(run: _Run, path: Path, rows_for: Callable[[], Sequence[Mapping[st
     letting it out here would turn a finished measurement into a crash.
     """
     try:
-        run.manifest["rows_file"] = verify_rows.write_rows(path, rows_for())
+        block = verify_rows.write_rows(path, rows_for())
+        if unscored:
+            block["unscored"] = True
+        run.manifest["rows_file"] = block
     except Exception as exc:  # noqa: BLE001 - the verdict is already measured; see above
         logger.exception("the rows file %s was not written", path)
         # A `RowsError` names the path itself; anything else is a fault in
@@ -4517,11 +4789,17 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         return Status.FAILED_HARNESS
 
     threshold = request.max_conversion_cost
-    low, high = cost.value - cost.ci95, cost.value + cost.ci95
-    observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": cost.ci95}
+    # The interval's own ends: the paired score interval is not symmetric about the value
+    # (`metrics.paired_difference`).
+    low, high = cost.lower, cost.upper
+    observed: dict[str, Any] = {
+        "threshold": threshold,
+        "value": cost.value,
+        "ci95": cost.ci95,
+        "low": low,
+        "high": high,
+    }
     if cost.ci95_rule is not None:
-        # Which rule gave the width: McNemar's, or the rule of three when no pair,
-        # or one or two, were discordant (`metrics.paired_difference`).
         observed["ci95_rule"] = cost.ci95_rule
     name = "conversion cost within threshold"
     # The comparison is between the *interval* and the threshold, not between
@@ -4534,8 +4812,8 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
     if low > threshold:
         check = Check.failed(
             name,
-            f"conversion cost {cost.value:+.4f} ±{cost.ci95:.4f} is entirely above "
-            f"{threshold:.4f}",
+            f"conversion cost {cost.value:+.4f} (95 % interval {low:+.4f}..{high:+.4f}) is "
+            f"entirely above {threshold:.4f}",
             observed=observed,
         )
         status = Status.FAILED_GATE
@@ -4558,7 +4836,8 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         # flat offset -- is its own change.
         check = Check.passed(
             name,
-            f"conversion cost {cost.value:+.4f} ±{cost.ci95:.4f} is within {threshold:.4f}",
+            f"conversion cost {cost.value:+.4f} (95 % interval {low:+.4f}..{high:+.4f}) is "
+            f"within {threshold:.4f}",
             observed=observed,
         )
         status = Status.PASSED
@@ -4569,7 +4848,7 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         check = Check.unchecked(
             name,
             f"the interval {low:+.4f}..{high:+.4f} straddles the threshold {threshold:.4f}; "
-            f"this split cannot resolve the gate",
+            f"this split cannot resolve the gate{rows_short_of(threshold, cost.n_a)}",
             observed=observed,
         )
         status = Status.INCONCLUSIVE
@@ -4701,8 +4980,9 @@ def _verify_vla(request: VerifyRequest, events: EventStream) -> VerifyResult:
             ("--train-data", request.train_data is not None),
             ("--base-litertlm", request.base_litertlm is not None),
             ("--with-base", request.with_base),
-            # A LiteRT folder runs on the accelerator --backend names; an ONNX one on the CPU.
-            ("--backend", request.backend != "cpu" and not litert),
+            # --backend always reaches the VLA path: a LiteRT folder runs on the accelerator it
+            # names, a π0.5 ONNX folder on the CPU or a GPU provider, and `run_vla_verify`
+            # refuses any other ONNX folder off the CPU, saying why.
         )
         if given
     )

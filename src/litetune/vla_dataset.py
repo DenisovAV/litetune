@@ -20,8 +20,11 @@ SPLIT_KIND = "lerobot-episodes"
 SPLIT_SCHEMA = 1
 DIRECTION = "vla"
 # SmolVLA is the whole VLA path; GR00T N1.7 has `convert litertlm` and `verify` of its LiteRT
-# folder (`vla_groot`), and `tune` (`vla_tune`).
-POLICY_TYPES = ("smolvla", "groot")
+# folder (`vla_groot`), and `tune` (`vla_tune`); π0.5 (`pi05`) has `convert litertlm`
+# (`vla_pi05`), `convert onnx` (`vla_pi05_onnx`), `verify` of both folders and `tune`.
+POLICY_TYPES = ("smolvla", "groot", "pi05")
+# The policies whose converted folder is several graphs named in its convert.json interface.
+GRAPH_POLICIES = ("groot", "pi05")
 RECORD_NAME = "litetune.json"
 CONVERT_RECORD_NAME = "convert.json"
 
@@ -198,10 +201,13 @@ def looks_like_lerobot_dataset(data: str | Path) -> bool:
 def hub_dataset_id(data: str | Path) -> str | None:
     """`data` as a Hub dataset id (`org/name`, `/`-separated), or None when it is not one.
 
-    Not one: an existing path; a name ending as a file does (`.jsonl`, `.json`, `.txt`, `.csv`);
-    or one whose first component exists here, which reads as a path with a typo in it. Read
-    through `PurePath(...).as_posix()`, since on Windows `str(Path("lerobot/libero"))` is
-    `lerobot\\libero`; the id returned is the `/` form the Hub takes.
+    Not one: an existing path, or a name ending as a file does (`.jsonl`, `.json`, `.txt`,
+    `.csv`). A folder here named like the id's owner does not make it a path: `lerobot/libero`
+    is the Hub's while `./lerobot/libero` does not exist, even beside a `./lerobot` folder (a
+    LeRobot home under the working directory is one). Should the Hub not give it, prepare's
+    reason names that folder (`owner_folder_note`). Read through `PurePath(...).as_posix()`,
+    since on Windows `str(Path("lerobot/libero"))` is `lerobot\\libero`; the id returned is the
+    `/` form the Hub takes.
     """
     text = str(data)
     if Path(text).exists():
@@ -212,15 +218,54 @@ def hub_dataset_id(data: str | Path) -> str | None:
         return None
     if _HUB_ID.fullmatch(posix) is None or posix.lower().endswith(_FILE_SUFFIXES):
         return None
-    if Path(posix.split("/", 1)[0]).exists():
-        return None
     return posix
+
+
+def owner_folder_note(repo_id: str | None) -> str:
+    """For a Hub id whose owner names a folder here, what to say beside the Hub's reason for not
+    giving the dataset, since a misspelt local path reads the same way; else empty."""
+    owner = owner_folder(repo_id)
+    if repo_id is None or owner is None:
+        return ""
+    name = repo_id.split("/", 1)[1]
+    return (
+        f"; {repo_id} was read as a Hub dataset id: there is a folder {owner} here, but no "
+        f"{name} in it, so a local dataset meant by that path is misspelt"
+    )
+
+
+def owner_folder(repo_id: str | None) -> str | None:
+    """The owner of Hub id `repo_id` when a folder of that name is in the working directory,
+    else None. Relative, one component: no local path beyond the id's own text."""
+    if repo_id is None:
+        return None
+    owner = repo_id.split("/", 1)[0]
+    return owner if Path(owner).is_dir() else None
+
+
+def owner_folder_read(repo_id: str | None, revision: str | None = None) -> str | None:
+    """What a read of Hub id `repo_id` says when a folder named like its owner is here, so the
+    dataset read is plain where a local path was meant (`owner_folder`); else None."""
+    owner = owner_folder(repo_id)
+    if repo_id is None or owner is None:
+        return None
+    name = repo_id.split("/", 1)[1]
+    at = f" at {revision}" if revision else ""
+    return (
+        f"{repo_id} was read from the Hub{at}, not from the folder {owner} here, which holds no "
+        f"{name}; a local dataset meant by that path is misspelt"
+    )
 
 
 def is_vla_split(path: Path) -> bool:
     """A `split.json` written by the VLA prepare path."""
     record = _json_object(path) if path.is_file() else None
     return record is not None and record.get("kind") == SPLIT_KIND
+
+
+def is_policy_config(config: Mapping[str, Any]) -> bool:
+    """A LeRobot policy's config.json of a type litetune serves (`POLICY_TYPES`)."""
+    return config.get("type") in POLICY_TYPES
 
 
 def is_vla_policy(path: Path) -> bool:
@@ -231,13 +276,13 @@ def is_vla_policy(path: Path) -> bool:
     if record is not None and record.get("direction") == DIRECTION:
         return True
     config = _json_object(path / "config.json")
-    return config is not None and config.get("type") in POLICY_TYPES
+    return config is not None and is_policy_config(config)
 
 
 def is_vla_onnx_folder(path: Path) -> bool:
     """A folder `convert onnx` wrote for a VLA checkpoint: SmolVLA's one `model.onnx`
-    (`vla_convert`), or GR00T's graphs, each named in its convert.json interface
-    (`vla_groot_onnx`)."""
+    (`vla_convert`), or GR00T's or π0.5's graphs, each named in its convert.json interface
+    (`vla_groot_onnx`, `vla_pi05_onnx`)."""
     if not path.is_dir():
         return False
     record = _json_object(path / CONVERT_RECORD_NAME)
@@ -247,7 +292,7 @@ def is_vla_onnx_folder(path: Path) -> bool:
         return True
     files = groot_graph_files(record)
     return (
-        record.get("policy") == "groot"
+        record.get("policy") in GRAPH_POLICIES
         and record.get("format") == "onnx"
         and bool(files)
         and all((path / name).is_file() for name in files)
@@ -256,7 +301,8 @@ def is_vla_onnx_folder(path: Path) -> bool:
 
 def is_vla_litert_folder(path: Path) -> bool:
     """A folder `convert litertlm` wrote for a VLA checkpoint: SmolVLA's one `model.tflite`
-    (`vla_litert`), or GR00T's graphs, each named in its convert.json interface (`vla_groot`)."""
+    (`vla_litert`), or GR00T's or π0.5's graphs, each named in its convert.json interface
+    (`vla_groot`, `vla_pi05`)."""
     if not path.is_dir():
         return False
     record = _json_object(path / CONVERT_RECORD_NAME)
@@ -265,15 +311,15 @@ def is_vla_litert_folder(path: Path) -> bool:
     if (path / "model.tflite").is_file():
         return True
     return (
-        record.get("policy") == "groot"
+        record.get("policy") in GRAPH_POLICIES
         and bool(groot_graph_files(record))
         and all((path / name).is_file() for name in groot_graph_files(record))
     )
 
 
 def groot_graph_files(record: dict[str, Any]) -> list[str]:
-    """The graph files a GR00T convert.json's interface names, in its order; [] when it names
-    none or names one that is not a plain file name."""
+    """The graph files a GR00T or π0.5 convert.json's interface names, in its order; [] when it
+    names none or names one that is not a plain file name."""
     interface = record.get("interface")
     graphs = interface.get("graphs") if isinstance(interface, dict) else None
     order = interface.get("order") if isinstance(interface, dict) else None

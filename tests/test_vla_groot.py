@@ -19,6 +19,8 @@ import numpy as np
 import pytest
 from conftest import buildable_here, mark_provisioned
 from test_script_names import _undefined_globals
+from test_vla_int4_gptq import BUNDLE_OK as _BUNDLE_OK
+from test_vla_int4_gptq import SPLIT as _SPLIT
 from test_vla_verify import (
     LIBERO_FEATURES,
     FakeEnv,
@@ -34,7 +36,7 @@ from test_vla_verify import (
     sim_handler,
 )
 
-from litetune import cli, envs, vla_convert, vla_groot, vla_tune, vla_verify
+from litetune import cli, envs, vla_convert, vla_groot, vla_litert, vla_tune, vla_verify
 from litetune.checks import Outcome
 from litetune.vla_dataset import (
     CONVERT_RECORD_NAME,
@@ -188,9 +190,9 @@ CONSTANTS: dict[str, dict[str, int]] = {
     "fp32": {"FLOAT32": 400},
     "fp16": {"FLOAT32": 100, "FLOAT16": 300},
     "int8": {"FLOAT32": 100, "INT8": 300},
-    "int4": {"FLOAT32": 100, "INT4": 250, "INT8": 50},
+    "int4": {"FLOAT32": 100, "INT4": 300},
 }
-QUANTIZED: dict[str, dict[str, int]] = {"int8": {"INT8": 300}, "int4": {"INT4": 250, "INT8": 50}}
+QUANTIZED: dict[str, dict[str, int]] = {"int8": {"INT8": 300}, "int4": {"INT4": 300}}
 
 
 # The weights `weight_audit` lists, as each precision writes them: [op, dtype, quantized,
@@ -205,9 +207,9 @@ WEIGHTS: dict[str, list[list[Any]]] = {
     ],
     "int4": [
         [FC, "INT4", True, True, False, False, False, False, 6],
-        [FC, "INT8", True, False, True, False, False, False, 1],
+        [FC, "INT4", True, False, True, False, False, False, 1],
         [FC, "INT4", True, False, False, True, False, False, 2],
-        [FC, "INT8", True, False, False, False, False, True, 1],
+        [FC, "INT4", True, False, False, False, False, True, 1],
     ],
 }
 TABLE: dict[str, list[Any]] = {
@@ -276,6 +278,9 @@ class FakeGrootRun:
     graph_over: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     e2e_over: dict[str, dict[str, Any]] = field(default_factory=dict)
     recipe_answer: dict[str, Any] = field(default_factory=dict)
+    # How the script ends during GPTQ, if it does: "timeout", "crashed", or "before" it wrote an
+    # answer (`_ended`).
+    ends: str | None = None
     signatures: dict[str, Any] = field(default_factory=lambda: json.loads(json.dumps(SIGNATURES)))
 
     def __call__(self, args, timeout: int = 3600, env=None, **kwargs):
@@ -290,8 +295,34 @@ class FakeGrootRun:
             for g in GRAPHS:
                 (out / GRAPH_FILES[g]).write_bytes(f"TFL3 {g} {entry['name']}".encode())
         answer = self.answer if self.answer is not None else self._answer(spec)
+        if self.ends is not None:
+            return self._ended(args, timeout, spec, answer)
         Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
+
+    def _ended(self, args, timeout, spec: dict[str, Any], answer: dict[str, Any]):
+        """The script ending during GPTQ (`ends`): the answer it wrote before GPTQ, with int4
+        pending and no int4 file, unless it ends "before" writing one. "killed_after" and
+        "timeout_after" end it after its final answer was renamed into place;
+        "partial_after" likewise, but that answer lacks a recipe."""
+        if self.ends is not None and self.ends.endswith("_after"):
+            if self.ends == "partial_after":
+                del answer["recipes"][spec["recipes"][0]["name"]]
+            Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+            if self.ends == "timeout_after":
+                raise subprocess.TimeoutExpired(args, timeout)
+            return subprocess.CompletedProcess(args, -9, "", "")
+        if self.ends != "before":
+            for entry in spec["recipes"]:
+                if entry.get("gptq"):
+                    del answer["recipes"][entry["name"]]
+                    for g in GRAPHS:
+                        (Path(entry["out_dir"]) / GRAPH_FILES[g]).unlink()
+            answer[vla_litert.PENDING_INT4] = [e["name"] for e in spec["recipes"] if e.get("gptq")]
+            Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+        if self.ends == "crashed":
+            return subprocess.CompletedProcess(args, 1, "", "MemoryError")
+        raise subprocess.TimeoutExpired(args, timeout)
 
     def _answer(self, spec: dict[str, Any]) -> dict[str, Any]:
         recipes: dict[str, Any] = {}
@@ -314,6 +345,7 @@ class FakeGrootRun:
             recipes[name] = {
                 "ok": True,
                 "graphs": graphs,
+                **({"int4_weights": int4_account()} if entry.get("gptq") else {}),
                 "e2e": {
                     **parity_block(),
                     "prediction": parity_block(),
@@ -371,10 +403,35 @@ def policy_dir(folder: Path, **config: Any) -> Path:
     return folder
 
 
-def export(tmp_path: Path, recipes: tuple[str, ...] = ("fp32",), **config: Any):
+def export(tmp_path: Path, recipes: tuple[str, ...] = ("fp32",), split: bool = True, **config: Any):
+    """The export of `recipes`; int4 among them with a split (`--calibration-data`) unless
+    `split` is False, which GPTQ needs for int4 to be written at all."""
     model = policy_dir(tmp_path / "policy", **config)
-    req = VlaLitertExportRequest(model=str(model), output_dir=tmp_path / "out", recipes=recipes)
+    given = None
+    if split and any(vla_litert.gptq_applies(r) for r in recipes):
+        given = tmp_path / "data" / "split.json"
+        given.parent.mkdir(parents=True, exist_ok=True)
+        given.write_text(json.dumps(_SPLIT), encoding="utf-8")
+    req = VlaLitertExportRequest(
+        model=str(model), output_dir=tmp_path / "out", recipes=recipes, calibration_data=given
+    )
     return run_groot_litert_export(req)
+
+
+def int4_account() -> dict[str, Any]:
+    """What the script answers for int4 GPTQ computed, every weight held by the graphs."""
+    return {
+        "method": "gptq",
+        "episodes": 4,
+        "tasks": 1,
+        "frames": 40,
+        "layers_gptq": 12,
+        "layers_rounded": [],
+        "off_grid": {
+            "llm": {"ops": [], "in_graph": [], "regex": None, "weights": 0, "not_multiple": 0}
+        },
+        "bundle_check": dict(_BUNDLE_OK),
+    }
 
 
 def checks(result) -> dict[str, str]:
@@ -453,6 +510,8 @@ def test_four_recipes_publish_four_graphs_each_with_the_interface(tmp_path, run)
     assert stage_name(run) == envs.VLA_GROOT.name
     spec = run.spec
     assert spec["width"] == WIDTH == 256
+    # GPTQ and its calibration on every core, whatever the parity runs take.
+    assert spec["gptq_threads"] == (os.cpu_count() or 1)
     assert spec["probe_inputs"] == 4 and spec["seed"] == 0
     assert [e["name"] for e in spec["recipes"]] == ["fp32", "fp16", "int8", "int4"]
     assert spec["recipes"][0]["quantizer"] is None
@@ -460,15 +519,21 @@ def test_four_recipes_publish_four_graphs_each_with_the_interface(tmp_path, run)
         "unaligned_or_vanishing",
         "single_block",
     ]
+    # Both write int4 channelwise: no linear weight of GR00T's int4 is int8.
+    assert {
+        g["rule"]["op_config"]["weight_tensor_config"]["num_bits"]
+        for g in spec["recipes"][3]["generated"]
+    } == {4}
+    assert {
+        g["rule"]["op_config"]["weight_tensor_config"]["granularity"]
+        for g in spec["recipes"][3]["generated"]
+    } == {"CHANNELWISE"}
     assert [g["select"] for g in spec["recipes"][2]["generated"]] == ["flattening"]
     assert spec["recipes"][1]["generated"] is None
-    # int4 is the quantizer's rounding here: a pass that says so, never a plain one.
+    # int4 by GPTQ on the split given: a plain pass, like the others.
     caveats = {e.recipe: [c.caveat for c in e.checks.checks if c.caveat] for e in result.exports}
-    assert caveats["int4"] == [
-        "int4 weights rounded to nearest, not computed by GPTQ: GPTQ is not implemented for "
-        "GR00T's graphs"
-    ]
-    assert caveats["fp32"] == caveats["fp16"] == caveats["int8"] == []
+    assert caveats == {"fp32": [], "fp16": [], "int8": [], "int4": []}
+    assert spec["calibration"] is not None and spec["recipes"][3]["gptq"] is not None
     assert all(e["weight_block"] == 32 for e in spec["recipes"])
     for recipe in ("fp32", "fp16", "int8", "int4"):
         folder = tmp_path / "out" / recipe
@@ -593,8 +658,9 @@ def test_the_cli_routes_a_groot_policy_to_its_own_export(tmp_path, run, capsys):
     assert printed["schema"] == vla_groot.SCHEMA
 
 
-def test_the_cli_refuses_calibration_data_for_a_groot_policy(tmp_path, run, capsys):
-    """GPTQ, which reads --calibration-data, runs for SmolVLA; GR00T's int4 is rounded."""
+def test_the_cli_hands_calibration_data_to_groots_export(tmp_path, run, capsys):
+    """GR00T's int4 reads --calibration-data for GPTQ: a file that is not a split is refused
+    before the script runs."""
     model = policy_dir(tmp_path / "policy")
     split = tmp_path / "split.json"
     split.write_text("{}", encoding="utf-8")
@@ -613,7 +679,7 @@ def test_the_cli_refuses_calibration_data_for_a_groot_policy(tmp_path, run, caps
         ]
     )
     assert code != 0 and not run.calls
-    assert "GR00T N1.7 policy" in capsys.readouterr().err
+    assert "is not a VLA split" in capsys.readouterr().err
 
 
 def test_interface_block_gives_every_graph_input_its_role():
@@ -716,16 +782,24 @@ def test_embed_audit_follows_the_recipe_rules_for_its_lookup():
     )
 
 
-def test_a_vanishing_weight_must_be_int8_in_int4_and_is_the_recipes_own_elsewhere():
+def test_a_vanishing_weight_must_be_int4_channelwise_in_int4_and_is_the_recipes_own_elsewhere():
     ops = ["EMBEDDING_LOOKUP"]
     four = audit_of(CONSTANTS["int4"], QUANTIZED["int4"], {"INT4": 250}, WEIGHTS["int4"])
     assert graph_audit_verdict("int4", "vision", four, ops).outcome is Outcome.PASSED
-    # The vanishing weight left int4 in blocks: the zero scale XNNPACK refuses.
+    # The vanishing weight left int4 in blocks (the zero scale XNNPACK refuses), int8 as the
+    # earlier recipe wrote it, or float: each fails.
+    for written in (["INT4", True, True], ["INT8", True, False], ["FLOAT32", False, False]):
+        left = [row[:] for row in WEIGHTS["int4"]]
+        left[3][1:4] = written
+        check = graph_audit_verdict("int4", "vision", {**four, "weights": left}, ops)
+        assert check.outcome is Outcome.FAILED
+        assert "1 FULLY_CONNECTED weight(s) with a block whose int4 scale is 0" in check.detail
+        assert "not INT4 quantized channelwise" in check.detail
+    # An unaligned weight int8, as the earlier recipe wrote it, fails too.
     left = [row[:] for row in WEIGHTS["int4"]]
-    left[3][1:4] = ["INT4", True, True]
+    left[1][1] = "INT8"
     check = graph_audit_verdict("int4", "vision", {**four, "weights": left}, ops)
-    assert check.outcome is Outcome.FAILED
-    assert "1 FULLY_CONNECTED weight(s) with a block whose int4 scale is 0" in check.detail
+    assert check.outcome is Outcome.FAILED and "(unaligned) are INT8" in check.detail
     # A vanishing weight is nothing special to another recipe: int8 writes it int8 as any other.
     eight = [*WEIGHTS["int8"], [FC, "INT8", True, False, False, False, False, True, 1]]
     audit = audit_of(CONSTANTS["int8"], QUANTIZED["int8"], {}, eight)
@@ -781,7 +855,8 @@ def test_the_export_script_answers_when_it_cannot_import_the_toolchain(tmp_path)
     env = {k: v for k, v in os.environ.items() if k in keep}
     env.update(PATH="", PYTHONPATH="")
     run = subprocess.run(
-        [sys.executable, str(script), str(tmp_path / "spec.json")],
+        # -S: no site-packages, so the toolchain is absent in any environment.
+        [sys.executable, "-S", str(script), str(tmp_path / "spec.json")],
         capture_output=True,
         text=True,
         timeout=120,
@@ -1276,7 +1351,7 @@ def _fully_connected_file(uses: list[dict[str, Any]]) -> Any:
     return litert
 
 
-def test_groot_int4_moves_the_vanishing_weights_to_int8_and_out_of_single_block(
+def test_groot_int4_gives_the_vanishing_weights_the_unaligned_rule_and_not_single_block(
     tmp_path, monkeypatch
 ):
     ns = _namespace(GROOT_EXPORT_SCRIPT)
@@ -1656,6 +1731,7 @@ def test_each_graph_shares_constants_on_the_gpu_unless_it_holds_a_float_table(
     tmp_path, monkeypatch, accelerator, table_int8
 ):
     seen = _groot_litert_modules(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the GPU rules off Linux
     folder, _, _ = groot_tree(tmp_path)
     record = json.loads((folder / CONVERT_RECORD_NAME).read_text(encoding="utf-8"))
     served = groot_graphs(folder, record["interface"], accelerator)
@@ -1733,7 +1809,8 @@ def test_the_export_script_audits_every_weight_with_the_vanishing_ones_marked():
     # of the written one for every recipe.
     assert 'vanishing_of(g, src, entry["weight_block"])' in body
     assert 'weight_audit(str(dst), entry["weight_block"], set(marked))' in body
-    assert 'for extra in entry["generated"]:' in body
+    builder = GROOT_EXPORT_SCRIPT[GROOT_EXPORT_SCRIPT.index("def build_graph(") :]
+    assert 'for extra in entry["generated"]:' in builder[: builder.index("\ndef ")]
 
 
 def test_a_groot_closed_loop_checks_the_candidates_accelerator(tmp_path):
@@ -1985,3 +2062,68 @@ def test_a_tune_output_whose_base_was_a_local_directory_is_published(
     assert record["source"]["base_model"] == name
     assert record["source"]["base_revision"] == revision
     assert "/litetune-test-home" not in text
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_groot_closed_loop_is_not_put_in_a_container_even_on_an_x86_docker(tmp_path, monkeypatch):
+    # An Intel Mac's Docker runs linux/amd64, where GR00T's simulator would build: the container
+    # path has run SmolVLA's closed loop only.
+    from test_container import FakeDocker
+
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    fake = FakeDocker(arch="amd64")
+    tree = groot_tree(tmp_path)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report(runtime=groot_runtime())))
+    req = request(tree, offline, platform="darwin", sim_env=None, docker=fake.docker)
+    result = vla_verify.run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "not_run"
+    assert closed["reason"].endswith(vla_verify.SMOLVLA_CONTAINER)
+    assert not [c for c in fake.calls if c[1] in ("create", "build")]
+
+
+@pytest.mark.parametrize("ends", ["timeout", "crashed"])
+def test_a_script_that_ends_during_gptq_publishes_the_recipes_built_before_it(tmp_path, run, ends):
+    run.ends = ends
+    result = export(tmp_path, recipes=("fp16", "int4"))
+    said = checks(result)
+    assert said["vla litert publish fp16"] == "passed"
+    assert (tmp_path / "out" / "fp16").is_dir() and not (tmp_path / "out" / "int4").exists()
+    assert said["vla litert int4 weights int4"] == "could_not_check"
+    why = detail(result, "vla litert int4 weights int4")
+    assert "GPTQ did not end" in why
+    assert ("no result within" if ends == "timeout" else "MemoryError") in why
+    assert "vla litert export" not in said or said["vla litert export"] == "passed"
+    (int4,) = [e for e in result.exports if e.recipe == "int4"]
+    assert int4.int4 is not None and int4.int4["method"] == "gptq_unfinished"
+
+
+@pytest.mark.parametrize("ends", ["killed_after", "timeout_after"])
+def test_a_script_killed_after_its_final_answer_is_published_with_every_check(tmp_path, run, ends):
+    # The final answer replaced the pending one, then the script was killed (or
+    # timed out) before it exited. That answer is whole, so it is checked and published as usual.
+    run.ends = ends
+    result = export(tmp_path, recipes=("fp16", "int4"))
+    said = checks(result)
+    assert said["vla litert export"] == "passed"
+    assert said["vla litert publish fp16"] == said["vla litert publish int4"] == "passed"
+    assert said["vla litert int4 weights int4"] == "passed"
+    assert (tmp_path / "out" / "fp16").is_dir() and (tmp_path / "out" / "int4").is_dir()
+    assert "GPTQ did not end" not in detail(result, "vla litert int4 weights int4")
+
+
+def test_a_final_answer_missing_a_recipe_after_a_kill_publishes_nothing(tmp_path, run):
+    run.ends = "partial_after"
+    result = export(tmp_path, recipes=("fp16", "int4"))
+    assert checks(result)["vla litert export"] == "could_not_check"
+    assert not (tmp_path / "out" / "fp16").exists() and not (tmp_path / "out" / "int4").exists()
+
+
+def test_a_script_that_ends_before_any_answer_publishes_nothing(tmp_path, run):
+    run.ends = "before"
+    result = export(tmp_path, recipes=("fp16", "int4"))
+    assert checks(result)["vla litert export"] == "could_not_check"
+    assert not (tmp_path / "out" / "fp16").exists()

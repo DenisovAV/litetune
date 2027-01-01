@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import types
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -293,6 +294,184 @@ def test_a_provision_whose_files_are_missing_is_not_ready(monkeypatch, tmp_path)
     assert not env.ready
     assert "is not ready. pip said:" in str(raised.value), "no reason given, none is invented"
     assert "--no-cache-dir" in seen["cmd"] and seen["overrides"] == {"SKIP_SDK_DOWNLOAD": ""}
+    assert "-v" in seen["cmd"] and "--quiet" not in seen["cmd"], "a build's output is kept"
+
+
+def test_a_provision_whose_files_are_missing_quotes_what_the_build_said(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.StageEnv(name="probe", requirements=("a==1",), installed_files=("lib/x.so",))
+
+    class Builder:
+        def __init__(self, **kwargs):
+            pass
+
+        def create(self, path):
+            env.python.parent.mkdir(parents=True, exist_ok=True)
+            env.python.write_text("")
+
+    # pip -v sends a build's output to stderr, indented, and builds the package twice
+    # (metadata, then wheel); pip's own ERROR lines start the line.
+    build = ["Building wheel", "  ERROR: Failed to download SDK: HTTP Error 503", "  done"] * 2
+    said = "\n".join(
+        [
+            *build,
+            "  ERROR: fetching with token=hf_secretvalue " + "z" * 400,
+            "ERROR: pip's dependency resolver does not currently take into account ...",
+            "Successfully installed a-1",
+        ]
+    )
+    monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
+    monkeypatch.setattr(
+        envs, "_run_guarded", lambda cmd, t, o=None: subprocess.CompletedProcess(cmd, 0, "", said)
+    )
+    monkeypatch.setattr(
+        envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
+    )
+    with pytest.raises(RuntimeError) as raised:
+        env.provision()
+    message = str(raised.value)
+    quoted = message.split("The build said:\n", 1)[1].split("\npip said:\n", 1)[0].splitlines()
+    assert quoted[0] == "ERROR: Failed to download SDK: HTTP Error 503"
+    assert len(quoted) == 2, "each line once, pip's own not among them"
+    assert "hf_secretvalue" not in message and len(quoted[1]) <= 300
+    assert message.rstrip().endswith("Successfully installed a-1"), "pip's own end is kept"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Authorization: Bearer abcdefgh12345678",
+        "HF_TOKEN=abcdefgh12345678",
+        '{"token": "abcdefgh12345678"}',
+        "fetching with hf_abcdefgh12345678 failed",
+        "basic abcdefgh12345678",
+        "api_key: 'abcdefgh12345678'",
+        "fetching https://user:abcdefgh12345678@index.example/simple failed",
+        "token abcdefgh12345678",
+        "password abcdefgh12345678",
+        "password=x,abcdefgh12345678",
+        "password: 'x,y\"abcdefgh12345678'",
+        "authorization: token abcdefgh12345678",
+        '{"token": "x\\"abcdefgh12345678"}',
+        'password="abcdefgh12345678',
+        'password "abcdefgh12345678"',
+        "Bearer abcdefghijklmnopqrstuvwxyz",
+        "token abcdefgh12345678 and the rest",
+    ],
+)
+def test_a_credential_in_what_pip_said_is_masked(monkeypatch, line):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    masked = envs._masked(f"  ERROR: {line}")
+    assert "abcdefgh12345678" not in masked and "***" in masked
+
+
+@pytest.mark.parametrize("name", ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"])
+def test_a_token_variables_value_is_masked_wherever_it_stands(monkeypatch, name):
+    monkeypatch.setenv(name, "Zq9xW7vT3k")
+    assert "Zq9xW7vT3k" not in envs._masked("  ERROR: the value Zq9xW7vT3k alone")
+
+
+def test_masking_a_long_line_stays_linear():
+    line = "  ERROR: " + "a" * 200_000 + ' token: "' + "\\x" * 50_000
+    started = time.monotonic()
+    masked = envs._masked(line)
+    assert time.monotonic() - started < 2 and masked.endswith("token: ***")
+
+
+def test_masking_stops_at_the_end_of_its_line():
+    said = "  ERROR: token abcdefgh12345678\n  ERROR: Failed to download SDK: HTTP Error 503"
+    assert envs._masked(said).splitlines() == [
+        "  ERROR: token ***",
+        "  ERROR: Failed to download SDK: HTTP Error 503",
+    ]
+
+
+def test_a_failed_pip_install_masks_what_its_build_said(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.StageEnv(name="probe", requirements=("a==1",), installed_files=("lib/x.so",))
+
+    class Builder:
+        def __init__(self, **kwargs):
+            pass
+
+        def create(self, path):
+            env.python.parent.mkdir(parents=True, exist_ok=True)
+            env.python.write_text("")
+
+    said = "  Authorization: Bearer abcdefgh12345678\nERROR: Failed building wheel for a"
+    monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
+    monkeypatch.setattr(
+        envs, "_run_guarded", lambda cmd, t, o=None: subprocess.CompletedProcess(cmd, 1, "", said)
+    )
+    monkeypatch.setattr(
+        envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
+    )
+    with pytest.raises(RuntimeError) as raised:
+        env.provision()
+    assert "abcdefgh12345678" not in str(raised.value)
+    assert "Failed building wheel" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "  ERROR: Failed to download SDK: HTTP Error 503: Service Unavailable",
+        "  ERROR: Failed building wheel for qairt",
+        "  ERROR: No matching distribution found for a==1",
+    ],
+)
+def test_masking_leaves_an_ordinary_error_as_it_was(monkeypatch, said):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    assert envs._masked(said) == said
+
+
+@pytest.mark.parametrize(
+    "line, value",
+    [
+        ("Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("password hunter2", "hunter2"),
+        ("password hunter", "hunter"),
+        ("--token abcdefgh", "abcdefgh"),
+        ("secret letmein", "letmein"),
+    ],
+)
+def test_a_value_that_does_not_look_like_a_secret_is_masked_all_the_same(monkeypatch, line, value):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    masked = envs._masked(f"  ERROR: {line}")
+    assert value not in masked and masked.endswith("***")
+
+
+def test_a_password_flag_is_masked_whatever_its_value():
+    assert envs._masked("  ERROR: pip --password hunter") == "  ERROR: pip --password ***"
+
+
+def test_an_environment_without_files_to_check_installs_quietly(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.StageEnv(name="quiet", requirements=("a==1",))
+    seen: dict[str, Any] = {}
+
+    class Builder:
+        def __init__(self, **kwargs):
+            pass
+
+        def create(self, path):
+            env.python.parent.mkdir(parents=True, exist_ok=True)
+            env.python.write_text("")
+
+    def fake_run(cmd, timeout, overrides=None):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
+    monkeypatch.setattr(envs, "_run_guarded", fake_run)
+    monkeypatch.setattr(
+        envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
+    )
+    env.provision()
+    assert "--quiet" in seen["cmd"] and "-v" not in seen["cmd"]
 
 
 def test_a_failed_provision_names_the_source_build():
@@ -1903,3 +2082,98 @@ def test_an_intel_request_compiles_in_the_intel_environment_and_a_qualcomm_one_n
     assert intel.npu_environment is envs.NPU_INTEL
     assert qualcomm.npu_environment is envs.NPU_QUALCOMM
     assert intel.env is envs.EMBED_EXPORT and qualcomm.env is envs.EMBED_EXPORT
+
+
+_FLAG_VALUES = [
+    ("--password invalid-secret123", "invalid-secret123"),
+    ("--token a.123456", "a.123456"),
+    ("--api-key error-123", "error-123"),
+    ("--token=abc", "abc"),
+    ("password a-b3k9zz", "a-b3k9zz"),
+    ("password  hunter", "hunter"),
+    ("--password failed", "failed"),
+    ("--token zebra", "zebra"),
+    ("Bearer token abcdefgh123", "abcdefgh123"),
+    ("token: unexpected", "unexpected"),
+    ("password | hunter2", "hunter2"),
+    ("token -> abcdef", "abcdef"),
+    ("api_key - s3cr3t", "s3cr3t"),
+    ("password auth hunter2", "hunter2"),
+    ("password=unexpected status 403-private", "403-private"),
+    ("Authorization: unexpected status 403-private", "403-private"),
+    ("password is hunter2", "hunter2"),
+]
+
+
+@pytest.mark.parametrize("returncode", [0, 1], ids=["incomplete", "failed"])
+@pytest.mark.parametrize("line, value", _FLAG_VALUES)
+def test_a_credential_flag_or_value_in_a_build_is_masked_on_either_path(
+    monkeypatch, tmp_path, returncode, line, value
+):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.StageEnv(name="probe", requirements=("a==1",), installed_files=("lib/x.so",))
+
+    class Builder:
+        def __init__(self, **kwargs):
+            pass
+
+        def create(self, path):
+            env.python.parent.mkdir(parents=True, exist_ok=True)
+            env.python.write_text("")
+
+    said = f"  ERROR: build ran {line}\nSuccessfully installed a-1"
+    monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
+    monkeypatch.setattr(
+        envs,
+        "_run_guarded",
+        lambda cmd, t, o=None: subprocess.CompletedProcess(cmd, returncode, "", said),
+    )
+    monkeypatch.setattr(
+        envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
+    )
+    with pytest.raises(RuntimeError) as raised:
+        env.provision()
+    assert value not in str(raised.value) and "***" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "  ERROR: failed to fetch anonymous token: unexpected status 403",
+        "  ERROR: failed to fetch oauth token: unexpected status: 400 Bad Request",
+        "  ERROR: failed to authorize: failed to fetch anonymous token: unexpected status from GET"
+        " request to https://auth.docker.io/token: 401 Unauthorized",
+        '  ERROR: failed to fetch anonymous token: Get "https://auth.docker.io/token": dial tcp:'
+        " lookup auth.docker.io: no such host",
+    ],
+)
+def test_a_registrys_failure_to_fetch_a_pull_token_stays(monkeypatch, said):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    assert envs._masked(said) == said
+
+
+@pytest.mark.parametrize(
+    "said, value",
+    [
+        ("failed to fetch anonymous token: unexpected status 403-private", "403-private"),
+        ("failed to fetch anonymous token: unexpected status 403 Zq9xW7vT3kAb", "Zq9xW7vT3kAb"),
+        (
+            'failed to fetch oauth token: Get "https://r.example/v2/Zq9xW7vT3kAb": EOF',
+            "Zq9xW7vT3kAb",
+        ),
+        ("failed to fetch anonymous token: hunter2 unexpected status 403", "hunter2"),
+        ("Bearer setup", "setup"),
+        ("Bearer invalid", "invalid"),
+        ("token parsing failed", "parsing"),
+        ("authorization failed: 401", "401"),
+        ("Unexpected token < in JSON at position 0", "JSON"),
+    ],
+)
+def test_after_a_credential_word_only_a_registrys_whole_phrase_is_kept(monkeypatch, said, value):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    masked = envs._masked(f"  ERROR: {said}")
+    assert value not in masked and "***" in masked
