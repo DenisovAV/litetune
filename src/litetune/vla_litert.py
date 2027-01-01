@@ -4901,13 +4901,21 @@ def multiples_of(off):
     of one file's account: each constant bound to the tensor of the graph it was folded into,
     the only one `channelwise_reading` may then find it in. A name more than one weight of a
     graph carries ("ambiguous") is None: no evidence, shared or not, and no int4 weight of that
-    name is matched (`_file_readings`)."""
+    name is matched (`_file_readings`). Such a name that also carried a constant is listed under
+    "not_bound", [(subgraph, tensor)]: a fold no one weight can be held to, which refuses the
+    file."""
     out = {}
     for m in (off or {}).get("multiples") or ():
         key = (int(m.get("subgraph", 0)), str(m.get("tensor")))
         out.setdefault(key, {}).setdefault(m["weight"], []).append(float(m["factor"]))
+    unbound = []
     for a in (off or {}).get("ambiguous") or ():
-        out[(int(a.get("subgraph", 0)), str(a.get("tensor")))] = None
+        key = (int(a.get("subgraph", 0)), str(a.get("tensor")))
+        if out.get(key):
+            unbound.append(key)
+        out[key] = None
+    if unbound:
+        out["not_bound"] = sorted(unbound)
     return out
 
 
@@ -4967,7 +4975,10 @@ def grid_check_files(np, core, files, grid, block):
     the constants the converter folded into a GPTQ weight, each bound to its graph and tensor:
     a tensor with one on record is matched at that factor only, one with none at 1 only, and
     a channelwise weight whose name is not unique in its graph, in either file, is not matched
-    (under `not_int4_block32`)."""
+    (under `not_int4_block32`). Every constant on record must be held by the one channelwise
+    int4 weight of its graph and name: one the file holds under no such name (the quantizer
+    renamed it, and it would be read at 1), or bound to a name two float weights carry, is
+    listed under `not_int4_block32` ("fold_not_found", "fold_not_bound")."""
     from ai_edge_litert import schema_py_generated as schema
 
     shipped, other = [], []
@@ -5005,6 +5016,8 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
              for i in range(model.OperatorCodesLength())]
     shipped, other, seen, readings = [], [], set(), set()
     channelwise, channelwise_seen, first_channelwise = [], set(), {}
+    # The folds on record that a channelwise int4 weight of their graph and name reads.
+    held_folds = set()
     first_reading, differ = {}, []
     by_other_rules = collections.Counter()
     rounded = 0
@@ -5113,6 +5126,8 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             shipped.append((name, values))
         names = collections.Counter(name for name, _ in channelwise)
         for name, tensor in channelwise:
+            if (factors or {}).get((g, name)):
+                held_folds.add((g, name))
             if names[name] > 1 or (factors or {}).get((g, name), {}) is None:
                 # Two weights of one name: what the float file holds for that name, folded
                 # constant or none, is no evidence for either.
@@ -5139,6 +5154,11 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                     rows_report["scaled"].append(matched)
             shipped.append((name, values))
         channelwise.clear()
+    for key in sorted(k for k, v in (factors or {}).items() if isinstance(k, tuple) and v):
+        if key not in held_folds:
+            other.append({"tensor": key[1], "subgraph": key[0], "fold_not_found": True})
+    for g, name in (factors or {}).get("not_bound") or ():
+        other.append({"tensor": name, "subgraph": g, "fold_not_bound": True})
     return {"shipped": shipped, "other": other, "differ": differ,
             "by_other_rules": by_other_rules, "rounded": rounded}
 

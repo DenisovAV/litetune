@@ -1911,6 +1911,80 @@ def test_a_file_that_lost_the_fold_the_float_file_records_is_no_match(monkeypatc
     assert scaled["factor"] == pytest.approx(-0.1, rel=1e-5)
 
 
+def test_a_fold_whose_tensor_the_quantizer_renamed_refuses_the_file(monkeypatch, tmp_path):
+    # The float file computes arith.constant2 = -0.1 x action_out_proj; the int4 file holds
+    # GPTQ's integers and scales as they are under another name (arith.constant3). No constant
+    # is on record for that name, so by value alone it would pass at factor 1 with the Euler
+    # step lost: the fold on record is held by no tensor of the file, which refuses it.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    grid = {"model.action_out_proj": _folded_pair(np, core)["model.action_out_proj"]}
+    tuned = grid["model.action_out_proj"]
+    folded = (tuned * np.float32(-0.1)).astype(np.float32)
+    off = _account(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant2", folded)])
+    from litetune import int4_gptq
+
+    lost = _held(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant3", tuned)], off)
+    assert lost["not_int4_block32"] == [
+        {"tensor": "arith.constant2", "subgraph": 0, "fold_not_found": True}
+    ]
+    # Read by its integers it is GPTQ's weight at 1: only the record refuses it.
+    assert lost["channelwise"] == {"by_integers": 1, "scaled": []}
+    assert lost["unmatched"] == [] and lost["absent"] == []
+    assert not int4_gptq.judge(lost).passed
+    # Renamed with the fold kept: still no tensor the record binds the constant to.
+    moved = _held(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant3", folded)], off)
+    assert {"tensor": "arith.constant2", "subgraph": 0, "fold_not_found": True} in moved[
+        "not_int4_block32"
+    ]
+    assert not int4_gptq.judge(moved).passed
+
+
+def test_a_fold_on_a_name_two_float_weights_carry_refuses_the_file_whatever_the_int4_names(
+    monkeypatch, tmp_path
+):
+    # The constant was folded into one of two float weights of one name: it binds to neither,
+    # so the int4 file is refused even when its tensors are renamed out of the way.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    grid = _folded_pair(np, core)
+    folded = (grid["model.action_out_proj"] * np.float32(-0.1)).astype(np.float32)
+    plain = grid["model.other_proj"]
+    off = _account(
+        monkeypatch,
+        tmp_path,
+        np,
+        core,
+        ns,
+        grid,
+        [("arith.constant2", folded), ("arith.constant2", plain)],
+    )
+    written = [("arith.constant3", grid["model.action_out_proj"]), ("arith.constant4", plain)]
+    got = _held(monkeypatch, tmp_path, np, core, ns, grid, written, off)
+    assert {"tensor": "arith.constant2", "subgraph": 0, "fold_not_bound": True} in got[
+        "not_int4_block32"
+    ]
+    from litetune import int4_gptq
+
+    assert not int4_gptq.judge(got).passed
+    # Two float weights of one name with no constant folded into either bind nothing either
+    # way, and refuse nothing by themselves.
+    off = _account(
+        monkeypatch,
+        tmp_path,
+        np,
+        core,
+        ns,
+        grid,
+        [("arith.constant2", grid["model.action_out_proj"]), ("arith.constant2", plain)],
+    )
+    ok = _held(monkeypatch, tmp_path, np, core, ns, grid, written, off)
+    assert ok["not_int4_block32"] == [] and ok["unmatched"] == []
+    assert int4_gptq.judge(ok).passed
+
+
 @pytest.mark.parametrize("written", [-0.2, 0.1])
 def test_a_file_holding_another_factor_than_the_recorded_fold_is_no_match(
     monkeypatch, tmp_path, written
@@ -1963,7 +2037,10 @@ def test_a_channelwise_weight_whose_name_is_not_unique_is_not_matched(
         ("arith.constant7" if repeated == "float" else "arith.constant2", plain),
     ]
     got = _held(monkeypatch, tmp_path, np, core, ns, grid, written, off)
-    assert got["not_int4_block32"] == [{"tensor": "arith.constant2", "name_not_unique": True}]
+    unbound = {"tensor": "arith.constant2", "subgraph": 0, "fold_not_bound": True}
+    assert got["not_int4_block32"] == [{"tensor": "arith.constant2", "name_not_unique": True}] + (
+        [unbound] if repeated == "float" else []
+    )
     assert got["channelwise"]["scaled"] == []
     from litetune import int4_gptq
 
@@ -3021,7 +3098,13 @@ def test_a_channelwise_weight_under_scales_no_folded_constant_explains_does_not_
     assert got["channelwise"]["by_integers"] == 0
     assert got["absent"] == ["m.r0"]
     if stored in ("zero", "nan"):
-        assert [b["tensor"] for b in got["not_int4_block32"]] == ["row0"]
+        assert [b["tensor"] for b in got["not_int4_block32"] if "fold_not_found" not in b] == [
+            "row0"
+        ]
+    # The constants on record for a tensor the file does not hold refuse it by themselves.
+    assert [
+        (b["subgraph"], b["tensor"]) for b in got["not_int4_block32"] if "fold_not_found" in b
+    ] == [(0, "elsewhere"), (1, "row0")]
     from litetune import int4_gptq
 
     assert not int4_gptq.judge(got).passed
