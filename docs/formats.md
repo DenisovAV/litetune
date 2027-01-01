@@ -170,14 +170,16 @@ differ in runtime, transport and possibly CPU; see
 | `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
 | `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
 | `weight_only_wi4_afp32` | 4-bit channelwise, dequantised before compute. On 0.16.1 refused on all four, and always the same way: prompts that never finished; on Qwen2.5-0.5B the gate opened and one generation of 600 still hit litetune's 300 s per-prompt limit. On 0.17.1 the other three refused again, and Qwen2.5-0.5B cost +0.2500 against its float 0.7700, the transport no longer cutting a single prompt at 300 s but giving the split 300 s per prompt as one budget |
-| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32, the embedding table too; `int4`. Under `convert litertlm` its integers now come from GPTQ ([below](#int4-by-gptq)), and the costs in this row are round-to-nearest. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
-| `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings, `int4` up to 0.11.2; GPTQ under `convert litertlm`, round-to-nearest in this row. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
+| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32, the embedding table too; `int4` up to 0.13.3. Under `convert litertlm` its integers now come from GPTQ ([below](#int4-by-gptq)), and the costs in this row are round-to-nearest. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
+| `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with an int8 embedding table and, under `convert litertlm`, an int8 output projection; `int4` and `int4-tuned`. GPTQ under `convert litertlm`, round-to-nearest in this row. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
 
 Four precision names stand for a recipe: `fp32` for `none`, `fp16` for
 `weight_only_wf16_afp32`, `int8` for `dynamic_wi8_afp32` and `int4` for
-`dynamic_wi4b32_afp32` (up to 0.11.2 for `dynamic_wi4b32_emb8_afp32`, the same weights with an
-int8 embedding table; [int4 embeddings](../MEASUREMENTS.md#int4-embeddings) measures the two). `int4-tuned` is
-`dynamic_wi4b32_afp32` too, its weights tuned on a GPU after GPTQ
+`dynamic_wi4b32_emb8_afp32`: every fully connected weight int4 in blocks of 32, the embedding
+table and the output projection int8 per channel (from 0.12 to 0.13.3 `int4` was
+`dynamic_wi4b32_afp32`, the table and the projection int4 too;
+[int4 embeddings](../MEASUREMENTS.md#int4-embeddings) measures the two tables). `int4-tuned` is
+`dynamic_wi4b32_emb8_afp32` too, its weights tuned on a GPU after GPTQ
 ([below](#int4-tuned-gptqs-int4-tuned-on-a-gpu)). The output directory carries the name given, and
 the report records it beside the recipe it stood for (`exports[].recipe` and
 `exports[].toolchain_recipe`). Two names for one recipe in one sweep, `fp32`
@@ -192,7 +194,8 @@ The figures in the table above for `dynamic_wi4b32_afp32` and
 nearest of sixteen levels in its block of 32. `convert litertlm` computes the integers
 of both recipes, and of `int4`, with GPTQ instead, and
 exports the same layout: int4 fully connected weights in blocks of 32 with fp16
-scales, the embedding table as the recipe asks. The runtime, the ops and the file
+scales, the embedding table as the recipe asks, and for `dynamic_wi4b32_emb8_afp32` the output
+projection int8 per channel. The runtime, the ops and the file
 size do not change. How:
 
 - **Calibration rows.** `--calibration-data`, when given; otherwise the training
@@ -206,25 +209,47 @@ size do not change. How:
   the language model is calibrated on that input, the picture spliced in by the
   checkpoint's own vision tower; so is a Gemma 4 or Nemotron 3.5 Bolt row with a picture, and
   one with an audio clip with its clip, by the checkpoint's own audio tower, and a SmolVLM2-500M
-  row with a video with its frames, read with the recipe `tune` trained with. Without either -- a checkpoint
-  `tune` did not write, a split not on this machine -- or with fewer than 16 usable
+  row with a video with its frames, read with the recipe `tune` trained with. A checkpoint
+  with neither file beside it (a base model, a checkpoint `tune` did not write) calibrates on
+  general text: 2,000 paragraphs of wikitext-2's training split and 2,000 documents of the first
+  shard of C4's English validation set (`en/c4-validation.00000-of-00008.json.gz`), at pinned
+  revisions of `Salesforce/wikitext` and `allenai/c4`, shuffled with seed 0 and drawn from as
+  above, each row the first 300 words of a paragraph or document of at least 40. An evaluation on that shard
+  can hold documents the calibration read; the file named below lists them. A checkpoint whose
+  prompts the runtime renders through its chat template (the prompt mode its record names; with
+  no record, whether it has a chat template) takes each row through it, the first half as the
+  user's turn and the rest as the reply, as the runtime renders what it is given; any other takes
+  the paragraph whole, as raw text, its two halves joined again and tokenized once.
+  The file is built once, in an environment of its own
+  (`calibration-text`), checked against its sha256 and kept in litetune's cache under
+  `calibration/`. The text is downloaded from the Hugging Face Hub on the first such convert and
+  is not in the package; to calibrate on text of your own instead, or with no network, pass
+  `convert litertlm` `--calibration-data FILE` (JSONL, a `prompt` and a `completion` a row). A
+  file that cannot be had exports nothing for the int4 recipes and the other recipes of the run
+  as before, and the reason says to pass `--calibration-data` (`convert onnx`: to run again with
+  network, or where to copy the file from a machine that built it); no rows the model writes itself are used in its
+  place. What the dataset cards at those revisions state: `Salesforce/wikitext` lists
+  `cc-by-sa-3.0` and `gfdl` in its metadata, and its Licensing Information section names
+  CC BY-SA 4.0; `allenai/c4` lists `odc-by` and adds that use is also bound by the Common Crawl
+  terms of use. With a record whose split is not on this machine, or with fewer than 16 usable
   rows, the model writes up to 256 rows itself, as a LoRA base does (below), and
   `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
   Not for a Gemma 4, Bolt, LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on
   pictures or audio clips, whose rows the model would write as text: with no rows with their
   pictures or clips its int4 recipes export nothing (GPTQ did not finish), and with fewer than
-  16 its int4 is rounded to nearest (for LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B,
-  `int4-tuned` is then not made).
+  16 they fail (below).
 - **GPTQ.** In torch, inside the export environment, layer by layer: each layer's
   input statistics are taken with the layers before it already quantised, and within a
   layer each group of weights that read one input (q, k and v; gate and up) with the
   groups before it already quantised; each weight's rounding error is spread over the columns not yet quantised, and each
   block's scale is the clip ratio (1.0 to 0.7) of least error, rounded as the
-  quantizer stores it. The output projection is quantised the same way; when it
+  quantizer stores it. The output projection is quantised the same way under
+  `dynamic_wi4b32_afp32`; under `dynamic_wi4b32_emb8_afp32` GPTQ leaves it in float and the
+  export rounds it to int8 per channel, and the check requires it stored so. When it
   shares its weights with the embedding table, it gets its own copy, because the
-  embedding is exported as a section of its own and holds the table already. With
-  `--no-externalize-embedder` the embedding stays inside the language model and the
-  lookup and the projection read one table: GPTQ leaves it tied, rounds it to nearest
+  embedding is exported as a section of its own and holds the table already. Under
+  `dynamic_wi4b32_afp32` with `--no-externalize-embedder`, and only there, the embedding stays
+  inside the language model and the lookup and the projection read one table: GPTQ leaves it tied, rounds it to nearest
   (min-max scales; in a block the readback below could not otherwise read, the
   smallest integer is set to ±1, as for every GPTQ weight) and quantises the rest, and the check below also requires the lookup to read the
   projection's integers and scales. GPTQ'd as the projection, that one table cost a tuned
@@ -258,15 +283,12 @@ config declares a constant the converter folds into some weights -- Granite's
 integers at scales that constant times GPTQ's, and are counted in the check's `scaled`; every
 other weight, and every other constant, is held to GPTQ's values exactly.
 
-Where GPTQ cannot apply, the recipe is exported rounded to nearest: a checkpoint that does
-not load as a causal language model; a fully connected weight whose input width 32 does not divide;
-an export the readback rules are refused by; no stack of decoder layers found; rows the
-model could not write, or fewer than 16 usable ones it wrote. The bundle is usable and worse than asked for, so its check
-is not a plain ✓: the line reads `!`, the check's JSON carries a `caveat`, the artifact's
-summary line repeats it, `exports[].int4.method` is `round_to_nearest` with the
-`reason`, and the limitations say it. The run's outcome and exit code are those of a pass,
-as for any usable artifact with a known cost (the GPU activation note, "produced, not
-verified").
+Where GPTQ cannot apply, the recipe fails, and nothing rounded to nearest is exported in its
+place: a checkpoint that does not load as a causal language model; a fully connected weight
+whose input width 32 does not divide; an export the readback rules are refused by; no stack of
+decoder layers found; rows the model could not write, or fewer than 16 usable ones it wrote.
+The check's detail and `exports[].int4.reason` say which. Rounded to nearest, block-32 int4
+cost a tuned gemma-3-270m-it 0.430 exact match ([int4 by GPTQ](../MEASUREMENTS.md#int4-by-gptq)).
 
 A GPTQ step that does not finish -- it runs out of the `--timeout-s` given, is killed,
 crashes, runs out of memory or disk, cannot reach the network or a package it needs, or
@@ -302,7 +324,8 @@ A base with LoRA slots (`--lora-slots`, recipe `dynamic_wi4b32_afp32`) and its m
 (`--lora-slots 0`) get GPTQ's integers the same way. A base is shared by adapters of tasks it
 may not know, so without `--calibration-data` it calibrates on up to 256 rows the model writes
 itself (a user turn sampled where its chat template opens one, then its reply; empty ones are
-dropped, and fewer than 16 round to nearest). Given `--calibration-data`, the union of the
+dropped). With fewer than 16, or where GPTQ cannot compute its weights or the exporter refuses
+them, no base is exported: none is rounded to nearest in GPTQ's place, as `convert` exports none. Given `--calibration-data`, the union of the
 training splits of the tasks its adapters are for had the lowest cost of the sources measured or
 was within noise of it; the merged twin of a tuned checkpoint calibrates by default on the split
 `tune` recorded. On Gemma 3 and FunctionGemma, exported through litert-torch's
@@ -319,7 +342,7 @@ JSON records how its weights were made. The measurements are in
 
 #### int4-tuned: GPTQ's int4, tuned on a GPU
 
-`--recipe int4-tuned` makes `int4`'s file: the same recipe (`dynamic_wi4b32_afp32`), the same
+`--recipe int4-tuned` makes `int4`'s file: the same recipe (`dynamic_wi4b32_emb8_afp32`), the same
 layout, the same runtime. What it changes are the scales, the norms and the biases, trained
 toward the float model's answers:
 
@@ -340,9 +363,16 @@ toward the float model's answers:
   the KL the record reports are measured on those same rows: they are the kept step's own, not
   a measurement on rows the choice did not see. The student computes as
   LiteRT-LM's CPU does: its inputs dynamic int8 a row, as XNNPACK makes them, its scales in the
-  format the bundle stores. The token table, and on ONNX the output projection, which the
-  builder stores in 8 bits, are computed in float, so the KL leaves their rounding out; the
-  record names them (`student_in_float`). A norm that takes more than its input (Qwen 3.5's gated norm) is
+  format the bundle stores. It reads the token table and the output projection as the file
+  stores them: int8 per channel in a `.litertlm`, and on ONNX the exporter's 8 bits in blocks
+  of 32 with zero points (k_quant, for the builder and mobius alike) for the projection and for a table
+  that shares it, which the write step then requires the CPU folder's projection to hold, code
+  for code (`student_table`, `student_head`). Gemma 4's and Nemotron 3.5 Bolt's token table,
+  which mobius' embedding graph stores at 8 bits in blocks of 32 apart from the projection, is
+  read rounded the same way; their per-layer table is computed in float. A table the folder
+  keeps in float (a decoder's own, or the embeddings graph of LFM2.5-VL, SmolVLM2 and
+  InternVL3) is computed in float too, and the record names what is (`student_in_float`). A
+  norm that takes more than its input (Qwen 3.5's gated norm) is
   left as it is, and the record lists it.
 - **Kept only if it helps.** If the held-back KL does not fall by at least 10%, nothing is
   exported for the recipe, and the report says why: `int4` is that file already. The recipe's
@@ -531,7 +561,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   OpenVINO target, and litetune has not run the other two.
 - **Recipes:** `fp32`, `fp16`, `int8`, `int4` and `int4-tuned`, and no default; every recipe is built for
   every provider it works on, and no flag builds fewer: `--recipe fp32` writes `cpu-fp32` and
-  `webgpu-fp32` (LFM2.5-2.6B's `cpu-fp32` alone is 10,840,506,669 bytes). `int4` is k_quant with the lm_head at int8
+  `webgpu-fp32` (LFM2.5-2.6B's `cpu-fp32` alone is 10,840,506,669 bytes). `int4` is the builder's k_quant, not GPTQ: every
+  `MatMul` 4 bits in blocks of 32 with a zero point each, and the lm_head, which the embedding
+  lookup reads too, 8 bits in blocks of 32 with a zero point each
   (`--extra_options algo_config=k_quant_last`). In a research run outside litetune it cost
   gemma-3-270m-it less than the builder's default int4, resolved, on the CPU, CUDA and WebGPU, and
   Qwen2.5-0.5B-Instruct no difference that 600 rows resolve. `int4-tuned` is the same graph
@@ -546,8 +578,11 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   and biases into it. Each tuned weight goes to the 4-bit node whose weights it is, found by
   value, and each norm and bias to the initializer holding its float value; convert then loads
   the folder again and reads every one back exactly. A tensor it cannot place, or a decoder
-  layer's 4-bit node with no tuned weight, stops the folder. The lm_head
-  and the embedding table stay the builder's int8. One GPTQ run and one tuning serve every
+  layer's 4-bit node with no tuned weight, stops the folder. The lm_head and the embedding
+  table stay as the exporter stores them; the student reads the lm_head as its 8 bits
+  (onnxruntime's own quantizer, run on that one weight), and a CPU folder whose lm_head codes
+  differ from the student's is failed. The CUDA and WebGPU folders store their lm_head in
+  float16 scales of their own, and their lm_head codes are not compared. One GPTQ run and one tuning serve every
   provider. Two pairs are not built, each with its reason in the report:
   `cuda-fp32`, because the builder's CUDA fp32 graph does not load (it declares KV-cache
   outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails while it

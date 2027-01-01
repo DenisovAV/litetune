@@ -219,8 +219,12 @@ def run_tune(
     record_of: str | None = None,
     base_model: str | None = None,
     store: int4_resume.Store | None = None,
+    head8: Mapping[str, Any] | None = None,
 ) -> int4_gptq.Int4Weights:
     """Tune GPTQ's weights (`gptq`, a GPTQ result with its checkpoint) on the GPU.
+
+    `head8`: on ONNX, the exporter's 8-bit output projection as `int4_onnx.head8` computed it in
+    the build environment (`values`, a .npy, and its `digest`): the student reads it as stored.
 
     `store`: where GPTQ's result is recorded for a rerun (`gptq.resume_record`), the tuning runs
     in an entry of the store in place of `work`, saves its state there at each check, and in a
@@ -284,6 +288,9 @@ def run_tune(
         "rendering": (
             rendering | {"runtime_rendered": True}
             if isinstance(report.get("generated"), dict)
+            # General text, as GPTQ was given it (`int4_gptq.calibration_ids`).
+            else rendering | {"whole_rows": True}
+            if rows.origin == int4_gptq.GENERAL_TEXT
             else rendering
         ),
         "settings": tuning_spec(device_setting),
@@ -294,6 +301,12 @@ def run_tune(
         # Likewise for one trained on audio clips (`int4_gptq.checkpoint_audio`).
         **int4_gptq.audio_fields(audio, data),
         **int4_gptq.loader_fields(trained, base_model),
+        # Its digest, not where it is, keys a rerun (`int4_resume.tune_key`).
+        **(
+            {"head8": {k: v for k, v in head8.items() if k != "values"}}
+            if head8 is not None
+            else {}
+        ),
     }
     resume: dict[str, Any] = {}
     kept = gptq.kept
@@ -327,6 +340,7 @@ def run_tune(
                 "gptq_report": str(gptq.report_path),
                 "out": str(out),
                 "progress_out": str(progress_out) if progress_out is not None else None,
+                **({"head8_values": str(head8["values"])} if head8 is not None else {}),
                 **resume,
             },
         )
@@ -596,6 +610,36 @@ class Mode:
     student = False
 
 
+# The parameters the student reads otherwise than the teacher outside the decoder layers: the
+# token table and the output projection as the file stores them (`tune_main`). Each entry is
+# (module, attribute, the teacher's Parameter, the student's), swapped in by `set_mode`, so that
+# the teacher computes with the checkpoint's own float values.
+SWAPS = []
+
+
+def set_mode(student):
+    "Make the shared modules compute the student (True) or the float teacher (False)."
+    Mode.student = student
+    for module, name, teacher, its in SWAPS:
+        setattr(module, name, its if student else teacher)
+
+
+def head_input_hook(torch, target, block=32):
+    """A forward pre-hook for an output projection the file stores at 8 bits: the student's
+    input made int8 as the file makes it (`int8_input` on LiteRT, `int8_blocks` of `block` on
+    ONNX), the teacher's left as it is."""
+
+    def hook(module, args):
+        if not Mode.student:
+            return None
+        x = args[0]
+        y = int8_input(torch, x.float()) if target != "onnx" else int8_blocks(torch, x.float(),
+                                                                                block)
+        return (y.to(x.dtype), *args[1:])
+
+    return hook
+
+
 def dual_linear(torch, linear, q, s, target, device, grid, z=None):
     """`linear` as both models: its float weight (the teacher's) and its frozen integers at
     scales `s` times one trained gain each (the student's); a bias it has is trained too.
@@ -655,6 +699,36 @@ def dual_linear(torch, linear, q, s, target, device, grid, z=None):
             return y if b is None else y + b
 
     return Dual()
+
+
+def int8_rows(torch, weight):
+    """`weight` as the quantizer stores an int8 per-channel tensor and reads it back: symmetric,
+    one scale per row of max |w| / 127, integers rounded to nearest and clamped to -128..127
+    (litert-quantizer 0.12.0 `min_max_uniform_quantize`, as `HEAD_INT8_METHOD`'s rule asks)."""
+    w = weight.detach().float().cpu()
+    # The quantizer's bound is at least 1e-9 before it is divided by 127
+    # (`uniform_quantize_tensor.py:550,579`).
+    scale = w.abs().amax(dim=1, keepdim=True).clamp_min(1e-9) / 127.0
+    return (torch.clamp(torch.round(w / scale), -128, 127) * scale).to(weight.dtype)
+
+
+def blocks_8bit_rows(torch, weight, block=32):
+    """`weight` as mobius' embedding graph stores a token table and GatherBlockQuantized reads it
+    back (`onnx_mobius.gather_8bit`): symmetric in blocks of `block` along the row, one scale per
+    block of max |w| / 127, integers rounded to nearest and clamped to -127..127, a block of zeros
+    read as zeros."""
+    w = weight.detach().float().cpu()
+    rows, cols = w.shape
+    blocks = w.reshape(rows, cols // block, block)
+    scale = blocks.abs().amax(dim=-1, keepdim=True) / 127.0
+    safe = torch.where(scale == 0, torch.ones_like(scale), scale)
+    codes = torch.clamp(torch.round(blocks / safe), -127, 127)
+    return (codes * scale).reshape(rows, cols).to(weight.dtype)
+
+
+def per_layer_tables(model):
+    "The per-layer tables a Gemma 4 or Bolt language model looks up beside its token table."
+    return [n for n, _ in model.named_modules() if n.endswith("embed_tokens_per_layer")]
 
 
 def norm_form(torch, norm, device):
@@ -792,15 +866,27 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
     fit, choose = rows("fit"), rows("choose")
 
     def logits(row):
-        inputs = {k: v.to(device) for k, v in row.items() if k != "positions"}
+        inputs = {k: v for k, v in row.items() if k not in ("positions", "text_ids", "text_mask")}
+        if "text_ids" in row:
+            # A row with a picture or a clip: its text positions embedded by the table this
+            # model reads -- the float one for the teacher, the file's for the student
+            # (`media_row`) -- and the media positions as the tower made them.
+            # On the GPU: the row was made on the CPU, and the table, kept on the CPU
+            # (`off_gpu`), hands its output to the GPU.
+            embeds = inputs["inputs_embeds"].to(device).clone()
+            mask = row["text_mask"].to(device)
+            text = model.get_input_embeddings()(row["text_ids"]).to(device)
+            embeds[mask] = text[mask].to(embeds.dtype)
+            inputs["inputs_embeds"] = embeds
+        inputs = {k: v.to(device) for k, v in inputs.items()}
         out = model(**inputs, use_cache=False).logits[0]
         return out[row["positions"][0].to(device)].float()
 
     def kl(row, grad):
-        Mode.student = False
+        set_mode(False)
         with torch.no_grad():
             t = F.log_softmax(logits(row), -1)
-        Mode.student = True
+        set_mode(True)
         if grad:
             s = F.log_softmax(logits(row), -1)
         else:
@@ -885,7 +971,7 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
             if stopped:
                 break
     finally:
-        Mode.student = False
+        set_mode(False)
         for h in hooks:
             h.remove()
     before, after = checks[0][1], best["kl"]
@@ -999,6 +1085,28 @@ def tuned_row(torch, row, first=0):
     return inputs | {"positions": positions}
 
 
+def media_row(torch, model, row, media_id):
+    """`tuned_row` for a row with a picture or a clip, with what the KL needs to embed its text
+    positions again by the table each model reads (`tune_int4`'s `logits`): the row's ids and
+    the mask of its tokens that are not the media's. Made while the table is the float one, and
+    refused unless that table gives exactly the embeddings the language model was handed there:
+    another formula (a scale, another table) would make the student's text another model's."""
+    first = max(i for i, t in enumerate(row["ids"]) if t == media_id)
+    out = tuned_row(torch, row, first)
+    ids = torch.tensor([row["ids"]], dtype=torch.long)
+    mask = ids != media_id
+    with torch.no_grad():
+        text = model.get_input_embeddings()(ids)
+    given = out["inputs_embeds"][:, : ids.shape[1]]
+    # The table's output is where the model computes (`off_gpu`); the row stays where it was made.
+    text = text.to(given.device)
+    if not torch.allclose(text[mask].to(given.dtype), given[mask], rtol=1e-4, atol=1e-6):
+        raise NotTuned("the text embeddings of a row with media are not the token table's own "
+                       "(get_input_embeddings), so the student could not read the file's table "
+                       "at those positions")
+    return out | {"text_ids": ids, "text_mask": mask}
+
+
 def audio_rows_for(torch, model, owner, tok, processor, spec, settings):
     """`picture_rows_for` for rows with an audio clip (`audio_examples`): the clip spliced in by
     the model's own audio tower and projector, the KL taken from the clip's last soft token on."""
@@ -1011,7 +1119,7 @@ def audio_rows_for(torch, model, owner, tok, processor, spec, settings):
     audio_id = tok.convert_tokens_to_ids(spec["audio"]["audio_token"])
 
     def as_row(row):
-        return tuned_row(torch, row, max(i for i, t in enumerate(row["ids"]) if t == audio_id))
+        return media_row(torch, model, row, audio_id)
 
     parts = {"fit": [as_row(r) for r in fit], "choose": [as_row(r) for r in choose]}
     return lambda part: parts[part]
@@ -1035,7 +1143,7 @@ def picture_rows_for(torch, model, owner, tok, processor, spec, settings):
     image_id = tok.convert_tokens_to_ids(spec["images"].get("image_token", "<|image|>"))
 
     def as_row(row):
-        return tuned_row(torch, row, max(i for i, t in enumerate(row["ids"]) if t == image_id))
+        return media_row(torch, model, row, image_id)
 
     parts = {"fit": [as_row(r) for r in fit], "choose": [as_row(r) for r in choose]}
     return lambda part: parts[part]
@@ -1164,22 +1272,77 @@ def tune_main(spec, result_path):
             record["rows"] = "with their audio clips, the KL from the clip's last soft token on"
         place(torch, model, owner, head_name, device)
         head = model.get_output_embeddings()
-        # What the student computes in float that the file stores as the exporter quantizes it:
-        # the token table, and an output projection GPTQ left off the grid (ONNX's, the
-        # builder's 8 bits). The KL leaves their rounding out.
         table = model.get_input_embeddings()
-        # And what GPTQ left off the grid as the exporter keeps it (`dense`).
+        # What the student reads otherwise than the float teacher, swapped in by `set_mode`
+        # (`SWAPS`): the teacher keeps the checkpoint's own table and projection.
+        SWAPS.clear()
+        head_int8 = (gptq_report.get("head") or {}).get("method") == HEAD_INT8_METHOD
+        tied_table = bool((gptq_report.get("head") or {}).get("tied")) and table is not None
+        head8 = spec.get("head8")
+        student_table = None
+        if target != "onnx" and table is not None:
+            # LiteRT: the file's embedding lookup is int8 per channel (`int4-tuned` is
+            # `dynamic_wi4b32_emb8_afp32`), rounded as the quantizer rounds it (`int8_rows`).
+            student_table = int8_rows(torch, table.weight)
+            record["student_table"] = "int8 per channel, as the file stores it"
+        head_values = None
+        if head is not None and head_name not in weights:
+            if target == "onnx":
+                # ONNX: the exporter's 8-bit projection, computed in the build environment by
+                # onnxruntime's own quantizer (`int4_onnx.head8`) and read back here; the write
+                # step holds the CPU folder to the same codes, scales and zero points.
+                if not head8:
+                    raise NotTuned("the exporter's 8-bit output projection was not given")
+                values = torch.from_numpy(np.load(spec["head8_values"]))
+                if tuple(values.shape) != tuple(head.weight.shape):
+                    raise NotTuned(f"the exporter's 8-bit output projection is {list(values.shape)}"
+                                   f", where the model's is {list(head.weight.shape)}")
+                head_values = values.to(head.weight.dtype)
+                record["student_head"] = {"stored": head8["stored"], "digest": head8["digest"]}
+                if tied_table and head8.get("table_reads_head"):
+                    student_table = head_values.clone()
+                    record["student_table"] = "the output projection's 8 bits, which it reads"
+                elif (head8.get("table") == "8 bits in blocks of 32, symmetric"
+                      and table is not None):
+                    # A table of its own graph's (mobius: `int4_onnx.TABLE_8BIT_BLOCKS`).
+                    student_table = blocks_8bit_rows(torch, table.weight)
+                    record["student_table"] = ("8 bits in blocks of 32, symmetric, as the "
+                                               "embedding graph stores it")
+            elif head_int8:
+                # LiteRT: an output projection GPTQ left in float for the quantizer
+                # (`int4_gptq.HEAD_INT8_METHOD`), int8 per channel as the file stores it.
+                head_values = int8_rows(torch, head.weight)
+                record["student_head"] = "int8 per channel, as the file stores it"
+        if student_table is not None:
+            SWAPS.append((table, "weight", table.weight,
+                          torch.nn.Parameter(student_table, requires_grad=False)))
+        # What the student computes in float that the file stores otherwise: on ONNX a table
+        # the projection's 8 bits are not, the per-layer table mobius' embedding graph stores at
+        # 8 bits (Gemma 4, Bolt: `onnx_mobius.gather_8bit`), and what GPTQ left off the grid as
+        # the exporter keeps it (`dense`). The KL leaves their rounding out.
         record["student_in_float"] = sorted(
             {n for n, m in model.named_modules()
-             if n and (m is table or (m is head and head_name not in weights))}
+             if n and target == "onnx" and m is table and student_table is None}
+            | (set(per_layer_tables(model)) if target == "onnx" and head8 and head8.get("table")
+               else set())
             | set(gptq_report.get("dense") or ())
         )
         if head is not None and head_name not in weights:
-            # The output projection is not tuned (ONNX: the builder's 8 bits): its own copy on
-            # the GPU, apart from the table it may share, which stays on the CPU.
-            head.weight = torch.nn.Parameter(head.weight.detach().to(device), requires_grad=False)
+            # The output projection is not tuned: its own copies on the GPU, the teacher's float
+            # and the student's as stored, apart from the table it may share, on the CPU.
+            float_head = torch.nn.Parameter(head.weight.detach().to(device), requires_grad=False)
+            head.weight = float_head
+            if head_values is not None:
+                SWAPS.append((head, "weight", float_head,
+                              torch.nn.Parameter(head_values.to(device), requires_grad=False)))
+                # The file computes the stored projection on an int8 input as it does every
+                # other linear (LiteRT: compute_precision INTEGER, `int8_input`; ONNX: the
+                # 8-bit MatMulNBits at accuracy_level 4, `int8_blocks`); the student does too.
+                head.register_forward_pre_hook(head_input_hook(torch, target))
+                record["student_head_input"] = "int8, as the file computes it"
             if head.bias is not None:
                 head.bias = torch.nn.Parameter(head.bias.detach().to(device), requires_grad=False)
+        set_mode(False)
         if target != "onnx":
             # Every norm the tuning will train and every bias must have a key of its own in
             # GPTQ's checkpoint before the GPU time is spent, not after (`key_of_each` again

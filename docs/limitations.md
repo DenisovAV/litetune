@@ -329,23 +329,22 @@
   the task's own training rows; a whole checkpoint calibrated on rows from elsewhere is not
   measured. LoRA bases, which are models litetune did not tune, were measured with four sources
   of rows (below).
-- **Without calibration rows a checkpoint calibrates on rows it writes itself.** A
-  checkpoint `tune` did not write, or whose recorded training split is not on the converting
-  machine, and no `--calibration-data` (or fewer than 16 usable rows in it): the model writes
-  up to 256 rows, as a LoRA base does. For LoRA bases that cost more than the tasks' own rows
-  on seven of eight pairs (below); a whole checkpoint calibrated on rows it wrote has not
-  been measured. A Gemma 4 or Nemotron 3.5 Bolt checkpoint trained on pictures or audio clips
+- **Without calibration rows a base model calibrates on general text.** A checkpoint with no
+  `tune` record beside it and no `--calibration-data` calibrates on wikitext-2 and C4 text
+  ([int4 by GPTQ](formats.md#int4-by-gptq)). One whose recorded
+  training split is not on the converting machine, or with fewer than 16 usable rows: the model
+  writes up to 256 rows, as a LoRA base does. For LoRA bases that cost more than the tasks' own rows
+  on seven of eight pairs (below). A Gemma 4 or Nemotron 3.5 Bolt checkpoint trained on pictures or audio clips
   calibrates on its rows with their pictures or clips
   ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips)), and an
   LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures calibrates on its rows with
   their pictures ([notes](notes/vlm-pictures.md#int4-on-litert); measured on one checkpoint of each on
   300 held-out pictures), a SmolVLM2 checkpoint trained on videos on its rows with their
   frames, and never on rows it writes itself: with no rows with their pictures
-  its int4 recipes export nothing, and with fewer than 16 its int4 is rounded to nearest and
-  `int4-tuned` is not made. Where GPTQ cannot
+  its int4 recipes export nothing, and with fewer than 16 they fail. Where GPTQ cannot
   apply (a model that does not load as a causal language model, an input width 32 does not
   divide, a readback the exporter refuses, no stack of decoder layers, rows the model could not
-  write), int4 is rounded to nearest and the export's line reads `!` instead of ✓.
+  write), the int4 recipes fail, and nothing rounded to nearest is exported in their place.
 - **The GPTQ step takes time and memory the rounded export does not.** On a 64-vCPU
   machine with nothing else running it took from 236 s (gemma-3-270m-it) to 749 s
   (gemma-3-1b-it), at up to 17.7 GB of peak memory (20.8 GB for the whole convert), and
@@ -375,9 +374,15 @@
   ([int4 by GPTQ](formats.md#int4-by-gptq)).
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
-- **`int4-tuned` helps where `int4` costs something, and not otherwise.** On eight
-  checkpoints, one task and one tuning run per checkpoint and format, ten in all, it removed `int4`'s resolved cost on Gemma 4
-  E2B (as a `.litertlm`) and on gemma-3-270m-it and Qwen2.5-0.5B-Instruct (as ONNX folders).
+- **`int4-tuned` removed `int4`'s resolved accuracy cost on three checkpoints, and gained nothing
+  where `int4` cost nothing.** On nine checkpoints, one task and one tuning run per checkpoint and
+  format, eleven in all, it removed `int4`'s resolved cost on Gemma 4 E2B (as a `.litertlm`) and on
+  gemma-3-270m-it and Qwen2.5-0.5B-Instruct (as ONNX folders). On LFM2.5-350M, measured by how
+  often a file answers as the float model on emotion rows, as a `.litertlm` `int4-tuned` did so
+  on 92.6% and `int4` on 93.5%, a difference of -0.9 points [-1.86, -0.10] on the same rows,
+  though the tuning removed `int4`'s resolved cost on held-out text; as an ONNX CPU folder
+  `int4-tuned` did so on 93.8% and `int4` on 90.3%, +3.5 points [+2.13, +5.07]
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-with-an-int8-table-and-head)).
   Where `int4` already cost nothing that resolves (Nemotron 3.5 Bolt E2B and E4B, Gemma 4 E4B, a
   Gemma 4 E2B tuned on pictures, Qwen2.5-0.5B-Instruct and Qwen3.5-0.8B as `.litertlm` files,
   Qwen3.5-0.8B as an ONNX folder) it gained nothing that resolves. On Qwen3.5-0.8B's
@@ -393,12 +398,11 @@
   It needs a GPU: it refuses a machine without CUDA or a Mac's GPU, before GPTQ runs. The
   tuning models the CPU's arithmetic (LiteRT-LM's XNNPACK, onnxruntime's CPU provider), and the
   files were verified there; the ONNX CUDA and WebGPU folders compute their inputs otherwise.
-- **`int4` keeps its embedding table at int4.** Against the int8-table int4 it replaced, on the
-  CPU no paired difference resolved, but on some pairs the int4 table's cost against the float
-  twin resolved where the int8 table's did not (Qwen2.5-0.5B-Instruct on banking77, +0.0233;
-  gemma-3-1b-it on emotion, +0.0150)
-  ([int4 embeddings](../MEASUREMENTS.md#int4-embeddings)).
-  `--recipe dynamic_wi4b32_emb8_afp32` still builds the int8-table layout.
+- **`int4` keeps its embedding table and output projection at int8.** From 0.12 to 0.13.3 the
+  table was int4 too; on some pairs that table's cost against the float twin resolved where the
+  int8 table's did not (Qwen2.5-0.5B-Instruct on banking77, +0.0233; gemma-3-1b-it on emotion,
+  +0.0150) ([int4 embeddings](../MEASUREMENTS.md#int4-embeddings)). Files built then keep their
+  int4 table until converted again. `--recipe dynamic_wi4b32_afp32` still builds that layout.
 - **One table for the embedding and the head is opt-in.** `--no-externalize-embedder` stores a
   tied table once, which is smaller and measured the same on CPUs and a phone, but slowed prefill
   on an NVIDIA T4 through Vulkan to about a quarter; at int4 it cost exact match on most
@@ -561,8 +565,8 @@ after a call alone; LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B record no c
 ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
 **LFM2.5-2.6B at four bits does not load.** Its `dynamic_wi4b32_afp32` bundle, what
-`--recipe int4` builds now, and its `dynamic_wi4b32_emb8_afp32` bundle, what it built
-before the embedding table went to int4, rounded to nearest and with GPTQ, were each
+`--recipe int4` built from 0.12 to 0.13.3, and its `dynamic_wi4b32_emb8_afp32` bundle, rounded
+to nearest and with GPTQ, were each
 refused by litert-lm 0.20.0's CPU backend at Engine creation ("Failed to allocate
 tensors"); its fp32, fp16 and int8 bundles load and were measured. The current int4 of
 the fine-tuned LFM2.5-230M and LFM2-700M loaded and cost nothing that resolves on

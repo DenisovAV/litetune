@@ -143,7 +143,27 @@ def test_int4_rules_are_the_int8_table_recipes_readback_rules(monkeypatch):
     monkeypatch.setattr(recipes, "readback_definition", spy)
     rules = stt_litert.int4_rules(tuned=True)
     assert asked == [(stt_litert._EMB8_RECIPE, False)]
-    assert rules[:2] == real(stt_litert._EMB8_RECIPE)
+    assert rules[:2] == recipes.without_head_rule(real(stt_litert._EMB8_RECIPE))
+
+
+def test_the_language_models_head_rule_leaves_whispers_int4_rules_as_they_were(monkeypatch):
+    # The rules file holds the language model's head rule too; Whisper scopes its own head
+    # (`HEAD_SCOPE`), so its rules, and the cache key they enter, are those of the file without it.
+    real = recipes.readback_definition
+    full = real(stt_litert._EMB8_RECIPE) or []
+    assert recipes.HEAD_RULE_REGEX in {r["regex"] for r in full}
+    for tuned in (True, False):
+        with_head = stt_litert.int4_rules(tuned=tuned)
+        monkeypatch.setattr(
+            recipes,
+            "readback_definition",
+            lambda name, *, shared_table=False: recipes.without_head_rule(
+                real(name, shared_table=shared_table)
+            ),
+        )
+        assert stt_litert.int4_rules(tuned=tuned) == with_head
+        monkeypatch.setattr(recipes, "readback_definition", real)
+        assert [r["regex"] for r in with_head] == [".*", ".*", stt_litert.HEAD_SCOPE]
 
 
 @pytest.mark.parametrize("operation", ["EMBEDDING_LOOKUP", "FULLY_CONNECTED"])

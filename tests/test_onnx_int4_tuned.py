@@ -15,7 +15,9 @@ from typing import Any
 
 import pytest
 from test_onnx_convert import (  # noqa: F401
+    GEMMA,
     QWEN35_4B_TUNED_CONFIG,
+    VL,
     FakeRun,
     _checkpoint,
     _checks,
@@ -24,6 +26,7 @@ from test_onnx_convert import (  # noqa: F401
     _record,
     _report,
     _request,
+    _vl_checkpoint,
     provisions,
 )
 
@@ -197,6 +200,81 @@ def test_one_gptq_and_one_tuning_serve_every_provider_and_each_folder_is_written
     assert result.as_dict()["tuning"] == TUNING
     # GPTQ's and the tuning's work does not stay in the output directory.
     assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_the_cpu_folders_head_is_held_to_the_build_envs_8_bits_and_the_gpu_folders_are_not(
+    run, tmp_path, tied
+):
+    from test_onnx_convert import HEAD8_DIGEST
+
+    table = "the output projection's 8 bits, which it reads" if tied else "int8 per channel"
+    record = TUNING | {
+        "student_head": {"stored": "8 bits", "digest": HEAD8_DIGEST},
+        "student_table": table,
+    }
+    run.tune_answer = {"method": "tuned", "tuning": record}
+    model = _model(tmp_path)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+
+    assert result.outcome is Outcome.PASSED, _not_passed(result)
+    # The builder's head: with zero points, the table reading it; computed once, in the build
+    # environment, on the checkpoint, and handed to the tuning with its digest.
+    assert len(run.head8_specs) == 1 and run.head8_specs[0]["symmetric"] is False
+    assert run.head8_specs[0]["model"] == str(model)
+    assert run.tune_specs[0]["head8"]["digest"] == HEAD8_DIGEST
+    assert run.tune_specs[0]["head8"]["table_reads_head"] is True
+    assert run.tune_specs[0]["head8_values"] == run.head8_specs[0]["values"]
+    by_folder = {Path(w[2]).parent.name.lstrip(".").split("-")[0]: w[6:] for w in run.writes}
+    assert by_folder.pop("cpu") == [HEAD8_DIGEST, "tied" if tied else ""]
+    assert all(rest == [] for rest in by_folder.values()) and len(by_folder) == 2, by_folder
+
+
+@pytest.mark.parametrize(
+    ("family", "table"),
+    [
+        ("gemma-4-e2b", int4_onnx.TABLE_8BIT_BLOCKS),
+        ("nemotron-3.5-bolt-e4b", int4_onnx.TABLE_8BIT_BLOCKS),
+        ("lfm2.5-vl", "float"),
+        ("smolvlm2", "float"),
+        ("internvl3", "float"),
+        ("qwen-3", "head"),
+        ("gemma-3-text", "head"),
+        ("lfm2.5", "head"),
+    ],
+)
+def test_every_family_is_tuned_on_onnx_reading_its_table_as_its_folder_stores_it(family, table):
+    """The student reads the token table as the folder stores it: mobius' embedding graph at 8
+    bits in blocks of 32, an embeddings graph of its own in float, the builder's decoder through
+    the projection it may share."""
+    assert onnx_convert.student_table(family) == table
+
+
+def test_an_onnx_int4_tuned_of_a_separate_embeddings_graph_reads_its_table_in_float(run, tmp_path):
+    """LFM2.5-VL's decoder takes inputs_embeds from the builder's embeddings graph, whose table is
+    float: tuned as the builder's others are, its projection with zero points and no table read
+    through it."""
+    from test_onnx_convert import HEAD8_DIGEST
+
+    run.tune_answer = {
+        "method": "tuned",
+        "tuning": TUNING | {"student_head": {"stored": "8 bits", "digest": HEAD8_DIGEST}},
+    }
+    result = run_onnx_export(_request(_vl_checkpoint(tmp_path), tmp_path, recipes=("int4-tuned",)))
+    # This fake builder writes no vision graph, so the folders stop at their picture check before
+    # the write; the tuning is what is held here.
+    assert result.tuned_reason is None, result.tuned_reason
+    assert len(run.gptq_specs) == 1 and len(run.tune_specs) == 1
+    assert run.head8_specs[0]["symmetric"] is False
+    assert run.tune_specs[0]["head8"]["table_reads_head"] is False
+    assert "table" not in run.tune_specs[0]["head8"]
+
+
+def test_a_head_the_build_env_could_not_compute_builds_no_tuned_folder(run, tmp_path):
+    run.head8_answer = {"no": "digest"}
+    result = run_onnx_export(_request(_model(tmp_path), tmp_path, recipes=("int4-tuned",)))
+    assert run.tune_specs == [] and run.writes == []
+    assert "the 8-bit output projection step gave no digest" in (result.tuned_reason or "")
 
 
 def test_a_tuning_that_gains_too_little_builds_no_tuned_folder_and_int4_still(run, tmp_path):
@@ -503,14 +581,22 @@ def _tuned_file(np, model: dict[str, Any], path: Path, rng, shuffle: bool = Fals
     return want
 
 
-def _run_writer(tmp_path: Path, folder: Path, tuned: Path, source: str | None = None) -> dict:
+def _run_writer(
+    tmp_path: Path,
+    folder: Path,
+    tuned: Path,
+    source: str | None = None,
+    head_digest: str | None = None,
+    tied: bool = False,
+) -> dict:
     import sys
 
     script = tmp_path / int4_onnx.SCRIPT_NAME
     script.write_text(source or int4_onnx.writer_script(), encoding="utf-8")
     result = tmp_path / "write.json"
+    argv = [sys.executable, str(script), str(folder), str(tuned), str(tmp_path / "w"), str(result)]
     proc = subprocess.run(
-        [sys.executable, str(script), str(folder), str(tuned), str(tmp_path / "w"), str(result)],
+        argv + ([head_digest, "tied" if tied else ""] if head_digest else []),
         capture_output=True,
         text=True,
     )
@@ -555,6 +641,197 @@ def test_the_writer_puts_each_tuned_weight_and_norm_where_it_belongs(tmp_path, s
     assert np.allclose(
         inits["model.layers.2.final_norm_layernorm.weight"], want["norm:model.norm"] + 1
     )
+
+
+def _head_digest(np, codes, scale, zero):
+    "`int4_onnx`'s digest of an 8-bit projection, as the writer and `head8` compute it."
+    space: dict = {}
+    exec(int4_onnx.HEAD_DIGEST_SOURCE, space)
+    return space["head_digest"](np, codes, scale, zero)
+
+
+def _with_head8(np, onnx, folder: Path, rng, name="/lm_head/MatMul_Q8", table=None) -> str:
+    """Add the builder's 8-bit output projection to `folder`'s graph (and, with `table`, a token
+    table reading it: "same" its codes, scales and zero points, "other" another scale); the
+    digest of what it stores."""
+    from onnx import helper, numpy_helper
+
+    g = onnx.load(str(folder / "model.onnx"), load_external_data=True)
+    codes = rng.integers(0, 256, (96, 2, 32), dtype=np.uint8)
+    scale = rng.uniform(0.01, 0.02, 192).astype(np.float32)
+    zero = rng.integers(0, 256, 192, dtype=np.uint8)
+    base = "lm_head.MatMul.weight"
+    g.graph.initializer.extend(
+        [
+            numpy_helper.from_array(codes, base + "_Q8G32"),
+            numpy_helper.from_array(scale, base + "_scale"),
+            numpy_helper.from_array(zero, base + "_zp"),
+            numpy_helper.from_array(scale * 2, "other_scale"),
+            numpy_helper.from_array(np.array([96, 64], np.int64), "table_shape"),
+        ]
+    )
+    g.graph.node.append(
+        helper.make_node(
+            "MatMulNBits",
+            ["x", base + "_Q8G32", base + "_scale", base + "_zp"],
+            ["/lm_head/output"],
+            name=name,
+            domain="com.microsoft",
+            K=64,
+            N=96,
+            bits=8,
+            block_size=32,
+            accuracy_level=4,
+        )
+    )
+    if table:
+        g.graph.node.append(
+            helper.make_node("Reshape", [base + "_Q8G32", "table_shape"], ["table"], name="r")
+        )
+        g.graph.node.append(
+            helper.make_node(
+                "GatherBlockQuantized",
+                [
+                    "table",
+                    "ids",
+                    base + "_scale" if table == "same" else "other_scale",
+                    base + "_zp",
+                ],
+                ["embeds"],
+                name="/model/embed_tokens/GatherBlockQuantized",
+                domain="com.microsoft",
+                bits=8,
+                block_size=32,
+            )
+        )
+    (folder / "model.onnx.data").unlink()
+    onnx.save_model(
+        g,
+        str(folder / "model.onnx"),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location="model.onnx.data",
+        size_threshold=0,
+    )
+    return _head_digest(np, codes, scale, zero)
+
+
+def _writer_folder(tmp_path, seed, **head):
+    np = pytest.importorskip("numpy")
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("safetensors")
+    rng = np.random.default_rng(seed)
+    folder = tmp_path / "folder"
+    model = _tiny_graph(np, onnx, folder, rng)
+    digest = _with_head8(np, onnx, folder, rng, **head) if head is not None else None
+    _tuned_file(np, model, tmp_path / "tuned.safetensors", rng)
+    return np, folder, digest
+
+
+@pytest.mark.parametrize("name", ["/lm_head/MatMul_Q8", "decoder/lm_head/MatMul_node_193_Q4"])
+def test_the_writer_holds_the_folders_head_to_what_the_tuning_read_whatever_its_name(
+    tmp_path, name
+):
+    # The second name is mobius' own, read off a Gemma 4 folder it built.
+    _, folder, digest = _writer_folder(tmp_path, 2, name=name)
+    said = _run_writer(tmp_path, folder, tmp_path / "tuned.safetensors", head_digest=digest)
+    assert said["passed"] is True, said
+
+
+@pytest.mark.parametrize("part", ["codes", "scale", "zero"])
+def test_the_writer_refuses_a_head_that_stores_other_codes_scales_or_zero_points(tmp_path, part):
+    np, folder, digest = _writer_folder(tmp_path, 2)
+    rng = np.random.default_rng(2)
+    _tiny_graph(np, pytest.importorskip("onnx"), tmp_path / "again", rng)
+    codes = rng.integers(0, 256, (96, 2, 32), dtype=np.uint8)
+    scale = rng.uniform(0.01, 0.02, 192).astype(np.float32)
+    zero = rng.integers(0, 256, 192, dtype=np.uint8)
+    assert _head_digest(np, codes, scale, zero) == digest  # the folder's own head, redrawn
+    # The same draws as the folder's head, one part changed.
+    changed = {
+        "codes": (codes ^ 1, scale, zero),
+        "scale": (codes, scale * 1.001, zero),
+        "zero": (codes, scale, zero ^ 1),
+    }[part]
+    before = (folder / "model.onnx.data").read_bytes()
+    said = _run_writer(
+        tmp_path, folder, tmp_path / "tuned.safetensors", head_digest=_head_digest(np, *changed)
+    )
+    assert said == {
+        "passed": False,
+        "reason": "/lm_head/MatMul_Q8 stores other codes, scales or zero points than the tuning "
+        "read",
+    }
+    assert (folder / "model.onnx.data").read_bytes() == before
+
+
+def test_the_writer_refuses_a_folder_without_the_head_the_tuning_read(tmp_path):
+    np = pytest.importorskip("numpy")
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("safetensors")
+    rng = np.random.default_rng(3)
+    folder = tmp_path / "folder"
+    model = _tiny_graph(np, onnx, folder, rng)
+    _tuned_file(np, model, tmp_path / "tuned.safetensors", rng)
+    said = _run_writer(tmp_path, folder, tmp_path / "tuned.safetensors", head_digest="0" * 64)
+    assert said == {
+        "passed": False,
+        "reason": "0 8-bit MatMulNBits in the graph, where the tuning read one output projection",
+    }
+
+
+def test_the_writer_refuses_a_folder_with_two_8_bit_projections(tmp_path):
+    # Which of two the tuning read cannot be told: the folder is refused, not the first taken.
+    onnx = pytest.importorskip("onnx")
+    from onnx import helper
+
+    _, folder, digest = _writer_folder(tmp_path, 2)
+    g = onnx.load(str(folder / "model.onnx"), load_external_data=True)
+    head = next(n for n in g.graph.node if n.name == "/lm_head/MatMul_Q8")
+    g.graph.node.append(
+        helper.make_node(
+            "MatMulNBits",
+            list(head.input),
+            ["/second/output"],
+            name="/second/MatMul_Q8",
+            domain="com.microsoft",
+            K=64,
+            N=96,
+            bits=8,
+            block_size=32,
+            accuracy_level=4,
+        )
+    )
+    (folder / "model.onnx.data").unlink()
+    onnx.save_model(
+        g,
+        str(folder / "model.onnx"),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location="model.onnx.data",
+        size_threshold=0,
+    )
+    said = _run_writer(tmp_path, folder, tmp_path / "tuned.safetensors", head_digest=digest)
+    assert said == {
+        "passed": False,
+        "reason": "2 8-bit MatMulNBits in the graph, where the tuning read one output projection",
+    }
+
+
+@pytest.mark.parametrize("table", ["same", "other", None])
+def test_a_tied_table_must_read_the_heads_own_codes_scales_and_zero_points(tmp_path, table):
+    _, folder, digest = _writer_folder(tmp_path, 4, table=table)
+    said = _run_writer(
+        tmp_path, folder, tmp_path / "tuned.safetensors", head_digest=digest, tied=True
+    )
+    if table == "same":
+        assert said["passed"] is True, said
+    else:
+        assert said == {
+            "passed": False,
+            "reason": "no token table reads the output projection's codes, scales and zero "
+            "points, where the tuning read it so",
+        }
 
 
 def test_the_writer_stops_when_a_tuned_weight_is_in_no_node(tmp_path):
@@ -607,11 +884,6 @@ def test_where_the_rows_are_stays_out_of_a_published_report(run, tmp_path):
         ),
         # A relative one, quoted as it resolves beside the record.
         ({"data": "splits/train.jsonl"}, "splits/train.jsonl"),
-        # The record of another checkpoint, which names that checkpoint's folder.
-        (
-            {"model_dir": "/litetune-no-such-folder/other", "data": "train.jsonl"},
-            "/litetune-no-such-folder/other",
-        ),
         # A record that cannot be read: the reason names only the record's own file.
         (None, int4_gptq.TRAIN_CONFIG),
     ],
@@ -630,6 +902,25 @@ def test_a_reason_the_records_give_stays_out_of_a_published_report(run, tmp_path
     assert not any(q in text or json.dumps(q)[1:-1] in text for q in spellings)
     assert str(tmp_path) not in text
     assert onnx_convert.PATH_LEFT_OUT in json.loads(text)["limitations"]
+
+
+@pytest.mark.usefixtures("_home_elsewhere")
+def test_the_record_of_another_checkpoint_is_not_read_and_its_folder_quoted_nowhere(run, tmp_path):
+    """A record beside the checkpoint that names another checkpoint's folder is not this one's
+    (`int4_gptq._has_own_record`): GPTQ calibrates on general text, and that folder is in no
+    limitation and no report."""
+    model = _checkpoint(tmp_path, _record())
+    other = "/litetune-no-such-folder/other"
+    (tmp_path / int4_gptq.TRAIN_CONFIG).write_text(
+        json.dumps({"model_dir": other, "data": "train.jsonl"}), encoding="utf-8"
+    )
+    result = run_onnx_export(_request(model, tmp_path, recipes=("int4", "int4-tuned")))
+    from litetune import general_text
+
+    assert run.gptq_specs and run.gptq_specs[0]["data"] == str(general_text.rows_path())
+    assert not any(other in t or str(Path(other)) in t for t in result.limitations)
+    _, text = _report(tmp_path, "cpu-int4")
+    assert other not in text and json.dumps(str(Path(other)))[1:-1] not in text
 
 
 def test_what_the_builder_keeps_in_float_is_left_off_gptqs_grid(run, tmp_path):
@@ -857,3 +1148,126 @@ def test_a_norm_that_does_not_read_back_from_the_file_stops_the_step(tmp_path):
     said = _run_writer(tmp_path, folder, tmp_path / "tuned.safetensors", broken)
 
     assert said["passed"] is False and "does not read back as written" in said["reason"]
+
+
+class _HereEnv:
+    "A `StageEnv` stand-in that runs a script with this interpreter."
+
+    def run(self, args, timeout=None, **kwargs):
+        import sys
+
+        return subprocess.run([sys.executable, *args[1:]], capture_output=True, text=True)
+
+
+def test_head8_is_onnxruntimes_own_8_bits_of_the_checkpoints_projection(tmp_path):
+    """k_quant does not read `is_symmetric`: asked either way, as the builder and mobius ask it,
+    the projection is stored alike, with zero points, and the record says what was stored."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    torch.manual_seed(0)
+    config = transformers.Qwen2Config(
+        vocab_size=80,
+        hidden_size=64,
+        intermediate_size=96,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        tie_word_embeddings=False,
+    )
+    model_dir = tmp_path / "model"
+    transformers.Qwen2ForCausalLM(config).save_pretrained(model_dir)
+    both = {}
+    for symmetric in (False, True):
+        both[symmetric], said = int4_onnx.head8(
+            _HereEnv(),
+            str(model_dir),
+            tmp_path / f"head8-{symmetric}",
+            symmetric=symmetric,
+            table_reads_head=not symmetric,
+            auto_model=None,
+            timeout=None,
+        )
+        assert both[symmetric] is not None, said
+    assert both[True]["digest"] == both[False]["digest"]
+    assert np.array_equal(np.load(both[True]["values"]), np.load(both[False]["values"]))
+    assert both[True]["stored"] == both[False]["stored"]
+    assert both[True]["stored"] == "8 bits in blocks of 32 with zero points (k_quant)"
+    head8 = both[False]
+    w = transformers.Qwen2ForCausalLM.from_pretrained(model_dir).lm_head.weight.detach().numpy()
+    values = np.load(head8["values"])
+    assert values.shape == w.shape == tuple(head8["shape"])
+    blocks = values.reshape(80, -1, 32)
+    # 8 bits: a block of 32 takes more than the 16 levels 4 bits have, and lands within half a
+    # step of the float weight.
+    levels = [len(np.unique(b)) for b in blocks.reshape(-1, 32)]
+    assert max(levels) > 16
+    step = np.abs(w).reshape(80, -1, 32).max(-1, keepdims=True) / 127
+    assert np.all(np.abs(blocks - w.reshape(80, -1, 32)) <= step * 2)
+    assert len(head8["digest"]) == 64 and head8["table_reads_head"] is True
+
+
+@pytest.mark.parametrize("auto_provision", [True, False])
+def test_a_base_models_general_text_is_built_as_provision_says(
+    run, tmp_path, monkeypatch, auto_provision
+):
+    from conftest import mark_provisioned
+
+    from litetune import general_text
+
+    asked = []
+    reason = general_text._without("the general-text calibration rows were not built")[1]
+    monkeypatch.setattr(
+        general_text, "ensure", lambda **kw: asked.append(kw["provision"]) or (None, reason)
+    )
+    request = _request(
+        _checkpoint(tmp_path, None),
+        tmp_path,
+        recipes=("int4", "int4-tuned"),
+        auto_provision=auto_provision,
+        base_model=GEMMA,
+    )
+    for env in (request.build_env, request.tuning_env):
+        mark_provisioned(env)
+    result = run_onnx_export(request)
+    assert asked == [auto_provision], _not_passed(result)
+    # int4 of the same convert is built; int4-tuned is not, and the reason names the way out.
+    assert sorted(p.name for p in (tmp_path / "out").iterdir() if not p.name.startswith(".")) == [
+        "cpu-int4",
+        "cuda-int4",
+        "webgpu-int4",
+    ]
+    # convert onnx has no --calibration-data: its way out is its own -- what file to put where
+    # for an offline run, or to run again with network.
+    said = result.tuned_reason or ""
+    assert "--calibration-data" not in said, said
+    assert str(general_text.rows_path()) in said and general_text.ROWS_SHA256 in said, said
+    assert "again with network" in said, said
+    assert run.gptq_specs == [] and run.tune_specs == []
+
+
+@pytest.mark.usefixtures("_home_elsewhere")
+def test_the_cache_path_the_onnx_way_out_names_stays_out_of_the_published_report(
+    run, tmp_path, monkeypatch
+):
+    from conftest import mark_provisioned
+
+    from litetune import general_text
+
+    # The cache outside the home folder, so only the rows' own path can catch it.
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "elsewhere-cache"))
+    reason = general_text._without("the general-text calibration rows were not built")[1]
+    monkeypatch.setattr(general_text, "ensure", lambda **kw: (None, reason))
+    request = _request(
+        _checkpoint(tmp_path, None), tmp_path, recipes=("int4", "int4-tuned"), base_model=GEMMA
+    )
+    for env in (request.build_env, request.tuning_env):
+        mark_provisioned(env)
+    result = run_onnx_export(request)
+    assert str(general_text.rows_path()) in (result.tuned_reason or ""), _not_passed(result)
+    report, text = _report(tmp_path, "cpu-int4")
+    assert str(tmp_path / "elsewhere-cache") not in text
+    assert onnx_convert.PATH_LEFT_OUT in report["limitations"]

@@ -46,16 +46,16 @@ each graph, so the vector an application reads is the sentence embedding itself.
   Mac GPU's float16 vectors NaN (2026-12-25). The text encoder section declares
   `prefer_activation_type` fp32 (`ACTIVATION_TYPE`): with the runtime's default, float16, the
   Mac GPU's fp32 file gave vectors at a mean cosine of 0.63 to the reference, and with fp32 at
-  1.0 (2026-12-25, 50 sentences). Each precision is litetune's recipe of that name for the LLM
-  path (`recipes.ALIASES`), applied by litert-quantizer to both graphs. `int4`'s fully
-  connected weights are GPTQ's, as on the LLM path (`int4_gptq`): the recipe rounded to
-  nearest cost the decider a resolved 0.0084 ±0.0042 in a draw of the 10-shot gate and left it
+  1.0 (2026-12-25, 50 sentences). Each precision is litetune's recipe of that name for the LLM path
+  (`recipes.ALIASES`), `int4` excepted (`INT4_RECIPE`), applied by litert-quantizer to both graphs.
+  `int4`'s fully connected weights are GPTQ's, as on the LLM path (`int4_gptq`): the recipe rounded
+  to nearest cost the decider a resolved 0.0084 ±0.0042 in a draw of the 10-shot gate and left it
   inconclusive on both backends (MEASUREMENTS.md, same section). GPTQ (`gptq_core`) runs in the
-  export environment on `CALIBRATION_ROWS` training rows on an encoder written with each
-  LayerNorm's scale and shift moved into the weights that read it (`folded_encoder`, held to
-  the model in float32 first), whose text encoder is then quantized with the readback rules
-  (`recipes.readback_recipe`); the file is refused unless every int4 fully connected weight in
-  it equals one GPTQ wrote. The token table is the recipe's int4, rounded to nearest.
+  export environment on `CALIBRATION_ROWS` training rows on an encoder written with each LayerNorm's
+  scale and shift moved into the weights that read it (`folded_encoder`, held to the model in
+  float32 first), whose text encoder is then quantized with the readback rules
+  (`recipes.readback_recipe`); the file is refused unless every int4 fully connected weight in it
+  equals one GPTQ wrote. The token table is the recipe's int4, rounded to nearest.
 
 **Parity.** The reference is sentence-transformers itself (`REFERENCE_SCRIPT`, in
 `envs.EMBED_TRAIN`, the environment `tune` trained in): the checkpoint loaded with its own
@@ -438,9 +438,18 @@ def record_problem(record: EmbeddingRecord) -> str | None:
     return None
 
 
+# An encoder's int4: block-32 int4 everywhere, its token table too, the layout its GPTQ, its
+# readback and its file checks were built and measured with. The LLM path's `int4` keeps its
+# table at int8 now (`recipes.ALIASES`); an encoder has not been converted that way.
+INT4_RECIPE: Final = "dynamic_wi4b32_afp32"
+
+
 def litert_recipe_argument(precision: str) -> str | None:
-    """What litert-quantizer is given for `precision`: None for fp32, else the LLM path's recipe
-    of that name (`recipes.ALIASES`), a rules file or the quantizer's own recipe name."""
+    """What litert-quantizer is given for `precision`: None for fp32, `INT4_RECIPE` for int4,
+    else the LLM path's recipe of that name (`recipes.ALIASES`), a rules file or the quantizer's
+    own recipe name."""
+    if precision == "int4":
+        return INT4_RECIPE
     resolved = recipes.resolve(precision)
     if resolved == recipes.NO_QUANTIZATION:
         return None
@@ -499,10 +508,12 @@ def script_spec(
             # As `verify` runs LiteRT-LM on this host: one thread where SME2 is present.
             "cpu_threads": devices.runtime_cpu_threads(REFERENCE_THREADS).used,
             "quantizer": {p: litert_recipe_argument(p) for p in request.recipes},
-            "recipe_names": {p: recipes.resolve(p) for p in request.recipes},
+            "recipe_names": {
+                p: INT4_RECIPE if p == "int4" else recipes.resolve(p) for p in request.recipes
+            },
         }
         if calibration is not None:
-            readback = recipes.readback_recipe("int4")
+            readback = recipes.readback_recipe(INT4_RECIPE)
             if readback is None:
                 raise EncoderExportError("litetune has no readback rules for int4")
             spec["gptq"] = {
