@@ -3610,8 +3610,23 @@ class StageEnv:
         litetune.checks.
         """
         exe = _console_script_in(self.path, args[0])
-        argv = [str(exe), *args[1:]] if exe is not None else [str(self.python), "-m", *args]
+        if exe is None:
+            argv = [str(self.python), *_SAFE_PATH, "-m", *args]
+        elif args[0] in _INTERPRETERS and args[1:2] in (["-c"], ["-m"]):
+            argv = [str(exe), *_SAFE_PATH, *args[1:]]
+        else:
+            argv = [str(exe), *args[1:]]
         return _run_guarded(argv, timeout, env)
+
+
+# `-P`: "Don't prepend a potentially unsafe path to sys.path" -- for `-c` and `-m` that path
+# is the working directory (docs.python.org/3.12/using/cmdline.html#cmdoption-P), so a
+# `torch.py` in the folder litetune was started from was imported in torch's place. Only
+# for `-c` and `-m`: a staged script keeps its own folder first on `sys.path`, which is how
+# it imports the files staged beside it. `-P` is new in 3.11; a stage's interpreter is the
+# one litetune runs on (`_StageEnvBuilder` builds from it), and litetune requires 3.12.
+_SAFE_PATH = ("-P",)
+_INTERPRETERS = frozenset({"python", "python3"})
 
 
 # Where a stage's subprocess will run is decided here, once, in the parent,
