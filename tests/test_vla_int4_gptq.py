@@ -524,6 +524,9 @@ class _Op:
     def Inputs(self, i: int) -> int:  # noqa: N802
         return self.inputs[i]
 
+    def OutputsLength(self) -> int:  # noqa: N802
+        return 1
+
     def Outputs(self, i: int) -> int:  # noqa: N802
         return self.output
 
@@ -3801,6 +3804,17 @@ def test_a_kernel_behind_a_chain_deeper_than_the_recursion_limit_is_still_resolv
         [_ChainOp([k], [k + 1]) for k in range(n)], {0} if source_is_constant else set()
     )
     assert ns["from_constants"](_ChainModel(), sub)(n) is source_is_constant
+
+
+def test_every_output_of_an_op_on_constants_is_computed_from_constants():
+    # An op with two outputs, both from the constant tensor 0; the second is what a kernel reads.
+    ns = _script()
+    sub = _ChainSub([_ChainOp([0], [1, 2]), _ChainOp([2], [3])], {0})
+    computed = ns["from_constants"](_ChainModel(), sub)
+    assert computed(2) is True and computed(3) is True
+    # From a graph input (no data), neither is.
+    sub = _ChainSub([_ChainOp([0], [1, 2]), _ChainOp([2], [3])], set())
+    assert ns["from_constants"](_ChainModel(), sub)(3) is False
 
 
 def test_a_cycle_of_ops_is_not_computed_from_constants():

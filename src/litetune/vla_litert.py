@@ -2583,7 +2583,8 @@ def from_constants(model, sub):
     made_by = {}
     for o in range(sub.OperatorsLength()):
         op = sub.Operators(o)
-        made_by[op.Outputs(0)] = [op.Inputs(i) for i in range(op.InputsLength())]
+        for k in range(op.OutputsLength()):
+            made_by[op.Outputs(k)] = [op.Inputs(i) for i in range(op.InputsLength())]
     known = {}
 
     def holds_data(index):

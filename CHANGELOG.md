@@ -6,6 +6,7 @@ Newest first. Full notes for each release are on
 ## Unreleased
 - `convert litertlm` and `convert onnx` of a π0.5 or GR00T policy write each recipe they finished when the run ends while a later one is built, where they kept none (#TBD).
 - The int4 check of a robot policy also fails a file in which an op that read a weight as GPTQ wrote it reads a copy with a constant folded in (#TBD).
+- The dtype audit of a robot policy's int4 reads a convolution kernel back to its constants through any number of ops and through every output of an op, where a long chain stopped it and a second output passed as an activation (#TBD).
 - Convert a SmolVLA int4 again, from `convert litertlm` or `convert onnx`, if its `convert.json` records `int4_weights.method` `gptq` with `tuning.tuned` false: GPTQ now calibrates its vision encoder on every camera, where it took the first camera's rows only (#272).
 - The GPTQ of an untuned SmolVLA int4 reads each frame's own cameras, not as many as frame 0 holds, and a π0.5 or GR00T int4 stops when a frame calls a layer, or runs a layer list, more or fewer times than frame 0 (#272).
 - The int4 check of a robot policy fails a file in which an op that read a weight with a constant folded in, such as SmolVLA's Euler step, reads it without that constant (#272).

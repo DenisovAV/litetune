@@ -1347,6 +1347,9 @@ class _FbOp:
     def Inputs(self, i: int) -> int:  # noqa: N802
         return self.io[i]
 
+    def OutputsLength(self) -> int:  # noqa: N802
+        return 1
+
     def Outputs(self, i: int) -> int:  # noqa: N802
         return self.io[2]
 
