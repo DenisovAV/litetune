@@ -238,16 +238,19 @@ def _values_masked(text: str) -> str:
     return "".join(said)
 
 
-def masked_data(value: Any) -> Any:
-    """A child's JSON report with every string in it `_masked_values`-ed: read once, where it
-    is loaded, so no reason, refusal or error taken from it carries a credential."""
-    if isinstance(value, str):
-        return _masked_values(value)
-    if isinstance(value, list):
-        return [masked_data(v) for v in value]
-    if isinstance(value, dict):
-        return {k: masked_data(v) for k, v in value.items()}
-    return value
+# The fields of a child's report litetune prints as the child's own words: masked where the
+# report is read (`masked_messages`), and nothing else in it, since the rest is data litetune
+# reads on (paths, file names, keys).
+MESSAGE_FIELDS = ("reason", "refused", "failed", "training_refused")
+
+
+def masked_messages(report: dict[str, Any]) -> dict[str, Any]:
+    """`report` with its `MESSAGE_FIELDS` that are text `_masked_values`-ed, and every other
+    field as it was: a path such as `~/hf_downloads/out.litertlm` is read as the path it is."""
+    return {
+        key: _masked_values(value) if key in MESSAGE_FIELDS and isinstance(value, str) else value
+        for key, value in report.items()
+    }
 
 
 # How much of the end of a child's output `masked_tail` masks: a build's output runs to megabytes.

@@ -2643,11 +2643,9 @@ def _tune(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             # The training's own outcome is still printed below; the report that
             # could not be written is a fault of the harness, said beside it.
-            logger.exception("could not write tune.json into %s", request.output_dir)
-            unwritten = (
-                f"tune.json could not be written into {request.output_dir} "
-                f"({type(exc).__name__}: {exc}); this output is the run's only report"
-            )
+            unwritten = owned.report_unwritten(Path(request.output_dir) / "tune.json", exc)
+            logger.warning("%s", unwritten)
+            logger.debug("the report's write failed", exc_info=exc)
             result.limitation(unwritten)
     # As `write_report` writes it: a NaN or infinite number as a string.
     delivered = _report(

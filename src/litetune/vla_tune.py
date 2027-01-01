@@ -1232,8 +1232,9 @@ def main():
     elif kind == "pi05":
         argv = [sys.executable, __file__, "--lerobot-train-pi05", *policy_args]
     else:
-        argv = [sys.executable, "-m", spec["train_module"], *policy_args]
-    result.update(stage="train", argv=argv[3:])
+        # `-P`: the working directory off `sys.path`, so a `torch.py` there is not imported.
+        argv = [sys.executable, "-P", "-m", spec["train_module"], *policy_args]
+    result.update(stage="train", argv=list(policy_args))
     write(out, result)
     started = time.perf_counter()
     with open(spec["train_log"], "w", encoding="utf-8", errors="replace") as log:

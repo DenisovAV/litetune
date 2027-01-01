@@ -1355,17 +1355,28 @@ def _is_flag(value: object) -> bool:
     return value is None or type(value) is bool
 
 
+def _is_parts(value: object) -> bool:
+    # Each dropped or added section as `summarise` reads it: its size and its model type.
+    return isinstance(value, list) and all(
+        isinstance(part, dict)
+        and type(part.get("bytes")) is int
+        and part["bytes"] >= 0
+        and isinstance(part.get("model_type"), str)
+        for part in value
+    )
+
+
 # Every field `drop_towers` and `add_towers` read by key, with the rule its value meets: each
 # must be there, where `None` is the script's own answer for some of them.
 _DROP_FIELDS: dict[str, tuple[Callable[[object], bool], str]] = {
     "sections": (lambda v: _is_list_of(v, dict), "a list of objects"),
     "builder": (lambda v: isinstance(v, str), "a string"),
-    "dropped": (lambda v: _is_list_of(v, dict), "a list of objects"),
+    "dropped": (_is_parts, "a list of sections with their 'bytes' and 'model_type'"),
 }
 _ADD_FIELDS: dict[str, tuple[Callable[[object], bool], str]] = {
     "sections": _DROP_FIELDS["sections"],
     "builder": _DROP_FIELDS["builder"],
-    "added": (lambda v: _is_list_of(v, dict), "a list of objects"),
+    "added": (_is_parts, "a list of sections with their 'bytes' and 'model_type'"),
     "metadata_changes": (lambda v: _is_list_of(v, str), "a list of strings"),
     "metadata_source": (lambda v: v in ("donor", "bundle"), "'donor' or 'bundle'"),
     "metadata_raw_differs": (_is_flag, "a boolean or null"),
@@ -1451,9 +1462,7 @@ def _rebuild(
         if not result.is_file():
             raise TowersError("the rebuild script exited 0 without writing its report")
         try:
-            report: dict[str, Any] = envs.masked_data(
-                json.loads(result.read_text(encoding="utf-8"))
-            )
+            report: dict[str, Any] = json.loads(result.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise TowersError(
                 f"the rebuild script's report {result.name} could not be read: {exc}; "
@@ -1463,6 +1472,7 @@ def _rebuild(
             raise TowersError(
                 f"the rebuild script's report {result.name} is not an object; nothing was written"
             )
+        report = envs.masked_messages(report)
         rebuilt = report.get("rebuilt")
         reason = report.get("reason")
         if reason and not isinstance(reason, str):

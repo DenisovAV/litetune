@@ -548,6 +548,9 @@ def test_a_towers_report_that_does_not_read_is_a_refusal(tmp_path, monkeypatch, 
 _MISSING: Any = object()
 
 
+_PART = {"section_type": "TFLiteModel", "tower": "vision", "bytes": 7, "model_type": "vision"}
+
+
 def _reports(fields: dict[str, Any], rebuilt_inside: bool = True) -> Any:
     """A rebuild that writes a bundle and a report of `fields` over a complete drop report."""
 
@@ -558,7 +561,7 @@ def _reports(fields: dict[str, Any], rebuilt_inside: bool = True) -> Any:
         report = {
             "builder": "0.21.0",
             "sections": [{"section_type": "TFLiteModel"}],
-            "dropped": [{"section_type": "TFLiteModel"}],
+            "dropped": [_PART],
             "rebuilt": str(rebuilt),
             "reason": None,
             "min_runtime_version": None,
@@ -596,7 +599,7 @@ def test_a_complete_towers_report_is_published(tmp_path, monkeypatch):
     [
         ({"sections": None}, "'sections' is not a list of objects"),
         ({"sections": ["TFLiteModel"]}, "'sections' is not a list of objects"),
-        ({"dropped": {}}, "'dropped' is not a list of objects"),
+        ({"dropped": {}}, "'dropped' is not a list of sections"),
         ({"builder": 21}, "'builder' is not a string"),
         ({"min_runtime_version": ["1.0"]}, "'min_runtime_version' is not an object"),
         ({"rebuilt": 7}, "'rebuilt' is not a file in the run's own folder"),
@@ -621,7 +624,7 @@ def test_a_towers_report_naming_a_file_outside_its_folder_publishes_nothing(tmp_
 
 
 _COMPLETE_ADD = {
-    "added": [{"section_type": "TFLiteModel"}],
+    "added": [_PART],
     "metadata_changes": [],
     "metadata_source": "bundle",
     "metadata_raw_differs": None,
@@ -1044,13 +1047,6 @@ def test_the_value_mask_masks_every_credential_shape(text, secret):
     assert secret not in envs.masked_tail(text, 400)
 
 
-def test_a_child_report_is_masked_where_it_is_read():
-    read = envs.masked_data(
-        {"refused": "Authorization: Bearer abcdef123456", "n": 3, "rows": ["token=abc12345x"]}
-    )
-    assert read == {"refused": "Authorization: ***", "n": 3, "rows": ["token=***"]}
-
-
 def test_a_towers_reason_from_its_child_is_masked(tmp_path, monkeypatch):
     monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
     monkeypatch.setattr(
@@ -1238,6 +1234,7 @@ def test_without_locks_a_second_run_leaves_a_marked_folder_alone(tmp_path, monke
     second, why = owned.claim(out, ["tune.json", "train_config.json"], resume=resume)
     assert second is None
     assert why is not None and "--output-dir" in why and "No locks available" in why, why
+    assert "LITETUNE_CACHE_DIR" in why
     assert {p.name: p.read_bytes() for p in out.iterdir()} == before
 
 
@@ -1276,3 +1273,124 @@ def test_a_long_line_of_token_counts_is_read_in_one_pass():
     assert envs._masked_values(line) == line
     said = envs._masked_values(line + ',{"password":"X9secret"}')
     assert said == line + ',{"password":***}'
+
+
+# --------------------------------------------------------------------------------------------
+# What a child's report says is masked; what litetune reads on in it is not
+# --------------------------------------------------------------------------------------------
+
+
+def test_only_the_words_of_a_child_s_report_are_masked():
+    read = envs.masked_messages(
+        {
+            "rebuilt": "/u/hf_downloads/work/rebuilt.litertlm",
+            "files": {"int8": "/u/token=abc12345x/model.tflite"},
+            "reason": "Authorization: Bearer abcdef123456",
+            "refused": "token=abc12345x",
+            "failed": 3,
+        }
+    )
+    assert read["rebuilt"] == "/u/hf_downloads/work/rebuilt.litertlm"
+    assert read["files"] == {"int8": "/u/token=abc12345x/model.tflite"}
+    assert read["reason"] == "Authorization: ***" and read["refused"] == "token=***"
+    assert read["failed"] == 3
+
+
+@pytest.mark.parametrize("folder", ["hf_downloads", "hf_checkpoints"])
+def test_a_towers_rebuild_under_a_folder_named_like_a_token_is_published(
+    tmp_path, monkeypatch, folder
+):
+    # `hf_downloads` read as a Hugging Face token: the rebuilt file's path was masked, and the
+    # rebuild refused as having written nothing.
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
+    monkeypatch.setattr(envs.StageEnv, "run", _reports({}))
+    under = tmp_path / folder
+    under.mkdir()
+    _drop(under)
+    assert (under / "out.litertlm").exists()
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [{"tower": "vision"}],
+        [{**_PART, "bytes": True}],
+        [{**_PART, "bytes": -1}],
+        [{**_PART, "model_type": None}],
+        ["vision"],
+    ],
+    ids=["no-bytes-or-type", "bytes-bool", "bytes-negative", "type-null", "not-an-object"],
+)
+@pytest.mark.parametrize("mode", ["drop", "add"])
+def test_a_towers_section_without_its_size_or_type_publishes_nothing(
+    tmp_path, monkeypatch, parts, mode
+):
+    fields = {"dropped": parts} if mode == "drop" else {**_COMPLETE_ADD, "added": parts}
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: True))
+    monkeypatch.setattr(envs.StageEnv, "run", _reports(fields))
+    with pytest.raises(towers.TowersError, match="'bytes' and 'model_type'"):
+        _drop(tmp_path) if mode == "drop" else _add_rebuild(tmp_path)
+    assert not (tmp_path / "out.litertlm").exists()
+
+
+def test_no_stage_python_is_started_with_the_working_directory_on_its_path():
+    # `-c` and `-m` put the working directory first on `sys.path`: `-P` keeps it off, in the
+    # scripts litetune stages as much as in `StageEnv.run`.
+    import re
+
+    source = Path(towers.__file__).parent
+    bare = re.compile(r"""sys\.executable,\s*["']-[cm]["']""")
+    found = [
+        f"{path.name}:{n}"
+        for path in sorted(source.glob("*.py"))
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if bare.search(line)
+    ]
+    assert found == []
+
+
+def test_a_vla_tune_records_its_training_command_without_the_interpreter_s_flags():
+    from litetune import vla_tune
+
+    script = inspect.getsource(vla_tune)
+    assert '"-P", "-m", spec["train_module"]' in script
+    assert 'result.update(stage="train", argv=list(policy_args))' in script
+
+
+def test_a_language_tune_report_written_but_not_recorded_says_it_was_written(
+    monkeypatch, tmp_path, capsys, caplog
+):
+    from litetune.checks import Check, CheckSet
+    from litetune.tune import TuneResult
+
+    def fake_run_tune(request, events=None):
+        checks = CheckSet(name="train")
+        checks.add(Check.passed("training run", "faked"))
+        return TuneResult(request=request, checks=checks, run_id="r")
+
+    def not_recorded(result, path=None):
+        raise owned.ReportNotRecorded(
+            Path(result.request.output_dir) / "tune.json",
+            PermissionError(13, "Permission denied", str(tmp_path / ".litetune-staging-x")),
+        )
+
+    monkeypatch.setattr(cli, "run_tune", fake_run_tune)
+    monkeypatch.setattr(cli, "write_report", not_recorded)
+    with caplog.at_level("INFO"):
+        code = cli.main(
+            [
+                "tune",
+                "--model",
+                "m",
+                "--data",
+                str(tmp_path / "d.jsonl"),
+                "--output-dir",
+                str(tmp_path / "run"),
+            ]
+        )
+    out, err = capsys.readouterr()
+    assert code == COULD_NOT_CHECK
+    assert "tune.json was written" in err and "could not be written" not in err
+    assert "staging" not in out + err
+    loud = [r for r in caplog.records if r.levelno >= 20]
+    assert not any(r.exc_info for r in loud)

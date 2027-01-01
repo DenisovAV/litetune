@@ -1214,8 +1214,9 @@ def hold(root: Path, marker: str = MARKER) -> None:
         if os.path.lexists(Path(root) / marker):
             raise FolderInUse(
                 f"{root} holds an earlier run's record, and whether that run is still writing "
-                f"there cannot be told: the lock could not be taken ({locked.strerror}). Pass a "
-                "new --output-dir"
+                f"there cannot be told: the lock could not be taken in {_lock_dir()} "
+                f"({locked.strerror}). Set LITETUNE_CACHE_DIR to a folder on a disk that can "
+                "lock files, or pass a new --output-dir"
             )
         return
     if not locked:

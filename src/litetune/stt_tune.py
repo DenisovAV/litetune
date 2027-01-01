@@ -826,7 +826,7 @@ def _run(
     (staging / LOG_NAME).write_text((proc.stdout or "") + (proc.stderr or ""), encoding="utf-8")
     try:
         loaded = json.loads((staging / RESULT_NAME).read_text(encoding="utf-8"))
-        result.script = envs.masked_data(loaded) if isinstance(loaded, dict) else {}
+        result.script = envs.masked_messages(loaded) if isinstance(loaded, dict) else {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         result.script = {}
     stage = result.script.get("stage")
