@@ -97,10 +97,13 @@ jobs:
       - run: >-
           pip install -e ".[dev]" transformers==5.27.1 litert-lm-builder==0.21.0
           onnx==1.24.0 onnxruntime==1.32.0
-      # `shell: bash` sets pipefail, so a failing pytest is not hidden by tee.
+      # `shell: bash` sets pipefail, so a failing pytest is not hidden by tee. The media-row
+      # test's GPU case is left out by name: it checks that the tables' output, computed on the
+      # CPU, is moved to the GPU the tuning runs on, and this runner has no CUDA or MPS device.
+      # Its CPU case runs here.
       - shell: bash
         run: |
-          pytest -q -rs tests/test_int4_tune_torch.py tests/test_stt_qat_torch.py tests/test_stt_container_builder.py tests/test_stt_onnx_graph.py | tee /tmp/out.txt
+          pytest -q -rs tests/test_int4_tune_torch.py tests/test_stt_qat_torch.py tests/test_stt_container_builder.py tests/test_stt_onnx_graph.py --deselect "tests/test_int4_tune_torch.py::test_a_media_rows_text_is_read_by_the_files_table_for_the_student_and_the_float_for_the_teacher[gpu]" | tee /tmp/out.txt
           ! grep -q "SKIPPED" /tmp/out.txt
 
   # `convert onnx --recipe int4-tuned`'s two scripts that run in the ONNX build environment
