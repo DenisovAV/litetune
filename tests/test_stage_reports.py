@@ -1204,6 +1204,7 @@ def test_a_lock_the_disk_cannot_give_runs_unheld_and_leaks_nothing(tmp_path, mon
     assert opened and set(opened) <= set(closed)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="normcase lowers the key on Windows itself")
 @pytest.mark.parametrize(("platform", "folded"), [("darwin", True), ("linux", False)])
 def test_a_folder_s_lock_is_case_folded_on_macos_only(tmp_path, monkeypatch, platform, folded):
     monkeypatch.setattr(sys, "platform", platform)
