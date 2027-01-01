@@ -2240,6 +2240,53 @@ def test_an_op_name_two_fully_connected_ops_carry_is_refused_not_picked(
     assert not int4_gptq.judge(got).passed
 
 
+def test_a_repeated_op_name_one_of_whose_ops_reads_the_fold_is_refused(monkeypatch, tmp_path):
+    # The float file: w0 reads GPTQ's weight as written, w1 -0.1 x it. The int4 file holds w1 as
+    # it should, and two ops named w0, the first on GPTQ's weight, the second on the fold: no
+    # consumer of the fold by name, and its first op reads it as written, yet one op of that
+    # name computes what the float file did not.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    grid = {"model.action_out_proj": _folded_pair(np, core)["model.action_out_proj"]}
+    tuned = grid["model.action_out_proj"]
+    folded = (tuned * np.float32(-0.1)).astype(np.float32)
+    tensors = [
+        _T("x", F32, [1, 720], 0),
+        _T("plain", F32, [32, 720], 10),
+        _T("arith.constant2", F32, [32, 720], 11),
+        _T("w0;out", F32, [1, 32], 0),
+        _T("w1;out", F32, [1, 32], 0),
+    ]
+    buffers = {
+        10: _Buf(np.ascontiguousarray(tuned, np.float32).view(np.uint8).reshape(-1)),
+        11: _Buf(np.ascontiguousarray(folded, np.float32).view(np.uint8).reshape(-1)),
+    }
+    float_file = tmp_path / "gptq.tflite"
+    float_file.write_bytes(b"")
+    _fake_file(monkeypatch, tensors, [_Op(0, [0, 1], output=3), _Op(0, [0, 2], output=4)], buffers)
+    off = ns["off_grid_fully_connected"](np, core, str(float_file), grid, 32)
+    q, scales = core.minmax_rows(folded)
+    q_plain, scales_plain = core.minmax_rows(tuned)
+    int4 = [
+        _T("x", F32, [1, 720], 0),
+        _T("arith.constant2", I4, [32, 720], 10, _RowQuant(scales, 0)),
+        _T("w0;out", F32, [1, 32], 0),
+        _T("w0;out", F32, [1, 32], 0),
+        _T("plain", I4, [32, 720], 12, _RowQuant(scales_plain, 0)),
+        _T("w1;out", F32, [1, 32], 0),
+    ]
+    graph = tmp_path / "model.tflite"
+    graph.write_bytes(b"")
+    ops = [_Op(0, [0, 4], output=2), _Op(0, [0, 1], output=3), _Op(0, [0, 1], output=5)]
+    _fake_file(monkeypatch, int4, ops, {10: _Buf(_pack(np, q)), 12: _Buf(_pack(np, q_plain))})
+    got = ns["grid_check"](np, core, str(graph), grid, 32, (), ns["multiples_of"](off))
+    assert got["not_int4_block32"] == [{"subgraph": 0, "op": "w0;out", "op_name_not_unique": True}]
+    from litetune import int4_gptq
+
+    assert not int4_gptq.judge(got).passed
+
+
 def test_a_rounded_op_name_two_ops_carry_is_refused_not_counted(monkeypatch, tmp_path):
     # The int4 rule rounds the ops the float file names off the grid, and the check counts them
     # rather than compare them. A second op of that name reads a weight no rule rounded: counting
