@@ -120,6 +120,8 @@ class FakePi05OnnxRun:
 
     calls: list[dict[str, Any]] = field(default_factory=list)
     answer: Any = None
+    # The answer file's text as the script left it, in place of `answer` ("null", say).
+    answer_text: str | None = None
     head_over: dict[str, dict[str, Any]] = field(default_factory=dict)
     e2e_over: dict[str, dict[str, Any]] = field(default_factory=dict)
     interface: dict[str, Any] = field(default_factory=lambda: dict(RAW))
@@ -155,7 +157,8 @@ class FakePi05OnnxRun:
                     if name != self.skip_file:
                         (out / name).write_bytes(f"{name} {entry['name']}".encode())
         answer = self.answer if self.answer is not None else self._answer(spec)
-        Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+        text = self.answer_text if self.answer_text is not None else json.dumps(answer)
+        Path(spec["answer"]).write_text(text, encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
 
     def _killed(self, args, spec: dict[str, Any]):
@@ -1413,3 +1416,15 @@ def test_a_script_killed_after_its_final_answer_publishes_every_recipe(tmp_path,
     result = export(tmp_path, recipes=("fp32", "int4"))
     said = checks(result)
     assert said["vla onnx publish fp32"] == said["vla onnx publish int4"] == "passed"
+
+
+@pytest.mark.parametrize("text", ["null", "[1]", '"done"'])
+def test_a_script_that_exits_0_with_an_answer_that_is_no_object_is_not_checked(
+    tmp_path, onnx_run, text
+):
+    # JSON null included: it is no answer the script wrote, and no recipe is published on it.
+    onnx_run.answer_text = text
+    result = export(tmp_path, recipes=("fp32",))
+    assert checks(result)["vla onnx export"] == "could_not_check"
+    assert "the export script's answer is not an object" in detail(result, "vla onnx export")
+    assert not (tmp_path / "out" / "fp32").exists()

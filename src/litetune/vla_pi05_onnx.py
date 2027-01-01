@@ -726,10 +726,12 @@ def _run_script(
             except (OSError, ValueError) as exc:
                 unchecked(f"the export script exited 0 with no readable answer ({exc}): {said}")
                 return None
+            if not isinstance(answer, dict):
+                # JSON null included: it is no answer, and no `ended` said why.
+                unchecked(f"the export script's answer is not an object: {said}")
+                return None
     if answer is None:
-        return None
-    if not isinstance(answer, dict):
-        unchecked(f"the export script's answer is not an object: {said}")
+        # `ended` recorded why there is none.
         return None
     versions = answer.get("versions")
     result.versions = dict(versions) if isinstance(versions, dict) else None
