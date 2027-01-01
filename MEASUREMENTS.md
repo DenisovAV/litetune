@@ -2902,20 +2902,24 @@ On the same banking77 bundles, the gemma-3-270m-it pair elsewhere:
 `int4` is `dynamic_wi4b32_emb8_afp32` again from the release after 0.13.3: every fully connected
 weight int4 in blocks of 32 by GPTQ, the embedding table and the output projection int8 per
 channel, a base model calibrated on general text ([int4 by GPTQ](docs/formats.md#int4-by-gptq)).
-LiquidAI/LFM2.5-350M as released, 1,000 emotion rows (`dair-ai/emotion`), `verify --scorer
-exact-text`, LiteRT-LM 0.21.0, a Mac with an M5 Pro, 2026-12-30/31, each against the float model in
-Transformers; cost with its 95% interval.
+LiquidAI/LFM2.5-350M as released, every file built and measured on one Linux host (4 vCPU Intel
+Xeon @ 2.00GHz, a Tesla T4 for the tuning), 2027-01-01, LiteRT-LM 0.21.0 and onnxruntime on the
+CPU. Emotion: 1,000 rows of `dair-ai/emotion`, `verify --scorer exact-text`, cost against the float
+model in Transformers (0.090). Text: the second half of each of 300 wikitext-2-raw test
+paragraphs given the first, nats per token against fp32 (6.4884). ARC-Easy: the first 500 test
+questions (`allenai/ai2_arc`), the answer of highest log-likelihood per byte, against fp32
+(57.2%). Each with its paired 95% interval.
 
-| int4 file | CPU: cost | GPU: cost |
-|---|---|---|
-| int4 everywhere, the table too, calibrated on rows the model wrote (`dynamic_wi4b32_afp32`) | **+0.0280** [+0.0183, +0.0407] | |
-| int8 table and head, calibrated on general text (`int4`) | **+0.0190** [+0.0075, +0.0321] | |
-| the same, tuned (`int4-tuned`) | +0.0080 [-0.0043, +0.0209] | +0.0080 [-0.0036, +0.0203] |
+| file | emotion | cost | text NLL, file − fp32 | ARC-Easy | file − fp32 |
+|---|---|---|---|---|---|
+| `.litertlm` int8 | 0.087 | +0.0030 [-0.0065, +0.0129] | **+0.0827** [+0.0675, +0.0980] | 56.2% | -1.0 [-2.8, +0.8] |
+| `.litertlm` int4 | 0.067 | **+0.0230** [+0.0117, +0.0362] | **+0.2337** [+0.1949, +0.2725] | 57.2% | +0.0 [-2.9, +2.9] |
+| `.litertlm` int4-tuned | 0.066 | **+0.0240** [+0.0115, +0.0382] | +0.0213 [-0.0114, +0.0540] | 59.2% | +2.0 [-0.9, +4.9] |
+| ONNX `cpu-int4` | 0.091 | -0.0010 [-0.0163, +0.0142] | | | |
+| ONNX `cpu-int4-tuned` | 0.090 | +0.0000 [-0.0126, +0.0126] | | | |
 
-On 1,876 ARC-Easy test questions (`allenai/ai2_arc`), the answer of highest log-likelihood per
-byte, on the CPU: fp32 57.9%, int8 56.5% (-1.4 points, 95% [-2.5, -0.4]), `int4-tuned` 56.8%
-(-1.2 points, 95% [-2.8, +0.4]; +0.3 against int8, [-1.3, +1.9]). Tuned, the int8-table layout
-cost nothing that resolves on either task.
+As a `.litertlm`, int4 and int4-tuned cost 0.023 and 0.024 on emotion, resolved; tuning took the
+text NLL from +0.234 to a cost that does not resolve, and neither resolves on ARC-Easy.
 
 ## One table for the embedding and the head
 

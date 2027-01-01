@@ -558,7 +558,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   OpenVINO target, and litetune has not run the other two.
 - **Recipes:** `fp32`, `fp16`, `int8`, `int4` and `int4-tuned`, and no default; every recipe is built for
   every provider it works on, and no flag builds fewer: `--recipe fp32` writes `cpu-fp32` and
-  `webgpu-fp32` (LFM2.5-2.6B's `cpu-fp32` alone is 10,840,506,669 bytes). `int4` is k_quant with the lm_head at int8
+  `webgpu-fp32` (LFM2.5-2.6B's `cpu-fp32` alone is 10,840,506,669 bytes). `int4` is the builder's k_quant, not GPTQ: every
+  `MatMul` 4 bits in blocks of 32 with a zero point each, and the lm_head, which the embedding
+  lookup reads too, 8 bits in blocks of 32 with a zero point each
   (`--extra_options algo_config=k_quant_last`). In a research run outside litetune it cost
   gemma-3-270m-it less than the builder's default int4, resolved, on the CPU, CUDA and WebGPU, and
   Qwen2.5-0.5B-Instruct no difference that 600 rows resolve. `int4-tuned` is the same graph

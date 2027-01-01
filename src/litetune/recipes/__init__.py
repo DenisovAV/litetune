@@ -94,11 +94,9 @@ NO_QUANTIZATION = "none"
 # connected weights by GPTQ, `int4_gptq`, the projection rounded by the quantizer). The layout
 # int4 files are shipped in elsewhere (owner, 2026-12-30): every linear layer int4, the table
 # and the head int8, convolutions, position tables and norms as they are. On LiquidAI/LFM2.5-350M
-# (2026-12-30/31, 1000 emotion rows, LiteRT-LM 0.21.0 on an M5 Pro, GPTQ calibrated on general
-# text, `int4_gptq.GENERAL_TEXT`), this layout cost +0.0190 [+0.0075, +0.0321] on the CPU, and
-# tuned (`int4-tuned`) +0.0080 [-0.0043, +0.0209] on the CPU and +0.0080 [-0.0036, +0.0203] on
-# the GPU. Block-32 int4 everywhere, the table too, calibrated on rows the model wrote itself,
-# had cost +0.0280 [+0.0183, +0.0407] on the CPU.
+# (2027-01-01, 1000 emotion rows, LiteRT-LM 0.21.0 on a 4 vCPU Xeon, GPTQ calibrated on general
+# text, `int4_gptq.GENERAL_TEXT`; MEASUREMENTS.md, int4 with an int8 table and head), this layout
+# cost +0.0230 [+0.0117, +0.0362] on the CPU, and tuned (`int4-tuned`) +0.0240 [+0.0115, +0.0382].
 #
 # `int4-tuned` is the same layout as `int4`, its weights GPTQ's integers at scales tuned on a GPU
 # toward the float model's answers (`int4_tune`). It stands for the same toolchain

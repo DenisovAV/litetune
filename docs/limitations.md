@@ -375,9 +375,13 @@
   ([int4 by GPTQ](formats.md#int4-by-gptq)).
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
-- **`int4-tuned` helps where `int4` costs something, and not otherwise.** On eight
-  checkpoints, one task and one tuning run per checkpoint and format, ten in all, it removed `int4`'s resolved cost on Gemma 4
-  E2B (as a `.litertlm`) and on gemma-3-270m-it and Qwen2.5-0.5B-Instruct (as ONNX folders).
+- **`int4-tuned` removed `int4`'s resolved cost on three of four checkpoints, and gained nothing
+  where `int4` cost nothing.** On nine checkpoints, one task and one tuning run per checkpoint and
+  format, eleven in all, it removed `int4`'s resolved cost on Gemma 4 E2B (as a `.litertlm`) and on
+  gemma-3-270m-it and Qwen2.5-0.5B-Instruct (as ONNX folders). On LFM2.5-350M as a `.litertlm`
+  it did not: on emotion `int4` cost 0.0230 and `int4-tuned` 0.0240, both resolved, though the
+  tuning removed `int4`'s resolved cost on held-out text
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-with-an-int8-table-and-head)).
   Where `int4` already cost nothing that resolves (Nemotron 3.5 Bolt E2B and E4B, Gemma 4 E4B, a
   Gemma 4 E2B tuned on pictures, Qwen2.5-0.5B-Instruct and Qwen3.5-0.8B as `.litertlm` files,
   Qwen3.5-0.8B as an ONNX folder) it gained nothing that resolves. On Qwen3.5-0.8B's
