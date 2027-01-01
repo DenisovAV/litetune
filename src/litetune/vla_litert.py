@@ -1394,8 +1394,16 @@ def _counts(value: Any) -> dict[str, int] | None:
 # block wide or not, and flattening or not (`weight_audit`). Read from the rules. Under `VLA_INT4`
 # every fully connected weight is int4, whatever its width: in blocks where a block of 32 divides
 # its input and it is wider than one block, channelwise otherwise; only the embedding table (an
-# EMBEDDING_LOOKUP's or a constant GATHER's) is int8. A file holding an int8 or float linear
-# weight fails its audit.
+# EMBEDDING_LOOKUP's or a constant GATHER's) is int8, and a convolution's kernel stays float32
+# (the recipe's rules select fully connected ops and lookups only). A file holding an int8 or
+# float linear weight, or a quantized convolution kernel, fails its audit. The other recipes'
+# convolution kernels are not held here (`weight_problems` skips them).
+CONVOLUTIONS: Final = frozenset({"CONV_2D", "DEPTHWISE_CONV_2D", "CONV_3D", "TRANSPOSE_CONV"})
+# `weight_audit`'s dtype for a convolution kernel computed from constants by an op that is not
+# only a move of one: held to FLOAT32 under VLA_INT4 like any kernel, so it fails there.
+UNRESOLVED_KERNEL: Final = "UNRESOLVED_CONSTANT"
+
+
 def expected_weight(
     resolved: str,
     op: str,
@@ -1406,6 +1414,8 @@ def expected_weight(
     """The weight a VLA recipe must have written, or None for a recipe this table does not hold."""
     if resolved == recipes.NO_QUANTIZATION:
         return ("FLOAT32", False, False)
+    if op in CONVOLUTIONS:
+        return ("FLOAT32", False, False) if resolved == VLA_INT4 else None
     if resolved == VLA_FP16:
         return ("FLOAT16", False, False) if op == "FULLY_CONNECTED" else ("FLOAT32", False, False)
     if resolved == VLA_INT8:
@@ -1438,6 +1448,10 @@ def weight_problems(resolved: str, weights: Any) -> list[str] | None:
         wanted = expected_weight(
             resolved, op, bool(unaligned), bool(single_block), bool(flattening)
         )
+        if op in CONVOLUTIONS and (
+            wanted is None or (dtype == UNRESOLVED_KERNEL and resolved != VLA_INT4)
+        ):
+            continue
         if wanted is None:
             return None
         if (dtype, bool(quantized), bool(blockwise)) != wanted:
@@ -2457,7 +2471,8 @@ def audit(path):
 
 
 def weight_audit(path, block, marked=None):
-    """Every weight a FULLY_CONNECTED, EMBEDDING_LOOKUP, GATHER or BATCH_MATMUL op reads (a
+    """Every weight a FULLY_CONNECTED, EMBEDDING_LOOKUP, GATHER, BATCH_MATMUL or convolution
+    (CONV_2D, DEPTHWISE_CONV_2D, CONV_3D, TRANSPOSE_CONV: its kernel) op reads (a
     GATHER's table is its first input, the others' weight their second; a BATCH_MATMUL's either
     operand where it is a constant, as a linear layer litert_torch did not write as
     FULLY_CONNECTED is, GR00T's one-row tables in the float graphs), as the file holds it,
@@ -2483,7 +2498,11 @@ def weight_audit(path, block, marked=None):
     read_by = {schema.BuiltinOperator.FULLY_CONNECTED: ("FULLY_CONNECTED", 1),
                schema.BuiltinOperator.EMBEDDING_LOOKUP: ("EMBEDDING_LOOKUP", 1),
                schema.BuiltinOperator.GATHER: ("GATHER", 0),
-               schema.BuiltinOperator.BATCH_MATMUL: ("BATCH_MATMUL", 1)}
+               schema.BuiltinOperator.BATCH_MATMUL: ("BATCH_MATMUL", 1),
+               schema.BuiltinOperator.CONV_2D: ("CONV_2D", 1),
+               schema.BuiltinOperator.DEPTHWISE_CONV_2D: ("DEPTHWISE_CONV_2D", 1),
+               schema.BuiltinOperator.CONV_3D: ("CONV_3D", 1),
+               schema.BuiltinOperator.TRANSPOSE_CONV: ("TRANSPOSE_CONV", 1)}
     found = {}
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
         model = schema.Model.GetRootAs(buf, 0)
@@ -2494,13 +2513,26 @@ def weight_audit(path, block, marked=None):
         for g in range(model.SubgraphsLength()):
             sub = model.Subgraphs(g)
             source = constant_source(schema, model, sub, codes)
+            computed = from_constants(model, sub)
             for o in range(sub.OperatorsLength()):
                 op = sub.Operators(o)
                 kind, slot = read_by.get(codes[op.OpcodeIndex()], (None, None))
                 if kind is None or op.InputsLength() < 2:
                     continue
                 slots = (0, 1) if kind == "BATCH_MATMUL" else (slot,)
-                for index in (source(op.Inputs(i)) for i in slots if op.Inputs(i) >= 0):
+                for i in slots:
+                    if op.Inputs(i) < 0:
+                        continue
+                    index = source(op.Inputs(i))
+                    if index is None and kind in CONVOLUTION_KINDS and computed(
+                            op.Inputs(i)):
+                        # A kernel computed from constants by an op that is not only a move of
+                        # one: its dtype is not read, so no rule can pass it.
+                        key = (g, op.Inputs(i), kind)
+                        found.setdefault(key, [kind, UNRESOLVED_KERNEL, False, False, False,
+                                               False, False,
+                                               *(() if marked is None else (False,))])
+                        continue
                     if index is None:
                         # Attention's products read two activations: no constant.
                         continue
@@ -2517,13 +2549,48 @@ def weight_audit(path, block, marked=None):
     return [[*k, n] for k, n in sorted(counts.items(), key=str)]
 
 
+# A convolution kernel computed from constants by an op that is not only a move of one
+# (`constant_source`): `weight_audit`'s dtype for it (the host's vla_litert.UNRESOLVED_KERNEL).
+UNRESOLVED_KERNEL = "UNRESOLVED_CONSTANT"
+CONVOLUTION_KINDS = ("CONV_2D", "DEPTHWISE_CONV_2D", "CONV_3D", "TRANSPOSE_CONV")
+
+
+def from_constants(model, sub):
+    """A function from a tensor index of `sub` to whether it is computed from constants alone:
+    a constant, or the output of an op every input of which is (a graph's input, or an op's
+    output from one, is not)."""
+    made_by = {}
+    for o in range(sub.OperatorsLength()):
+        op = sub.Operators(o)
+        made_by[op.Outputs(0)] = [op.Inputs(i) for i in range(op.InputsLength())]
+    known = {}
+
+    def constant(index, seen=()):
+        if index in known:
+            return known[index]
+        tensor = sub.Tensors(index)
+        data = model.Buffers(tensor.Buffer()) if tensor.Buffer() > 0 else None
+        if data is not None and (data.DataLength() > 0 or data.Offset() > 1):
+            got = True
+        elif index not in made_by or index in seen:
+            got = False
+        else:
+            got = all(constant(i, (*seen, index)) for i in made_by[index] if i >= 0)
+        known[index] = got
+        return got
+
+    return constant
+
+
 def constant_source(schema, model, sub, codes):
     """A function from a tensor index of `sub` to the constant it is (one whose buffer holds
-    data), through the DEQUANTIZE, TRANSPOSE and RESHAPE ops that only move a constant's values,
-    or None for an activation. Given a list `moved`, it appends the TRANSPOSE or RESHAPE codes
-    passed. The dtype audit and the grid check both resolve constants with it."""
+    data), through the DEQUANTIZE, TRANSPOSE, RESHAPE, EXPAND_DIMS and SQUEEZE ops that only move
+    a constant's values, or None for an activation. Given a list `moved`, it appends the codes
+    passed other than DEQUANTIZE. The dtype audit and the grid check both resolve constants with
+    it."""
     through = {schema.BuiltinOperator.DEQUANTIZE, schema.BuiltinOperator.TRANSPOSE,
-               schema.BuiltinOperator.RESHAPE}
+               schema.BuiltinOperator.RESHAPE, schema.BuiltinOperator.EXPAND_DIMS,
+               schema.BuiltinOperator.SQUEEZE}
     made_by = {}
     for o in range(sub.OperatorsLength()):
         op = sub.Operators(o)
@@ -3260,17 +3327,23 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
     passes if verification fails):
     - Stage A: any `torch.nn.ModuleList` whose children's `forward()` are called directly in order
       with contiguous targets (SmolVLA's vision encoder) captures layer-0 inputs once and replays
-      layer-by-layer, advancing quantized `hidden`.
+      layer-by-layer, advancing quantized `hidden`; a list the frame runs more than once (the
+      encoder, once a camera) is captured on every run of every frame, whatever frame 0 ran, so
+      each layer's Hessian holds them all; with `after_last_call`, a frame that runs it fewer
+      or more times than frame 0 fails.
     - Stage B: once all targets inside `policy.model.embed_prefix` are quantized, `embed_prefix`
       outputs are memoized per frame (cloned on read).
     - Stage C: once all targets inside call #0 of `policy.model.vlm_with_expert.forward` are
       quantized, call #0's output (including its KV cache) is deep-cloned and memoized per frame
       after a two-call frame-0 check catches in-place cache mutation.
-    - Single-call groups (`call_counts == 1`) stop the forward immediately after reading their
-      input; multi-call groups (e.g. Euler denoising steps) run the full frame, or with
+    - Single-call groups (`call_counts == 1`) stop the forward once they have read as many inputs
+      as that frame holds (one whole pass over frames 1..N-1 counts each frame's calls first,
+      without `after_last_call`: a frame's cameras are not frame 0's); multi-call groups (e.g.
+      Euler denoising steps) run the full frame, or with
       `after_last_call` (a graph whose calls a frame are fixed: π0.5's and GR00T's unrolled
       heads) stop once they have read as many inputs as on frame 0, the rest of the frame
-      being computed for nothing; a frame that reads fewer fails.
+      being computed for nothing; a frame whose calls differ from frame 0's, fewer or more,
+      fails before any group is measured.
 
     Restores modified target weights (with `restore`, from a copy of them taken first) and
     temporary wrappers on any exception. Returns `(frames, counts, mode_description)`."""
@@ -3501,8 +3574,52 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
         missed = [n for n in targets if n not in seen_order]
         alive.clear()
 
+        # Calls a frame, frame by frame: frame 0's from the discovery, the others' counted in one
+        # pass over them. A policy that embeds the cameras a frame holds (lerobot's SmolVLA,
+        # `prepare_images`: the image features present, then padding up to `empty_cameras`)
+        # runs its encoder and connector once a camera, and one frame's count is not another's;
+        # a frame stopped at frame 0's count would lose its other cameras' rows. A graph whose
+        # calls a frame are fixed (`after_last_call`) is held to frame 0's: a frame whose count
+        # differs, more or fewer, fails (below).
+        frame_calls = [dict(call_counts)]
+        frame_runs = [{ml_name: invoked_ml[ml_name].count(len(ml) - 1)
+                       for ml_name, ml, _ in ml_candidates}]
+        if frames > 1:
+            now_calls, now_runs = {}, {}
+
+            def count_hook(name):
+                def hook(mod, inputs):
+                    now_calls[name] = now_calls.get(name, 0) + 1
+                return hook
+
+            def runs_hook(ml_name):
+                def hook(mod, inputs):
+                    now_runs[ml_name] = now_runs.get(ml_name, 0) + 1
+                return hook
+
+            c_hooks = [m.register_forward_pre_hook(count_hook(n)) for n, m in targets.items()]
+            c_hooks += [ml[-1].register_forward_pre_hook(runs_hook(ml_name))
+                        for ml_name, ml, _ in ml_candidates]
+            try:
+                with torch.no_grad():
+                    for f in range(1, frames):
+                        now_calls.clear()
+                        now_runs.clear()
+                        call_policy(f)
+                        frame_calls.append(dict(now_calls))
+                        frame_runs.append(dict(now_runs))
+            finally:
+                for h in c_hooks:
+                    h.remove()
+
+        def calls_on(f, name):
+            return (frame_calls[f] if f < len(frame_calls) else frame_calls[0]).get(name, 0)
+
+        def runs_on(f, ml_name):
+            return (frame_runs[f] if f < len(frame_runs) else frame_runs[0]).get(ml_name, 0)
+
         # 2. Match qualifying ModuleLists to contiguous spans of `groups`.
-        ml_by_start = {}
+        ml_by_start, ml_reps = {}, {}
         ml_group_indices = set()
         for ml_name, ml, child_targets in ml_candidates:
             all_ml = set().union(*child_targets)
@@ -3524,12 +3641,25 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 continue
             ml_by_start[g_indices[0]] = (ml_name, ml, child_targets, g_indices)
             ml_group_indices.update(g_indices)
+            ml_reps[ml_name] = reps
+
+        if after_last_call:
+            # Stopping at frame 0's count would cut a frame that calls more, silently.
+            for f in range(1, len(frame_calls)):
+                for ml_name in ml_reps:
+                    if runs_on(f, ml_name) != runs_on(0, ml_name):
+                        raise ValueError(f"{ml_name} ran {runs_on(f, ml_name)} time(s) on frame "
+                                         f"{f}, not the {runs_on(0, ml_name)} of frame 0")
+                for name in targets:
+                    if calls_on(f, name) != calls_on(0, name):
+                        raise ValueError(f"{name} read {calls_on(f, name)} inputs on frame {f}, "
+                                         f"not the {calls_on(0, name)} of frame 0")
 
         def measure_full(names, stop_early, stop_after=None):
             leader = names[0]
             total = None
             rows = 0
-            calls = {"now": 0}
+            calls = {"now": 0, "frame": 0}
 
             def hook(mod, inputs):
                 nonlocal total, rows
@@ -3538,14 +3668,16 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 total = part if total is None else total + part
                 rows += int(x.shape[0])
                 calls["now"] += 1
-                if stop_early or calls["now"] == stop_after:
+                # A group read once on frame 0 stops each frame after that frame's own calls.
+                if ((stop_early and calls["now"] == calls_on(calls["frame"], leader))
+                        or calls["now"] == stop_after):
                     raise _Stop()
 
             h = targets[leader].register_forward_pre_hook(hook)
             try:
                 with torch.no_grad():
                     for f in range(frames):
-                        calls["now"] = 0
+                        calls["now"], calls["frame"] = 0, f
                         try:
                             call_policy(f)
                         except _Stop:
@@ -3607,11 +3739,17 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 notes.append(f"vlm_with_expert[0] memoization skipped: {type(exc).__name__}")
 
         def run_modulelist(ml_name, ml, child_targets, g_indices):
-            next_idx = g_indices[-1] + 1
-            stop_target = groups[next_idx][0] if next_idx < len(groups) else None
+            # A frame stops once the list's last child has run as often as on that frame
+            # (`runs_on`: SmolVLA's vision encoder runs once a camera), so every call of the list
+            # reaches the Hessians, not only those before the first target after the list
+            # (SmolVLA's connector, which runs after each camera's encoder).
+            reps = ml_reps[ml_name]
+            ran = {"now": 0, "reps": reps}
 
-            def stop_hook(mod, inputs):
-                raise _Stop()
+            def stop_hook(mod, inputs, output):
+                ran["now"] += 1
+                if ran["now"] == ran["reps"]:
+                    raise _Stop()
 
             # Verify layer-by-layer replay on frame 0 before capturing all frames.
             n_children = len(ml)
@@ -3643,8 +3781,8 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
             for c_idx, names in enumerate(child_targets):
                 for name in names:
                     v_hooks.append(targets[name].register_forward_pre_hook(inner_hook(c_idx, name)))
-            if stop_target is not None:
-                v_hooks.append(targets[stop_target].register_forward_pre_hook(stop_hook))
+            v_hooks.append(ml[-1].register_forward_hook(stop_hook))
+            ran["now"] = 0
             try:
                 with torch.no_grad():
                     try:
@@ -3687,7 +3825,7 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 notes.append(f"{ml_name} replay fallback: layer replay did not match forward")
                 return False
 
-            # Capture layer-0 inputs across all frames, stopping at first target after ml.
+            # Capture layer-0 inputs of every call across all frames.
             hidden_list, extras = [], []
 
             def cap_all_hook(mod, args, kwargs):
@@ -3700,15 +3838,18 @@ def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_gr
                 extras.append((k_got, clone_tree(ex_a), clone_tree(ex_k)))
 
             c_hooks = [ml[0].register_forward_pre_hook(cap_all_hook, with_kwargs=True)]
-            if stop_target is not None:
-                c_hooks.append(targets[stop_target].register_forward_pre_hook(stop_hook))
+            c_hooks.append(ml[-1].register_forward_hook(stop_hook))
             try:
                 with torch.no_grad():
                     for f in range(frames):
+                        ran["now"], ran["reps"] = 0, runs_on(f, ml_name)
                         try:
                             call_policy(f)
                         except _Stop:
                             pass
+                        if after_last_call and ran["now"] != reps:
+                            raise ValueError(f"{ml_name} ran {ran['now']} time(s) on frame {f}, "
+                                             f"not the {reps} of frame 0")
             finally:
                 for h in c_hooks:
                     h.remove()
@@ -4820,7 +4961,8 @@ def off_grid_fully_connected(np, core, path, grid, block):
                 values = np.frombuffer(
                     np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(), np.float32)
                 present.add(digest(values))
-                bound = {"subgraph": g, "tensor": tensor.Name().decode("utf-8", "replace")}
+                bound = {"subgraph": g, "tensor": tensor.Name().decode("utf-8", "replace"),
+                         "op": sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace")}
                 multiples += [{**m, **bound}
                               for m in constant_multiples(np, values.reshape(shape), grid)]
                 continue
@@ -4893,13 +5035,30 @@ def multiples_of(off):
     of one file's account: each constant bound to the tensor of the graph it was folded into,
     the only one `channelwise_reading` may then find it in. A name more than one weight of a
     graph carries ("ambiguous") is None: no evidence, shared or not, and no int4 weight of that
-    name is matched (`_file_readings`)."""
+    name is matched (`_file_readings`). Such a name that also carried a constant is listed under
+    "not_bound", [(subgraph, tensor)]: a fold no one weight can be held to, which refuses the
+    file. Each op that read a folded weight (a multiple's "op", its output's name) is listed under
+    "consumers", {(subgraph, op): {"tensor", "factors": {weight: [factors]}}}: in the int4 file
+    that op must read a weight matched at one of those factors (`_file_readings`)."""
     out = {}
+    consumers = {}
     for m in (off or {}).get("multiples") or ():
         key = (int(m.get("subgraph", 0)), str(m.get("tensor")))
         out.setdefault(key, {}).setdefault(m["weight"], []).append(float(m["factor"]))
+        if m.get("op") is not None:
+            reader = consumers.setdefault((key[0], str(m["op"])),
+                                          {"tensor": key[1], "factors": {}})
+            reader["factors"].setdefault(m["weight"], []).append(float(m["factor"]))
+    if consumers:
+        out["consumers"] = consumers
+    unbound = []
     for a in (off or {}).get("ambiguous") or ():
-        out[(int(a.get("subgraph", 0)), str(a.get("tensor")))] = None
+        key = (int(a.get("subgraph", 0)), str(a.get("tensor")))
+        if out.get(key):
+            unbound.append(key)
+        out[key] = None
+    if unbound:
+        out["not_bound"] = sorted(unbound)
     return out
 
 
@@ -4959,7 +5118,13 @@ def grid_check_files(np, core, files, grid, block):
     the constants the converter folded into a GPTQ weight, each bound to its graph and tensor:
     a tensor with one on record is matched at that factor only, one with none at 1 only, and
     a channelwise weight whose name is not unique in its graph, in either file, is not matched
-    (under `not_int4_block32`)."""
+    (under `not_int4_block32`). Every constant on record must be held by the one channelwise
+    int4 weight of its graph and name: one the file holds under no such name (the quantizer
+    renamed it, and it would be read at 1), or bound to a name two float weights carry, is
+    listed under `not_int4_block32` ("fold_not_found", "fold_not_bound"); so is each op that
+    read a folded weight in the float file and here reads none matched at its constant
+    ("fold_not_read": a second copy of a shared weight left unfolded reads GPTQ's values at 1,
+    no duplicate of the folded one)."""
     from ai_edge_litert import schema_py_generated as schema
 
     shipped, other = [], []
@@ -4997,6 +5162,11 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
              for i in range(model.OperatorCodesLength())]
     shipped, other, seen, readings = [], [], set(), set()
     channelwise, channelwise_seen, first_channelwise = [], set(), {}
+    # The folds on record that a channelwise int4 weight of their graph and name reads; each fully
+    # connected op's weight, by its output's name; and the GPTQ weight and factor each
+    # channelwise int4 weight was matched at.
+    held_folds = set()
+    op_reads, read_as_fold, fold_of_buffer = {}, {}, {}
     first_reading, differ = {}, []
     by_other_rules = collections.Counter()
     rounded = 0
@@ -5025,6 +5195,8 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             if index is None:
                 continue
             tensor = sub.Tensors(index)
+            op_reads[(g, sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace"))] = (
+                g, index)
             if moved and tensor.Type() == schema.TensorType.INT4:
                 # An int4 constant read through a TRANSPOSE or RESHAPE: the audit counts it a
                 # linear weight, and its values as the op reads them are not compared here.
@@ -5058,7 +5230,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                 # Each tensor reading the buffer, its own scales with it: decoded below.
                 if (g, index) not in channelwise_seen:
                     channelwise_seen.add((g, index))
-                    channelwise.append((name, tensor))
+                    channelwise.append((name, tensor, index))
                 continue
             if details is None:
                 if first_time:
@@ -5103,8 +5275,10 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                 rounded += 1
                 continue
             shipped.append((name, values))
-        names = collections.Counter(name for name, _ in channelwise)
-        for name, tensor in channelwise:
+        names = collections.Counter(name for name, _, _ in channelwise)
+        for name, tensor, index in channelwise:
+            if (factors or {}).get((g, name)):
+                held_folds.add((g, name))
             if names[name] > 1 or (factors or {}).get((g, name), {}) is None:
                 # Two weights of one name: what the float file holds for that name, folded
                 # constant or none, is no evidence for either.
@@ -5124,13 +5298,32 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                 # as the file computes them, not as the GPTQ weight they matched.
                 if not np.array_equal(first, read):
                     differ.append({"tensor": name})
+                elif (g, tensor.Buffer()) in fold_of_buffer:
+                    read_as_fold[(g, index)] = fold_of_buffer[(g, tensor.Buffer())]
                 continue
+            if matched is not None:
+                read_as_fold[(g, index)] = fold_of_buffer[(g, tensor.Buffer())] = (
+                    matched["weight"], matched["factor"])
             if matched is not None:
                 rows_report["by_integers"] += 1
                 if matched["factor"] != 1.0:
                     rows_report["scaled"].append(matched)
             shipped.append((name, values))
         channelwise.clear()
+    for key in sorted(k for k, v in (factors or {}).items() if isinstance(k, tuple) and v):
+        if key not in held_folds:
+            other.append({"tensor": key[1], "subgraph": key[0], "fold_not_found": True})
+    for g, name in (factors or {}).get("not_bound") or ():
+        other.append({"tensor": name, "subgraph": g, "fold_not_bound": True})
+    # Every op that read a folded weight in the float file reads, here, a weight matched at one
+    # of its constants: a second copy of the weight left unfolded (GPTQ's values at 1) is no
+    # duplicate of the folded one.
+    for (g, op_name), reader in sorted(((factors or {}).get("consumers") or {}).items()):
+        weight, factor = read_as_fold.get(op_reads.get((g, op_name)), (None, None))
+        if factor is None or not any(abs(factor / c - 1.0) <= 1e-4
+                                     for c in reader["factors"].get(weight, ())):
+            other.append({"tensor": reader["tensor"], "subgraph": g, "op": op_name,
+                          "fold_not_read": True})
     return {"shipped": shipped, "other": other, "differ": differ,
             "by_other_rules": by_other_rules, "rounded": rounded}
 
@@ -5287,10 +5480,17 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
 def other_weights(rows):
     """The kinds of weight (`weight_audit`'s rows) that are not what the tuned int4 file holds: a
     fully connected one int4, in blocks unless blocks do not fit it or it is one block wide, then
-    channelwise; every other one int8. The host's `expected_weight` refuses a file for the same."""
+    channelwise; a constant batch matmul operand int4 channelwise; a convolution kernel float32
+    (one the audit could not read back to a constant, UNRESOLVED_KERNEL, is not); every other
+    one int8. The host's `expected_weight` refuses a file for the same (a test holds the two
+    to each other over every op the audit reads)."""
     wrong = []
     for op, dtype, quantized, blockwise, unaligned, single, *_, count in rows:
-        if op != "FULLY_CONNECTED":
+        if op in CONVOLUTION_KINDS:
+            wanted = ("FLOAT32", False, False)
+        elif op == "BATCH_MATMUL":
+            wanted = ("INT4", True, False)
+        elif op != "FULLY_CONNECTED":
             wanted = ("INT8", True, False)
         else:
             wanted = ("INT4", True, not (single or unaligned))
