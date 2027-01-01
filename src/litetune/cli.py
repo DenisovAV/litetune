@@ -1244,10 +1244,13 @@ def _add_convert_onnx(formats) -> None:
             "webgpu-* folder. A robot policy's directory (SmolVLA) is exported instead as one "
             "ONNX graph per recipe -- fp32, fp16 (float16 weights), int8 (8-bit MatMulNBits "
             "weights, computed in int8 at accuracy_level 4) or int4 (MatMulNBits, by GPTQ on the "
-            "split a tune output records) -- into <output-dir>/<recipe>/; a GR00T N1.7 "
-            "policy's as five graphs per recipe, embed, vision, llm, head_prefix and head_step; a "
-            "π0.5 policy's as four, embed, vision, prefix and step, the denoising loop run by "
-            "the host, its int4 rounded to nearest rather than by GPTQ. "
+            "split a tune output records, else on prepare's default split of the training dataset "
+            "the policy names) -- into "
+            "<output-dir>/<recipe>/; a GR00T N1.7 policy's as five graphs per recipe, embed, "
+            "vision, llm, head_prefix and head_step; a π0.5 policy's as four, embed, vision, "
+            "prefix and step, the denoising loop run by the host; a GR00T or π0.5 policy's int4 "
+            "by GPTQ graph by graph, each graph calibrated on the activations of the graphs "
+            "before it already quantized. "
             "A Whisper's (tiny, base or small) is exported as an encoder and a decoder per "
             "provider and precision, fp32, fp16, int8 or int4, into <output-dir>/<provider>-"
             "<precision>/. "
@@ -1485,9 +1488,14 @@ def _add_convert(sub) -> None:
             "its int4 recipes export nothing, and with fewer than 16 they fail. With "
             "--lora-slots (recipe dynamic_wi4b32_afp32): the rows the shared "
             "base is calibrated on, best the union of the training splits of the tasks its "
-            "adapters are for; without it, rows the model writes itself. A SmolVLA policy, for "
-            "int4: the split.json `prepare` wrote, whose training episodes give the 256 frames "
-            "GPTQ calibrates on; by default the split `tune` recorded"
+            "adapters are for; without it, rows the model writes itself. A VLA policy (SmolVLA, "
+            "pi0.5, GR00T N1.7), for int4: the split.json `prepare` wrote, whose training "
+            "episodes give the frames GPTQ calibrates on. Without it, the split `tune` recorded "
+            "beside a tune output; for a policy that is no tune output, the split `prepare` "
+            "makes with its defaults from the dataset the policy's train_config.json names. "
+            "Where none of these gives a split, int4 is not written and the other recipes are. "
+            "A split given here that cannot be read is an error: the run stops before it "
+            "converts anything"
         ),
     )
     convert.add_argument(
@@ -3318,18 +3326,6 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
     pi05 = vla_pi05.is_pi05_policy(Path(args.model))
     if args.npu:
         return _convert_vla_npu(args, groot, pi05)
-    if pi05 and args.calibration_data is not None:
-        # Refused rather than ignored: π0.5's int4 is rounded to nearest, GPTQ runs for SmolVLA.
-        raise vla_litert.VlaLitertConvertError(
-            f"--calibration-data: {args.model} is a π0.5 policy, whose int4 weights are rounded "
-            "to nearest; GPTQ, which reads it, runs for a SmolVLA policy's int4"
-        )
-    if groot and args.calibration_data is not None:
-        # Refused rather than ignored: GR00T's int4 is rounded to nearest, GPTQ runs for SmolVLA.
-        raise vla_litert.VlaLitertConvertError(
-            f"--calibration-data: {args.model} is a GR00T N1.7 policy, whose int4 weights are "
-            "rounded to nearest; GPTQ, which reads it, runs for a SmolVLA policy's int4"
-        )
     default_timeout = (
         vla_pi05.DEFAULT_TIMEOUT_S
         if pi05

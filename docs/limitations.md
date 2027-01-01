@@ -617,18 +617,22 @@ flags, and that bundle runs.
 
 ## SmolVLA
 
-- **int4 needs the policy's training split.** With it, int4 costs `lerobot/smolvla_libero` no
-  task success in LIBERO that resolves, in LiteRT or ONNX
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)); nor do fp32, fp16 and int8. GPTQ
-  calibrates on frames of the split's training episodes: `--calibration-data`, or the split `tune`
-  recorded; a policy with neither keeps at int8 the layers int4 holds there without a GPU and has
-  its other weights rounded to nearest, and the report says so, with `!` in place of ✓. In litetune 0.12, which kept no layer at
+- **int4 needs the policy's training split.** With it, the int4 files measured in LIBERO cost
+  `lerobot/smolvla_libero` no task success that resolves, in LiteRT (whose action expert was then
+  int8) and ONNX ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)); nor do fp32, fp16
+  and int8. GPTQ calibrates on frames of the split's training episodes: `--calibration-data`, or
+  the split `tune` recorded, or, for a Hub policy, the default split of the dataset its
+  `train_config.json` names. With none of these, or a named dataset that cannot be split, int4
+  is not written, the run's other recipes are, and the report says why and what to do. In
+  litetune 0.12, which kept no layer at
   int8 for accuracy, rounded int4 took task success from 0.8200 to 0.4475. `convert onnx` takes no
-  `--calibration-data`, so its `int4` is computed by GPTQ only for a `tune` output whose split is
-  on the machine; a Hub policy converted as it is gets rounded int4, with `!`. The tuned int4
-  needs a GPU with 14 GB free besides; without it more layers are int8 and the file is larger
+  `--calibration-data`; it calibrates on the split `tune` recorded or the training dataset's
+  default split. The tuned int4
+  needs a GPU with 14 GB free besides; without it the ONNX and LiteRT files are GPTQ's, untuned,
+  every linear layer four bits
   ([int4 by GPTQ for a VLA policy](formats.md#int4-by-gptq-for-a-vla-policy)). GR00T's and
-  π0.5's int4 is rounded to nearest, and says so the same way. `verify`
+  π0.5's int4 in `convert litertlm` and `convert onnx` is computed by GPTQ the same way, graph by
+  graph. `verify`
   prints a resolved cost under the status and, without `--max-conversion-cost`, still says
   `passed`.
 - **Task success is measured in LIBERO only, on Linux x86-64.** The closed loop runs LeRobot's
@@ -722,9 +726,9 @@ flags, and that bundle runs.
 - **GR00T's `tune` has run once, LoRA, on the LIBERO checkpoint's own data.** `full` has not
   run, and no run has trained a new embodiment. A LoRA run leaves the embodiment tables as they
   are, so it suits an embodiment the policy already has.
-- **GR00T's ONNX folder runs on ONNX Runtime's CPU execution provider only.** Its `int4` moves the
-  chained actions as far as LiteRT's int4 does (cosine 0.95 against the float policy on the parity
-  inputs). Its `int8` ran close to `fp32`'s speed on the one CPU measured (an x86 CPU, 4 threads:
+- **GR00T's ONNX folder runs on ONNX Runtime's CPU execution provider only.** Rounded to nearest,
+  its `int4` moved the chained actions as far as LiteRT's rounded int4 (cosine 0.95 against the
+  float policy on the parity inputs). Its `int8` ran close to `fp32`'s speed on the one CPU measured (an x86 CPU, 4 threads:
   3.10 s an observation against 2.95 s); 0.12.3's `int8`, with `accuracy_level` unset, took
   10.17 s. In LIBERO no
   recipe's cost resolved at 100 episodes a side (MEASUREMENTS.md *GR00T N1.7 as ONNX*). The policy's tokenizer,
@@ -741,7 +745,7 @@ flags, and that bundle runs.
   of −0.0125 ±0.0177 and −0.0050 ±0.0170, inside the interval
   ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-π05-in-libero)). Offline on the CPU, LiteRT's int8 moved the normalised
   actions by 0.0118 on average and ONNX's by 0.0038, about three times as far; in robot units
-  2.6e-3 against 1.3e-3, twice as far. int4 is rounded to nearest, and its chain at
+  2.6e-3 against 1.3e-3, twice as far. Rounded to nearest, int4's chain at
   convert moved by 35% (ONNX) and 48% (LiteRT) of the mean action, against 3.2% and 19% at int8.
   The closed loop asks LeRobot for 10 of each chunk's 50 actions, as LeRobot's LIBERO evaluation
   of this checkpoint does.

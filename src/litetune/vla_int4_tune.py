@@ -1,14 +1,14 @@
-"""Tuning after GPTQ: what lets SmolVLA's `int4` do without layers kept at int8.
+"""Tuning after GPTQ: what brings SmolVLA's four-bit actions near the float policy's.
 
-GPTQ alone leaves a four-bit SmolVLA whose actions are too far from the float policy's, so without
-a GPU `int4` keeps some layers at int8 (`vla_litert.PROTECTED_INT8`). Where the export environment
-sees a GPU, the script of `convert litertlm` or `convert onnx` puts every linear layer on the
-four-bit grid of its format instead (LiteRT's blocks of 32 cannot hold SmolVLA's 720-wide layers,
-which stay int8 there) and tunes what is not an integer: the grids' scales, one bias
-per output, and the norms. The integers stay GPTQ's. The teacher is the float policy itself: on
-frames of the split's training episodes and the same noise, the loss is the distance between the
-two policies' action chunks. No label is read, and no recipe name or flag is added: `int4` is this
-where it can run and the int4/int8 mix where it cannot, and the report says which and why.
+Without a GPU, `int4` is GPTQ's alone, every linear layer four bits in either format. Where the
+export environment sees a GPU, the script of `convert litertlm` or `convert onnx` puts every
+linear layer on the four-bit grid of its format by GPTQ (LiteRT's blocks of 32 cannot hold
+SmolVLA's 720-wide layers, which are int4 with one scale a row there) and tunes what is not an
+integer: the grids' scales, one bias per output, and the norms.
+The integers stay GPTQ's. The teacher is the float policy itself: on frames of the split's
+training episodes and the same noise, the loss is the distance between the two policies' action
+chunks. No label is read, and no recipe name or flag is added: `int4` is this where it can run
+and the untuned file where it cannot, and the report says which and why.
 
 On lerobot/smolvla_libero the tuned files completed 0.8400 (ONNX) and 0.8425 (LiteRT) of 400
 LIBERO episodes against 0.8350 for float32 (MEASUREMENTS.md, "int4 tuned on a GPU").
@@ -47,9 +47,9 @@ TUNING: Final[Mapping[str, Any]] = {
 }
 
 
-# The share of the script's time limit tuning may take: the rest is for the mix, should the tuned
-# file not be kept. Its GPTQ took 4798 s on a Mac mini's CPU (MEASUREMENTS.md, "int4 with int8
-# layers").
+# The share of the script's time limit tuning may take: the rest is for the untuned file, should
+# the tuned file not be kept. Its GPTQ took 4798 s on a Mac mini's CPU (MEASUREMENTS.md, "int4
+# with int8 layers").
 TIME_SHARE: Final = 0.5
 
 
@@ -70,12 +70,12 @@ def tuned(record: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
 
 
 def tuning_note(record: Mapping[str, Any]) -> str:
-    """What the int4 check adds about tuning: what it did, or why some layers stayed at int8."""
+    """What the int4 check adds about tuning: what it did, or why not."""
     said = record.get("tuning")
     if not isinstance(said, dict):
         return ""
     if said.get("tuned") is not True:
-        return f"; not tuned, so more layers are int8: {said.get('reason')}"
+        return f"; not tuned: {said.get('reason')}"
     return (
         f"; tuned on {said.get('device')} for {said.get('steps')} steps on "
         f"{said.get('fit_frames')} frames of {said.get('fit_episodes')} training episodes: "
@@ -102,7 +102,7 @@ PACE_STEPS = 10
 
 
 class NotTuned(Exception):
-    """Why int4 keeps some layers at int8 on this machine or with these frames."""
+    """Why int4 is not tuned on this machine or with these frames."""
 
 
 def available_memory():
@@ -305,24 +305,28 @@ def layer_statistics(torch, policy, batch, index, size, device, seed):
 def grids(np, core, weights, hessians, target, block):
     """Every weight (N, K) on four bits by GPTQ, each from the float policy's own Hessian.
     `target` "onnx": blocks of `block` with zero points, {"q", "z", "s"}. "litert": symmetric
-    blocks of `core.GROUP`; a width it does not divide is int8 and one block wide is int4, both
-    one scale a row, {"w": values on that grid}, as `VLA_INT4`'s rules write them."""
+    blocks of `core.GROUP`; a width it does not divide, or one block wide, is int4 with one scale
+    a row, {"w": values on that grid}, as `VLA_INT4`'s rules write them. Layers whose Hessians
+    are equal, every entry (those that read one input), share one inverse."""
     import hashlib
 
-    out, factors = {}, {}
+    out = {}
     shared = {}
     for name in weights:
-        h = hessians[name]
-        shared.setdefault(hashlib.sha256(np.diag(h).tobytes()).hexdigest(), []).append(name)
+        h = np.ascontiguousarray(hessians[name])
+        key = hashlib.sha256(memoryview(h)).hexdigest() + str(h.shape) + str(h.dtype)
+        shared.setdefault(key, []).append(name)
     for names in shared.values():
         h = hinv = None
         for name in names:
             w = weights[name]
             k = w.shape[1]
             if target == "litert" and (k % core.GROUP or k == core.GROUP):
-                top = 127 if k % core.GROUP else 7
-                s = np.maximum(np.abs(w).max(axis=1, keepdims=True), 1e-12) / np.float32(top)
-                out[name] = {"w": (np.clip(np.rint(w / s), -top, top) * s).astype(np.float32)}
+                if hinv is None:
+                    hinv = core.inverse_factor(hessians[name])
+                q, s = core.gptq_rows(w, hessians[name], hinv=hinv)
+                q, s, _ = core.make_recoverable_rows(q, s, w)
+                out[name] = {"w": core.dequantize_rows(q, s)}
                 continue
             if hinv is None:
                 h = padded_square(np, hessians[name], block)
@@ -662,13 +666,13 @@ def put_tuned(torch, np, core, policy, tuned):
 
 
 def tune_or_reason(torch, np, load_policy, cal, target, block):
-    """`tuned_int4`, or why the int4/int8 mix is made instead: (tuned or None, record). A failure
+    """`tuned_int4`, or why the untuned file is made instead: (tuned or None, record). A failure
     here never stops a conversion."""
     try:
         out = tuned_int4(torch, np, gptq_core(), load_policy, cal, target, block)
     except NotTuned as exc:
         out = None, {"tuned": False, "reason": without_paths(str(exc))}
-    except Exception as exc:  # noqa: BLE001 -- the mix is made instead, saying why
+    except Exception as exc:  # noqa: BLE001 -- the untuned file is made instead, saying why
         out = None, {"tuned": False,
                      "reason": without_paths(f"tuning failed: {type(exc).__name__}: {exc}")[:600],
                      "traceback": [f"{os.path.basename(f.filename)}:{f.lineno} {f.name}"

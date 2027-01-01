@@ -7288,7 +7288,7 @@ with the single-block rule); fp32, fp16 and int8 are byte for byte the files ver
 the Mac below.
 
 int4 made from the policy's training split showed no loss of task success that this protocol
-resolves, in LiteRT and in ONNX, in both of the forms `convert` writes (the files LIBERO ran came
+resolves, in LiteRT and in ONNX, in both of the forms `convert` wrote in litetune 0.13.0 to 0.13.3 (the files LIBERO ran came
 from the development scripts these forms come from; how near `convert`'s own are, in
 [int4 tuned on a GPU](#int4-tuned-on-a-gpu)): every linear layer int4 by
 GPTQ where the format's blocks hold it, with the scales, biases and norms tuned on a GPU; and some
@@ -7301,7 +7301,8 @@ two forms come first, against a float reference run on 2026-12-20 with lerobot 0
 
 ### int4 tuned on a GPU
 
-`convert`'s `int4` for a SmolVLA policy on a machine with a GPU: every linear layer int4 by GPTQ
+`convert`'s `int4` for a SmolVLA policy on a machine with a GPU, as litetune 0.13.0 to 0.13.3
+wrote it: every linear layer int4 by GPTQ
 (in LiteRT all but the 720-wide ones, which blocks of 32 cannot hold and which are int8), then the scales, the biases and the norms tuned to the float policy's actions
 ([how](docs/formats.md#int4-by-gptq-for-a-vla-policy)). `lerobot/smolvla_libero`, 400 episodes a
 side, against the float reference of [int4 with int8 layers](#int4-with-int8-layers), run on the
@@ -7337,8 +7338,8 @@ same host and versions:
 
 ### int4 with int8 layers
 
-`convert`'s `int4` for a SmolVLA policy on a machine without a GPU, in LiteRT and in ONNX: the vision
-encoder, the first eight
+`convert`'s `int4` for a SmolVLA policy on a machine without a GPU, in LiteRT and in ONNX, as
+litetune 0.13.0 to 0.13.3 wrote it: the vision encoder, the first eight
 text layers and the projections `state_proj`, `action_in_proj` and `action_time_mlp_in` at int8 (131
 linear layers), the rest int4 by GPTQ (in LiteRT the 720-wide layers int8, as in every int4).
 `lerobot/smolvla_libero`, the LIBERO protocol of
