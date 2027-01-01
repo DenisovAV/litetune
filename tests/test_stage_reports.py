@@ -1815,3 +1815,27 @@ def test_an_int4_tuning_step_s_failure_and_its_stderr_tail_are_masked(tmp_path, 
 def test_a_later_token_name_on_the_line_is_read_after_one_without_a_value():
     said = envs._masked_values("token id 5, HF_TOKEN abcdEF12345678 tail")
     assert said == "token id 5, HF_TOKEN ***", said
+
+
+def test_a_tower_types_read_masks_the_stderr_line_it_quotes(tmp_path):
+    from litetune import tower_types
+
+    artifact = tmp_path / "model.litertlm"
+    artifact.write_bytes(b"x")
+    said = tower_types.read(_FailingEnv(_TRACEBACK), artifact, "fp32", {})
+    assert not said.passed and _TOKEN_34[3:] not in said.detail, said.detail
+    assert "token=***" in said.detail
+
+
+def test_a_tower_types_report_too_deep_for_json_reads_in_one_line(tmp_path):
+    from litetune import tower_types
+
+    class Deep:
+        def run(self, argv, timeout=None, env=None):
+            Path(argv[3]).write_text('{"a":' * 100_000 + "1" + "}" * 100_000, encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+    artifact = tmp_path / "model.litertlm"
+    artifact.write_bytes(b"x")
+    said = tower_types.read(Deep(), artifact, "fp32", {})
+    assert not said.passed and said.detail.startswith("the weight types could not be read")
