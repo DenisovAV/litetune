@@ -12,14 +12,14 @@ Each kind of program ran on an Apple M5 Pro Mac, TypeScript's in Chrome:
 | what you ship | languages |
 |---|---|
 | `.litertlm`: a prompt, a picture, a tool call, a sentence to a vector | Python, Dart, Swift, Kotlin, TypeScript, C++ |
-| ONNX folder: a prompt, a tool call | Python, Dart, Swift, Kotlin, C++ |
-| ONNX folder: a picture, a recording | Python, Swift, Kotlin, C++ |
+| ONNX folder: a prompt | Python, Dart, Swift, Kotlin, C++ |
+| ONNX folder: a tool call, a picture, a recording | Python, Swift, Kotlin, C++ |
 | bge-small-en-v1.5's ONNX graph | Python, Dart, Kotlin, TypeScript |
 | a Whisper's `.tflite` | Python, Dart, TypeScript |
 | SmolVLA's and π0.5's `.tflite` and ONNX graphs | Python |
 
 In Dart, a `.litertlm` runs with [`litertlm_dart`](https://pub.dev/packages/litertlm_dart)
-alone, in a Dart program or a Flutter app, and an ONNX folder in a Flutter app with
+alone, in a Dart program or a Flutter app, and an ONNX folder in a Flutter app, for text, with
 [`flutter_edge_ai`](https://pub.dev/packages/flutter_edge_ai) and its ONNX engine.
 
 ## Choose a runtime
@@ -27,7 +27,7 @@ alone, in a Dart program or a Flutter app, and an ONNX folder in a Flutter app w
 | what you ship | runtime | in Dart and Flutter | backends |
 |---|---|---|---|
 | `.litertlm` ([`convert litertlm`](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)) | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | [`litertlm_dart`](https://pub.dev/packages/litertlm_dart), in a Dart program or a Flutter app; or the [`flutter_edge_ai`](https://pub.dev/packages/flutter_edge_ai) plugin (formerly flutter_gemma) with [`flutter_edge_ai_litertlm`](https://pub.dev/packages/flutter_edge_ai_litertlm) | CPU, GPU; an NPU for a file compiled for one ([NPU targets](formats.md#npu-targets)) |
-| ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | `flutter_edge_ai` with [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx), text and tool calls from a `cpu-*` folder | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
+| ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | `flutter_edge_ai` with [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx), text from a `cpu-*` folder | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
 | bge-small-en-v1.5's `.litertlm` or ONNX graph (`model.onnx`) ([bge-small-en-v1.5](models.md#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint)) | LiteRT-LM's `EmbeddingEngine` for the `.litertlm`; ONNX Runtime for `model.onnx`, one graph rather than an onnxruntime-genai folder | the `.litertlm` with `litertlm_dart`'s `EmbeddingEngine`; `model.onnx` with `flutter_edge_ai_onnx`'s embedding backend. A decider is trained for `flutter_edge_ai`'s `EmbeddingModel.createDecider` | `.litertlm`: CPU, GPU, and the CPU in a browser (`backend: Backend.CPU`); `model.onnx`: CPU, WebGPU |
 | `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | Google's prebuilt builds apply the file: LiteRT-LM 0.20.0's and 0.21.0's PyPI wheels and the C API library in LiteRT-LM's v0.20.1 release; so do litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport). A build from the public v0.20.0, v0.20.1 or v0.21.0 source refuses it ("Lora is not supported.", `resource_manager.cc`) | through litertlm_dart 0.20.1, in a Flutter app on a phone, with q, k, v, o files on bases with attention slots | CPU, and that phone's GPU, for those files; a Mac's CPU and GPU through the v0.20.1 C API library; `verify --lora-file` measures on the CPU |
 | a Whisper's `.litertlm` (`<precision>/model.litertlm`, the graph, its speech-to-text metadata and the tokenizer, with the tokenizer and processor files beside it), that graph as a bare `<precision>/model.tflite` (`convert tflite`), or ONNX folder ([a Whisper](formats.md#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx)) | [LiteRT](https://github.com/google-ai-edge/LiteRT)'s CompiledModel for the graph the app copies out of the `.litertlm`, or for the bare `model.tflite`; onnxruntime-genai for the ONNX folder | [`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) loads `model.tflite` with `tokenizer.json`; its Whisper profile calls the graph's two signatures, `encode` and `decode` | `.litertlm`: CPU; the same graph as a bare `model.tflite`: CPU and a Mac's Metal GPU, all four precisions ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-whisper-files-on-a-mac-metal-gpu)); ONNX: CPU, CUDA, WebGPU |
@@ -146,8 +146,7 @@ of each is Google's, from the
   for Android, Linux, macOS and Windows. The C++ programs on the model pages call it, with no
   build of LiteRT-LM. On macOS, link `liblitert-lm.so` to `liblitert-lm.dylib` beside it: the
   library names itself that way. Open the conversation with a configuration, an empty one is
-  enough, when a message carries a picture: without one the picture is refused
-  (`c/conversation.cc` at v0.21.0). The macOS library of the v0.20.1 release applied a LoRA
+  enough, when a message carries a picture (`c/conversation.cc` at v0.21.0). The macOS library of the v0.20.1 release applied a LoRA
   file to its base on a Mac's CPU and GPU as the Python package does
   ([MEASUREMENTS.md](../MEASUREMENTS.md#lora-files-on-one-base), *Through the C API in
   LiteRT-LM's release*);
@@ -180,7 +179,7 @@ loads, on the execution provider it was built for: litetune builds and verifies
 `cpu-*`, `cuda-*` and `webgpu-*` folders, one per provider.
 In a Flutter app, flutter_edge_ai's ONNX package,
 [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx), runs a `cpu-*`
-folder: a chat and FunctionGemma's tool calls
+folder as a chat
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 [onnxruntime-genai's v0.20.0 release](https://github.com/microsoft/onnxruntime-genai/releases/tag/v0.20.0)
 has the libraries and headers for C and C++, which Swift calls through the C header, and the
@@ -254,17 +253,22 @@ or, with `--backend gpu`, the GPU.
 
 ## Decision models and prompt modes
 
-A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, experimental in
-2.9.6 (its README), which reads the calibration out of the `.litertlm`
+A decision model carries its question, options and calibration inside the `.litertlm`
 ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an
-embedding model's file, EmbeddingGemma 2's or bge-small-en-v1.5's, for its `EmbeddingModel.createDecider`
+embedding model's file, EmbeddingGemma 2's or bge-small-en-v1.5's, is for flutter_edge_ai's
+`EmbeddingModel.createDecider`
 ([Decisions on an embedding model](tasks.md#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 The section's `method` says how its options were scored: `rewind`, one session
 rewound to the prompt after each option, or `fresh_engine`, each option on an Engine
-and session of its own, never rewound. A decider has to score them that way;
-flutter_edge_ai 2.9.6's scores by `rewind`. Qwen 3.5's, LFM2's and LFM2.5's sections say `fresh_engine`, because a rewound session
-keeps their recurrent and short-convolution state
+and session of its own, never rewound. Qwen 3.5's, LFM2's and LFM2.5's sections say
+`fresh_engine`, because a rewound session keeps their recurrent and short-convolution state
 ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
+
+- **`rewind`**: flutter_edge_ai's `InferenceModel.createDecider` (2.9.6, experimental)
+  scores the options from the section and applies its calibration.
+- **`fresh_engine`**: use the call `bundle` prints, in `contract.json` as `decision.dart`.
+  It sends the same prompt and the model writes the option's id, without a probability, so
+  the abstain threshold is not applied.
 
 A model trained on prompts the app renders (`prerendered`) has to be called that way, and a tool-calling model
 measured through the runtime's tool path has to be served the way it was measured:
@@ -299,16 +303,15 @@ Qwen3.5-0.8B, -2B, -4B, -9B, -27B and -35B-A3B — needs four things of the app,
   Gemma 4 and Bolt), which from LiteRT-LM 0.21.0 build their grammar through
   LLGuidance from whichever tokenizer the bundle carries; through 0.20.0 Gemma 4's
   and Bolt's Hugging Face tokenizer got none. LFM's, Qwen's and Qwen 3.5's readers
-  have no grammar: with it on, LiteRT-LM 0.21.0 decodes an LFM bundle without one
-  after a warning (0.20 refused the conversation), and Qwen's and Qwen 3.5's as with
-  it off.
+  have no grammar: with it on, use LiteRT-LM 0.21.0 or later for an LFM bundle, which it
+  decodes without one after a warning; Qwen's and Qwen 3.5's decode as with it off.
 
 It is served as it was measured by:
 
 LiteRT-LM's Python API, as
-`create_conversation(tools=...)` handed each entry of the bundle's
-`declarations.json` whole, `{"type": "function", ...}` — which is how `verify`
-asks. A Python function handed as a tool gets a schema the binding writes
+`create_conversation(tools=...)` handed one `litert_lm.Tool` for each entry of the bundle's
+`declarations.json`, whose `get_tool_description` returns the entry whole,
+`{"type": "function", ...}` — which is how `verify` asks. A Python function handed as a tool gets a schema the binding writes
 itself, and does not render what was trained. Constrained decoding is off
 unless you pass a `ConstrainedDecodingConfig` that enables it. Automatic tool
 calling is on unless you turn it off: with it on, the binding runs the tools
@@ -342,5 +345,8 @@ its former name it took this path from flutter_gemma core 1.8.4 with
 `flutter_gemma_litertlm` 1.7.1; releases before core 1.8.4 rendered FunctionGemma's
 declarations in Dart, so serve it from a later one. On a bundle typed `lfm2` use LiteRT-LM
 0.21.0 or later with tools: it decodes the reply without a grammar after a warning
-(`lfm2_data_processor.cc:52-55`), where 0.20 refused a conversation with constrained decoding
-on.
+(`lfm2_data_processor.cc:52-55`).
+
+On Swift, an `OpenApiTool` whose `getToolDescriptionJsonString` returns each entry's
+`function` object, in the file's order, as on Kotlin; `automaticToolCalling: false` in the
+`ConversationConfig` hands you the call.

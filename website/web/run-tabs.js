@@ -4,7 +4,8 @@
 //
 // The language is, in this order: ?lang= in the address, the one last clicked
 // on any model page, the first. ?format= opens a format. A click puts both in
-// the address, so the address names what is on screen.
+// the address, and in the page's links to its own sections, so the address
+// names what is on screen.
 (function () {
   var root = document.querySelector('.run-it');
   if (!root) return;
@@ -17,14 +18,9 @@
   function store(name) {
     try { localStorage.setItem(KEY, name); } catch (e) { /* not kept */ }
   }
-  function address(name, value) {
-    var url = new URL(location.href);
-    url.searchParams.set(name, value);
-    history.replaceState(history.state, '', url);
-  }
-
   // Makes tabs of `panels` ([data-tab], [data-label], a heading of their own)
-  // and returns select(name): the tab of that name, or the first.
+  // and returns select(name): opens the tab of that name, or the first, and
+  // returns the name of the one it opened.
   function tabs(panels, label, prefix, before, chosen) {
     var list = document.createElement('div');
     list.className = 'run-tabs';
@@ -65,6 +61,7 @@
         buttons[i].setAttribute('aria-selected', String(i === found));
         buttons[i].tabIndex = i === found ? 0 : -1;
       });
+      return panels[found].dataset.tab;
     };
   }
 
@@ -75,26 +72,48 @@
   }
 
   var formats = children(root, 'run-format');
-  var languages = formats.map(function (format) {
-    var box = format.querySelector('.run-languages');
-    return tabs(children(box, 'run-language'), 'Language', 'run-' + format.dataset.tab + '-', box.firstChild, function (name) {
+  var format = formats[0].dataset.tab; // the format on screen
+  var language = {}; // the language on screen, by format
+  var selects = {};
+  formats.forEach(function (panel) {
+    var box = panel.querySelector('.run-languages');
+    selects[panel.dataset.tab] = tabs(children(box, 'run-language'), 'Language', 'run-' + panel.dataset.tab + '-', box.firstChild, function (name) {
       store(name);
-      address('lang', name);
       show(name);
+      address();
     });
   });
   // Every format follows the language: one that lacks it shows its first.
   function show(name) {
-    languages.forEach(function (select) { select(name); });
+    Object.keys(selects).forEach(function (key) { language[key] = selects[key](name); });
   }
   show(query.get('lang') || stored());
 
   if (formats.length > 1) {
     var select = tabs(formats, 'Format', 'run-', formats[0], function (name) {
-      address('format', name);
-      select(name);
+      format = select(name);
+      address();
     });
-    select(query.get('format'));
+    format = select(query.get('format'));
+  }
+
+  // Puts the format and the language on screen in the address.
+  function address() {
+    var url = new URL(location.href);
+    url.searchParams.set('format', format);
+    url.searchParams.set('lang', language[format]);
+    history.replaceState(history.state, '', url);
+    links();
+  }
+  // A link to a section of this page keeps them, and so does not load it again.
+  function links() {
+    Array.prototype.forEach.call(document.querySelectorAll('a[href*="#"]'), function (link) {
+      if (link.origin === location.origin && link.pathname === location.pathname) link.search = location.search;
+    });
+  }
+  if (query.has('lang') || query.has('format')) {
+    address();
+    document.addEventListener('DOMContentLoaded', links);
   }
 
   // A copy button on each block.

@@ -13,6 +13,9 @@ dependencies:
 
 dev_dependencies:
   test: ^1.25.0
+  # `test/run_tabs_browser_test.dart`, which runs `web/run-tabs.js` in Chrome.
+  stream_channel: ^2.1.0
+  web: ^1.1.0
   build_runner: ^2.10.0
   build_web_compilers: ^4.8.0
   jaspr_builder: ^0.23.1

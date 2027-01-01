@@ -75,8 +75,8 @@ well have a field called `name`. Every row gives the same schema: a split is one
 contract, and `prepare` refuses rows that give two. The prompt is yours, as
 for any text task: litetune does not put the schema into it.
 
-- **`prepare`** takes the keywords of flutter_edge_ai's `ResponseFormat.jsonSchema`:
-  `type`, `properties`, `required`,
+- **`prepare`** takes the keywords of flutter_edge_ai's
+  `ResponseFormat.jsonSchema`: `type`, `properties`, `required`,
   `additionalProperties: false`, `items`, `enum`, `const`,
   `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
   annotations `title`, `description` and `examples`, and, litetune's own
@@ -404,12 +404,13 @@ passes the declarations to onnxruntime-genai and reads the calls out of the repl
 
 A decision model answers a question about a text with one of a fixed list of
 options: which emotion, which support issue, yes or no. It is an ordinary
-`.litertlm`, made for flutter_edge_ai's `InferenceModel.createDecider`
-(experimental in 2.9.6), which scores every option's log-probability through the
-runtime instead of letting the model generate. litetune trains it,
-measures it the way `createDecider` uses it, and writes the question, the
-options and the calibration into the `.litertlm` itself. Nothing ships beside
-it.
+`.litertlm`. litetune trains it, measures it by scoring every option's
+log-probability through the runtime, and writes the question, the options, the
+calibration and how the options were scored into the `.litertlm` itself. Nothing
+ships beside it. An app makes its decider from a file scored by `rewind` with
+flutter_edge_ai's `InferenceModel.createDecider` (2.9.6, experimental), which scores
+the options the same way. With a `fresh_engine` file, such as Qwen 3.5's or LFM2's, it
+runs the call `bundle` prints, and the model writes the option's id.
 
 Rows carry the text and the option it should get; `questions.json` names the
 question and the options, in the order the prompt lists them:
@@ -534,7 +535,8 @@ What each stage does differently for a decision:
   section, and one whose error-budget threshold was not certified, or was
   verified before thresholds were certified, has none it may ship: bundle
   refuses both whatever their status, bundling nothing (exit 4). With the
-  section, the app makes its decider from the file:
+  section, `bundle` prints the call for the file. For one scored by `rewind`, as
+  Gemma 3's is, the app makes its decider from it:
 
   ```dart
   // ignore_for_file: experimental_member_use
@@ -561,7 +563,10 @@ temperature, the threshold and the `none_option` come from the section, through
 `flutter_edge_ai_litertlm` it scores natively, on the CPU and the GPU, a file whose
 section's `method` is `rewind`
 ([Decision models and prompt modes](apps.md#decision-models-and-prompt-modes)). Load the
-model with `PreferredBackend.cpu` for the calibration as it was fitted.
+model with `PreferredBackend.cpu` for the calibration as it was fitted. For a
+`fresh_engine` file, use the call `bundle` prints: it sends the same prompt and the model
+writes the option's id. That reply carries no probability, so the abstain threshold is not
+applied.
 
 What has and has not been measured:
 

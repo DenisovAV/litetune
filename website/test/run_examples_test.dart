@@ -155,6 +155,92 @@ void main() {
       }
     });
 
+    test('every program loads what Hugging Face has', () {
+      // What huggingface.co/litetune published, from its API (2027-01-01).
+      final live =
+          jsonDecode(
+                File('test/fixtures/published_files.json').readAsStringSync(),
+              )
+              as Map<String, dynamic>;
+      for (final MapEntry(key: (slug, format), value: published)
+          in kPublishedFiles.entries) {
+        final where = '$slug, ${format.name}';
+        final run = bySlug[slug]!;
+        final repo = live['litetune/${published.repo}'] as Map<String, dynamic>;
+        expect(repo['base_model'], run.hubId, reason: where);
+        final files = {
+          for (final file in (repo['files'] as List).cast<String>())
+            '/path/to/${published.repo}/$file',
+        };
+        // What the folder needs for the runtime that loads it whole.
+        final needed = switch ((format, runInputOf(run))) {
+          (ModelFormat.onnx, RunInput.observation) => [
+            if (graphsOf(run) == 1) 'model.onnx',
+          ],
+          (ModelFormat.onnx, RunInput.clip) => [
+            'genai_config.json',
+            'encoder.onnx',
+            'decoder.onnx',
+          ],
+          (ModelFormat.onnx, _) => ['genai_config.json', 'model.onnx'],
+          (ModelFormat.litert, RunInput.clip) => [
+            'model.tflite',
+            'tokenizer.json',
+            'preprocessor_config.json',
+          ],
+          (ModelFormat.litert, _) => [if (graphsOf(run) == 1) 'model.tflite'],
+          (ModelFormat.litertLm, _) => ['model.litertlm'],
+        };
+        final folder = '/path/to/${published.repo}/${published.folder}';
+        final extension = format == ModelFormat.onnx ? '.onnx' : '.tflite';
+        for (final name in needed) {
+          expect(files, contains('$folder/$name'), reason: where);
+        }
+        if (graphsOf(run) > 1) {
+          expect(
+            files.where(
+              (f) => f.startsWith('$folder/') && f.endsWith(extension),
+            ),
+            hasLength(graphsOf(run)),
+            reason: where,
+          );
+        }
+        for (final language in kRunLanguages[(format, runInputOf(run))]!) {
+          final code = exampleOf(run, format, language).code.code;
+          for (final match in RegExp(
+            '/path/to/${RegExp.escape(published.repo)}[^"\')]*',
+          ).allMatches(code)) {
+            expect(
+              files.any((f) => f == match[0] || f.startsWith('${match[0]}/')),
+              isTrue,
+              reason: '$where, ${language.name}: ${match[0]}',
+            );
+          }
+        }
+      }
+    });
+
+    test('every repository on Hugging Face has its page and its format', () {
+      final live =
+          jsonDecode(
+                File('test/fixtures/published_files.json').readAsStringSync(),
+              )
+              as Map<String, dynamic>;
+      expect(
+        {for (final files in kPublishedFiles.values) 'litetune/${files.repo}'},
+        {
+          for (final MapEntry(key: repo, value: entry) in live.entries)
+            if (!kNoRunExample.contains(
+              runs
+                  .where((r) => r.hubId == (entry as Map)['base_model'])
+                  .single
+                  .slug,
+            ))
+              repo,
+        },
+      );
+    });
+
     test('every published repository belongs to a card and its format', () {
       for (final (slug, format) in kPublishedFiles.keys) {
         expect(exampleFormatsOf(bySlug[slug]!), contains(format), reason: slug);
@@ -170,6 +256,106 @@ void main() {
           !RegExp(r'^(no|refused)\b').hasMatch(cell.trim()),
           reason: '$slug: images = $cell',
         );
+      }
+    });
+  });
+
+  group('docs/apps.md', () {
+    final apps = docsMarkdown['apps']!;
+
+    test('lists the languages the pages have', () {
+      const inputs = {
+        'a prompt': RunInput.text,
+        'a picture': RunInput.picture,
+        'a tool call': RunInput.toolCall,
+        'a recording': RunInput.clip,
+        'a sentence to a vector': RunInput.sentence,
+      };
+      const rows = {
+        "bge-small-en-v1.5's ONNX graph": [
+          (ModelFormat.onnx, RunInput.sentence),
+        ],
+        "a Whisper's `.tflite`": [(ModelFormat.litert, RunInput.clip)],
+        "SmolVLA's and π0.5's `.tflite` and ONNX graphs": [
+          (ModelFormat.litert, RunInput.observation),
+          (ModelFormat.onnx, RunInput.observation),
+        ],
+      };
+      final table = apps
+          .split('| what you ship | languages |\n|---|---|\n')[1]
+          .split('\n\n')
+          .first;
+      final listed = <(ModelFormat, RunInput), List<String>>{};
+      for (final line in table.split('\n')) {
+        final [_, what, languages, _] = line.split('|');
+        final name = what.trim();
+        final kinds =
+            rows[name] ??
+            [
+              for (final input in name.split(': ')[1].split(', '))
+                (
+                  name.startsWith('`.litertlm`')
+                      ? ModelFormat.litertLm
+                      : ModelFormat.onnx,
+                  inputs[input]!,
+                ),
+            ];
+        for (final kind in kinds) {
+          expect(listed, isNot(contains(kind)), reason: line);
+          listed[kind] = languages.trim().split(', ');
+        }
+      }
+      expect(listed, {
+        for (final MapEntry(:key, :value) in kRunLanguages.entries)
+          key: [for (final language in value) language.label],
+      });
+    });
+
+    test('names what the address takes', () {
+      final text = apps.replaceAll('\n', ' ');
+      final languages = [for (final l in RunLanguage.values) '`${l.name}`'];
+      expect(
+        text,
+        contains(
+          '`?lang=` is ${languages.take(languages.length - 1).join(', ')} '
+          'or ${languages.last}',
+        ),
+      );
+      expect(
+        {
+          for (final m in RegExp(
+            r'`&format=` is (.*?)\.(?: |$)',
+          ).firstMatch(text)![1]!.split(RegExp(', | or ')))
+            m,
+        },
+        {for (final f in ModelFormat.values) '`${RunIt.formatParameter(f)}`'},
+      );
+    });
+
+    test('shows the pages\' Dart, at the versions they install', () {
+      final blocks = [
+        for (final m in RegExp(
+          r'```dart\n(.*?)\n```',
+          dotAll: true,
+        ).allMatches(apps))
+          m[1],
+      ];
+      // A card with no published file has the paths of the docs.
+      final run = bySlug['gemma-3-1b']!;
+      for (final format in [ModelFormat.litertLm, ModelFormat.onnx]) {
+        final example = exampleOf(run, format, RunLanguage.dart);
+        expect(blocks, contains(example.code.code), reason: format.name);
+      }
+      final versions = RegExp(r'`(\w+): \^(\d+\.\d+\.\d+)`');
+      final named = {for (final m in versions.allMatches(apps)) (m[1]!, m[2]!)};
+      for (final package in [
+        'litertlm_dart',
+        'flutter_edge_ai',
+        'flutter_edge_ai_onnx',
+      ]) {
+        expect(named.where((n) => n.$1 == package), {
+          (package, kRunPackages[package]!),
+        });
       }
     });
   });

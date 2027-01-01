@@ -153,6 +153,13 @@ jobs:
         working-directory: website
         run: dart test
 
+      # `web/run-tabs.js` on rendered model pages, in the Chrome the runner
+      # image carries. `dart test` above leaves it out: the file is
+      # `@TestOn('browser')`.
+      - name: Test the tabs of Run it in your app, in Chrome
+        working-directory: website
+        run: dart test -p chrome test/run_tabs_browser_test.dart
+
       - name: Build
         working-directory: website
         run: |

@@ -103,8 +103,8 @@ const Map<(ModelFormat, RunInput), List<RunLanguage>> kRunLanguages = {
 };
 
 /// A model's converted files on Hugging Face: the repository under
-/// `litetune/` and the folder an example loads, the smallest one that runs on
-/// a CPU.
+/// `litetune/` and the folder an example loads: the one its program ran on,
+/// where the model's own was run.
 typedef PublishedFiles = ({String repo, String folder});
 
 /// The repositories, by card slug and format. A model with none here is run
@@ -293,8 +293,8 @@ List<RunFormat> runFormatsOf(MeasuredRun run) {
     for (final format in exampleFormatsOf(run))
       (
         format: format,
-        label: _formatLabel(format, input),
-        says: _says(format, input),
+        label: _formatLabel(format, input, graphs: graphsOf(run)),
+        says: _says(format, input, graphs: graphsOf(run)),
         get: switch (kPublishedFiles[(run.slug, format)]) {
           final files? =>
             'pip install huggingface_hub\n'
@@ -310,23 +310,37 @@ List<RunFormat> runFormatsOf(MeasuredRun run) {
   ];
 }
 
-String _formatLabel(ModelFormat format, RunInput input) => switch (format) {
+/// How many files a recipe of [run] is, in either format: π0.5's four graphs
+/// run one after another (docs/formats.md, *A VLA policy*).
+int graphsOf(MeasuredRun run) => run.slug == 'pi05' ? 4 : 1;
+
+String _formatLabel(
+  ModelFormat format,
+  RunInput input, {
+  required int graphs,
+}) => switch (format) {
   ModelFormat.litertLm => '.litertlm',
   ModelFormat.litert => '.tflite',
   ModelFormat.onnx => switch (input) {
-    RunInput.sentence || RunInput.observation => 'ONNX graph',
+    RunInput.sentence ||
+    RunInput.observation => graphs == 1 ? 'ONNX graph' : 'ONNX graphs',
     _ => 'ONNX folder',
   },
 };
 
-String _says(ModelFormat format, RunInput input) {
+String _says(ModelFormat format, RunInput input, {required int graphs}) {
   final runtime = switch ((format, input)) {
     (ModelFormat.litertLm, _) => 'LiteRT-LM loads the `.litertlm` file',
     (ModelFormat.litert, RunInput.clip) =>
       'LiteRT loads the `.tflite` file, the graph the `.litertlm` holds,',
-    (ModelFormat.litert, _) => 'LiteRT loads the `.tflite` file',
+    (ModelFormat.litert, _) =>
+      graphs == 1
+          ? 'LiteRT loads the `.tflite` file'
+          : 'LiteRT loads the four `.tflite` files',
     (ModelFormat.onnx, RunInput.sentence || RunInput.observation) =>
-      'ONNX Runtime loads the graph',
+      graphs == 1
+          ? 'ONNX Runtime loads the graph'
+          : 'ONNX Runtime loads the four graphs',
     (ModelFormat.onnx, _) => 'ONNX Runtime GenAI loads the folder',
   };
   final does = switch (input) {
@@ -429,6 +443,24 @@ RunBlock _npm(List<String> packages, String file) => (
 RunBlock _code(String syntax, String code) =>
     (syntax: syntax, code: code.trim());
 
+/// The function the examples declare, as `declarations.json` gives one: the
+/// `function` object, its lines indented by [pad] after the first.
+String _toolFunction(String pad) =>
+    r'''
+{
+  "name": "set_alarm",
+  "description": "Sets an alarm.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "time": {"type": "string", "description": "The alarm time, for example \"07:30\"."},
+      "label": {"type": "string", "description": "An optional name for the alarm."}
+    },
+    "required": ["time"]
+  }
+}'''
+        .replaceAll('\n', '\n$pad');
+
 /// The parameters of the function the examples declare, as a Dart or TypeScript literal, indented by [pad].
 String _toolLiteral(String pad, {String key = ''}) =>
     """
@@ -467,18 +499,16 @@ with litert_lm.Engine(model, vision_backend=litert_lm.Backend.CPU()) as engine:
       '''
 import litert_lm
 
-def set_alarm(time: str, label: str = "") -> dict:
-    """Sets an alarm.
+class SetAlarm(litert_lm.Tool):
+    def get_tool_description(self):
+        return {"type": "function", "function": ${_toolFunction('        ')}}
 
-    Args:
-        time: The alarm time, for example "07:30".
-        label: An optional name for the alarm.
-    """
-    return {"status": "set"}
+    def execute(self, param):
+        return {"status": "set"}
 
 with litert_lm.Engine("$path") as engine:
     with engine.create_conversation(
-            tools=[set_alarm], automatic_tool_calling=False) as conversation:
+            tools=[SetAlarm()], automatic_tool_calling=False) as conversation:
         reply = conversation.send_message("$kRunToolPrompt")
         for call in reply.tool_calls:
             print(call.name, call.arguments)
@@ -603,17 +633,14 @@ print(reply.toString)
       '''
 import LiteRTLM
 
-struct SetAlarm: Tool {
-  static let name = "set_alarm"
-  static let description = "Sets an alarm."
+struct SetAlarm: OpenApiTool {
+  func getToolDescriptionJsonString() -> String {
+    #"""
+    ${_toolFunction('    ')}
+    """#
+  }
 
-  @ToolParam(description: "The alarm time, for example \\"07:30\\".")
-  var time: String
-
-  @ToolParam(description: "An optional name for the alarm.")
-  var label: String?
-
-  func run() async throws -> Any { "set" }
+  func execute(paramsJsonString: String) async throws -> String { #"{"status": "set"}"# }
 }
 
 let engine = try Engine(engineConfig: EngineConfig(
@@ -689,12 +716,12 @@ fun main() {
       '''
 import com.google.ai.edge.litertlm.*
 
-class Alarms : ToolSet {
-  @Tool(description = "Sets an alarm.")
-  fun setAlarm(
-    @ToolParam(description = "The alarm time, for example \\"07:30\\".") time: String,
-    @ToolParam(description = "An optional name for the alarm.") label: String?,
-  ) = "set"
+class SetAlarm : OpenApiTool {
+  override fun getToolDescriptionJsonString() = """
+    ${_toolFunction('    ')}
+  """
+
+  override fun execute(paramsJsonString: String) = """{"status": "set"}"""
 }
 
 fun main() {
@@ -702,7 +729,7 @@ fun main() {
   Engine(config).use { engine ->
     engine.initialize()
     val withTools = ConversationConfig(
-      tools = listOf(tool(Alarms())),
+      tools = listOf(tool(SetAlarm())),
       automaticToolCalling = false,
     )
     engine.createConversation(withTools).use { conversation ->
@@ -884,21 +911,7 @@ int main() {
 ''';
   final config = tool
       ? '''
-$create  check(litert_lm_conversation_config_set_tools(config, R"([{
-    "type": "function",
-    "function": {
-      "name": "set_alarm",
-      "description": "Sets an alarm.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "time": {"type": "string", "description": "The alarm time, for example \\"07:30\\"."},
-          "label": {"type": "string", "description": "An optional name for the alarm."}
-        },
-        "required": ["time"]
-      }
-    }
-  }])"));
+$create  check(litert_lm_conversation_config_set_tools(config, R"([{"type": "function", "function": ${_toolFunction('  ')}}])"));
 '''
       : configured
       ? create
@@ -1068,25 +1081,37 @@ Future<void> main() async {
   );
 }
 
+/// Kotlin that opens [media], runs it through the processor with the prompt and
+/// hands the result to the generator.
+String _kotlinMedia(String media, String name, {String note = ''}) {
+  final process = 'process${name[0].toUpperCase()}${name.substring(1)}';
+  return '''
+MultiModalProcessor(model).use { processor ->
+            $media.use { $name ->$note
+              processor.$process(prompt, $name).use { generator.setInputs(it) }
+            }
+          }''';
+}
+
 (RunBlock, RunBlock) _genaiKotlin(RunInput input, String path) {
   final prompt = switch (input) {
     RunInput.clip => 'val prompt = "$_whisperPrompt"',
     RunInput.toolCall =>
       '// The function and the question, as the model\'s chat template writes them.\n'
-          '  val prompt = """$_toolPrompt"""',
+          '      val prompt = """$_toolPrompt"""',
     _ =>
       'val messages = """${_messages(input)}"""\n'
-          '  val template = File("$path/chat_template.jinja").readText()\n'
-          '  val prompt = tokenizer.applyChatTemplate(template, messages, null, true)',
+          '      val template = File("$path/chat_template.jinja").readText()\n'
+          '      val prompt = tokenizer.applyChatTemplate(template, messages, null, true)',
   };
   final feed = switch (input) {
-    RunInput.picture =>
-      'val images = Images("/path/to/photo.jpg")\n'
-          '  generator.setInputs(MultiModalProcessor(model).processImages(prompt, images))',
-    RunInput.clip =>
-      'val audios = Audios("/path/to/clip.wav")  // up to 30 seconds\n'
-          '  generator.setInputs(MultiModalProcessor(model).processAudios(prompt, audios))',
-    _ => 'generator.appendTokenSequences(tokenizer.encode(prompt))',
+    RunInput.picture => _kotlinMedia('Images("/path/to/photo.jpg")', 'images'),
+    RunInput.clip => _kotlinMedia(
+      'Audios("/path/to/clip.wav")',
+      'audios',
+      note: '  // up to 30 seconds',
+    ),
+    _ => 'tokenizer.encode(prompt).use { generator.appendTokenSequences(it) }',
   };
   return (
     (
@@ -1101,56 +1126,71 @@ Future<void> main() async {
 import ai.onnxruntime.genai.*
 ${input == RunInput.text || input == RunInput.picture ? 'import java.io.File\n' : ''}
 fun main() {
-  val model = Model("$path")
-  val tokenizer = Tokenizer(model)
-  $prompt
-
-  val params = GeneratorParams(model)
-  params.setSearchOption("max_length", ${_maxLength(input)}.0)
-  val generator = Generator(model, params)
-  $feed
-
-  val stream = tokenizer.createStream()
-  generator.generateNextToken()
-  while (!generator.isDone) {
-    print(stream.decode(generator.getLastTokenInSequence(0)))
-    generator.generateNextToken()
+  Model("$path").use { model ->
+    Tokenizer(model).use { tokenizer ->
+      $prompt
+      GeneratorParams(model).use { params ->
+        params.setSearchOption("max_length", ${_maxLength(input)}.0)
+        Generator(model, params).use { generator ->
+          $feed
+          tokenizer.createStream().use { stream ->
+            var count = generator.tokenCount()
+            while (!generator.isDone) {
+              generator.generateNextToken()
+              // The end token is not added to the sequence.
+              if (generator.tokenCount() > count) {
+                print(stream.decode(generator.getLastTokenInSequence(0)))
+              }
+              count = generator.tokenCount()
+            }
+          }
+          println()
+        }
+      }
+    }
   }
-  println()
 }
 '''),
   );
 }
 
 (RunBlock, RunBlock) _genaiSwift(RunInput input, String path) {
-  final media = input == RunInput.picture || input == RunInput.clip;
   final tool = input == RunInput.toolCall;
   final prompt = switch (input) {
     RunInput.clip => 'let prompt = "$_whisperPrompt"',
     _ =>
       'let messages = #"${_messages(input)}"#\n'
-          '${tool ? 'let tools = #"""\n$_toolJson\n"""#\n' : ''}'
-          'let prompt = String(cString: try make {\n'
-          '  OgaTokenizerApplyChatTemplate(tokenizer, nil, messages, ${tool ? 'tools' : 'nil'}, true, &\$0)\n'
-          '})',
+          '${tool ? '  let tools = #"""\n${_toolJson.split('\n').map((l) => '  $l').join('\n')}\n  """#\n' : ''}'
+          '  let prompt = try make {\n'
+          '    OgaTokenizerApplyChatTemplate(tokenizer, nil, messages, ${tool ? 'tools' : 'nil'}, true, &\$0)\n'
+          '  }\n'
+          '  defer { OgaDestroyString(prompt) }',
   };
+  const processor =
+      'let processor = try make { OgaCreateMultiModalProcessor(model, &\$0) }\n'
+      '  defer { OgaDestroyMultiModalProcessor(processor) }\n';
+  const setInputs =
+      '  defer { OgaDestroyNamedTensors(inputs) }\n'
+      '  try check(OgaGenerator_SetInputs(generator, inputs))';
   final feed = switch (input) {
     RunInput.picture =>
-      'let images = try make { OgaLoadImage("/path/to/photo.jpg", &\$0) }\n'
-          'let inputs = try make { OgaProcessorProcessImages(processor, prompt, images, &\$0) }\n'
-          'try check(OgaGenerator_SetInputs(generator, inputs))',
+      '$processor'
+          '  let images = try make { OgaLoadImage("/path/to/photo.jpg", &\$0) }\n'
+          '  defer { OgaDestroyImages(images) }\n'
+          '  let inputs = try make { OgaProcessorProcessImages(processor, prompt, images, &\$0) }\n'
+          '$setInputs',
     RunInput.clip =>
-      'let audios = try make { OgaLoadAudio("/path/to/clip.wav", &\$0) }  // up to 30 seconds\n'
-          'let inputs = try make { OgaProcessorProcessAudios(processor, prompt, audios, &\$0) }\n'
-          'try check(OgaGenerator_SetInputs(generator, inputs))',
+      '$processor'
+          '  let audios = try make { OgaLoadAudio("/path/to/clip.wav", &\$0) }  // up to 30 seconds\n'
+          '  defer { OgaDestroyAudios(audios) }\n'
+          '  let inputs = try make { OgaProcessorProcessAudios(processor, prompt, audios, &\$0) }\n'
+          '$setInputs',
     _ =>
       'let tokens = try make { OgaCreateSequences(&\$0) }\n'
-          'try check(OgaTokenizerEncode(tokenizer, prompt, tokens))\n'
-          'try check(OgaGenerator_AppendTokenSequences(generator, tokens))',
+          '  defer { OgaDestroySequences(tokens) }\n'
+          '  try check(OgaTokenizerEncode(tokenizer, prompt, tokens))\n'
+          '  try check(OgaGenerator_AppendTokenSequences(generator, tokens))',
   };
-  final processor = media
-      ? '\nlet processor = try make { OgaCreateMultiModalProcessor(model, &\$0) }'
-      : '';
   return (
     (
       syntax: 'bash',
@@ -1167,7 +1207,9 @@ import Foundation
 struct GenAIError: Error { let message: String }
 
 func check(_ result: OpaquePointer?) throws {
-  if let result { throw GenAIError(message: String(cString: OgaResultGetError(result))) }
+  guard let result else { return }
+  defer { OgaDestroyResult(result) }
+  throw GenAIError(message: String(cString: OgaResultGetError(result)))
 }
 
 func make<T>(_ create: (inout T?) -> OpaquePointer?) throws -> T {
@@ -1176,24 +1218,34 @@ func make<T>(_ create: (inout T?) -> OpaquePointer?) throws -> T {
   return value!
 }
 
-let model = try make { OgaCreateModel("$path", &\$0) }
-let tokenizer = try make { OgaCreateTokenizer(model, &\$0) }$processor
-$prompt
+func run() throws {
+  let model = try make { OgaCreateModel("$path", &\$0) }
+  defer { OgaDestroyModel(model) }
+  let tokenizer = try make { OgaCreateTokenizer(model, &\$0) }
+  defer { OgaDestroyTokenizer(tokenizer) }
+  $prompt
 
-let params = try make { OgaCreateGeneratorParams(model, &\$0) }
-try check(OgaGeneratorParamsSetSearchNumber(params, "max_length", ${_maxLength(input)}))
-let generator = try make { OgaCreateGenerator(model, params, &\$0) }
-$feed
+  let params = try make { OgaCreateGeneratorParams(model, &\$0) }
+  defer { OgaDestroyGeneratorParams(params) }
+  try check(OgaGeneratorParamsSetSearchNumber(params, "max_length", ${_maxLength(input)}))
+  let generator = try make { OgaCreateGenerator(model, params, &\$0) }
+  defer { OgaDestroyGenerator(generator) }
+  $feed
 
-let stream = try make { OgaCreateTokenizerStream(tokenizer, &\$0) }
-while !OgaGenerator_IsDone(generator) {
-  try check(OgaGenerator_GenerateNextToken(generator))
-  var next: UnsafePointer<Int32>?
-  var count = 0
-  try check(OgaGenerator_GetNextTokens(generator, &next, &count))
-  print(String(cString: try make { OgaTokenizerStreamDecode(stream, next![0], &\$0) }), terminator: "")
+  let stream = try make { OgaCreateTokenizerStream(tokenizer, &\$0) }
+  defer { OgaDestroyTokenizerStream(stream) }
+  while !OgaGenerator_IsDone(generator) {
+    try check(OgaGenerator_GenerateNextToken(generator))
+    var next: UnsafePointer<Int32>?
+    var count = 0
+    try check(OgaGenerator_GetNextTokens(generator, &next, &count))
+    print(String(cString: try make { OgaTokenizerStreamDecode(stream, next![0], &\$0) }), terminator: "")
+  }
+  print()
 }
-print()
+
+try run()
+OgaShutdown()
 '''),
   );
 }
@@ -1436,6 +1488,7 @@ print(tokenizer.decode(tokens[len(prompt):]))
   _pub(['flutter_edge_ai', 'flutter_edge_ai_speech']),
   _code('dart', '''
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_edge_ai/flutter_edge_ai.dart';
@@ -1455,7 +1508,14 @@ Future<void> main() async {
     language: 'en',
   );
   final wav = await File('/path/to/clip.wav').readAsBytes(); // mono, 16 kHz, 16 bit, up to 30 seconds
-  print(await recognizer.transcribe(wav.sublist(44))); // the samples, after the WAV header
+  // The samples are the "data" chunk; each chunk is a name, a size and its bytes.
+  final sizes = ByteData.sublistView(wav);
+  var at = 12;
+  while (String.fromCharCodes(wav, at, at + 4) != 'data') {
+    at += 8 + (sizes.getUint32(at + 4, Endian.little) + 1) ~/ 2 * 2;
+  }
+  final samples = wav.sublist(at + 8, at + 8 + sizes.getUint32(at + 4, Endian.little));
+  print(await recognizer.transcribe(samples));
   await recognizer.close();
 }
 '''),

@@ -32,8 +32,9 @@ class Tasks extends StatelessComponent {
       'FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt, and the LFM '
       'and Qwen checkpoints the docs list; decisions, '
       'one of a fixed list of options, on a language model (abstention '
-      "included; flutter_edge_ai's createDecider, experimental, runs it from "
-      'the .litertlm) or on EmbeddingGemma 2 and bge-small-en-v1.5; speech to text, '
+      "included: flutter_edge_ai's createDecider, experimental, runs a "
+      '.litertlm whose section was scored by rewind, such as '
+      "Gemma 3 270M's) or on EmbeddingGemma 2 and bge-small-en-v1.5; speech to text, "
       'a clip of up to 30 seconds written down, on Whisper tiny, base and small; '
       'robot actions from camera images, '
       "the robot's state and an instruction, on a SmolVLA, GR00T or π0.5 "

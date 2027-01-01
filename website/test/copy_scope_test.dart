@@ -12,6 +12,7 @@ import 'package:litetune_website/landing/sections/why_it_exists.dart';
 import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/measured_cards.dart';
+import 'package:litetune_website/models/run_examples.dart';
 import 'package:litetune_website/seo.dart';
 import 'package:test/test.dart';
 
@@ -208,11 +209,11 @@ void main() {
         reason: name,
       );
     }
-    // The C API archive is on the v0.20.1 release; v0.20.2 has none.
+    // The C API archive of the release the C++ examples use.
     final c = WhereToRun.all.firstWhere((p) => p.name == 'C and C++');
     expect([
       for (final (_, href) in c.links) href,
-    ], contains(endsWith('/releases/tag/v0.20.1')));
+    ], contains(endsWith('/releases/tag/v${kRunPackages['LiteRT-LM']}')));
     // Links go to the projects' own pages only.
     const official = {
       'flutteredge.ai',
