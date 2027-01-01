@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from watchdog import deadline
 
 from litetune import envs
 from litetune.exits import read_returncode
@@ -421,6 +422,51 @@ def _no_job(monkeypatch) -> None:
 def _assert_the_job_was_made(said: str) -> None:
     fell = [text for text in FALLBACKS if text in said]
     assert not fell, f"the real run fell back or a job step failed ({fell}):\n{said}"
+
+
+# No test on the Windows runner takes more than 199 s: the longest gap between two progress lines
+# of 72 tests in two passing windows-latest runs (3.12 and 3.13, 2027-01-01, 109-199 s). A test
+# still running at three times that is hung, and the watchdog ends pytest, naming it. The same
+# bound as `faulthandler_timeout` in pyproject.toml, which covers every other test file.
+TEST_DEADLINE_S = 600.0
+
+
+@pytest.fixture(autouse=True)
+def _hung_test_ends_the_run(request, monkeypatch) -> Iterator[None]:
+    """`watchdog.deadline` around every test, naming the jobs it still has open.
+
+    Every job made while the test runs -- by `envs` for a stage, or by a test -- is recorded as
+    `create_job` makes it and dropped when it is closed, so the watchdog lists only open ones,
+    through `QueryInformationJobObject`, which returns at once whatever the job's processes
+    are doing.
+    """
+    jobs: list[int] = []
+    api: Any = None
+    if sys.platform == "win32":
+        from litetune import winjob
+
+        api = winjob.API
+        create, close = api.create_job, api.close
+
+        def created() -> int:
+            job: int = create()
+            jobs.append(job)
+            return job
+
+        def closed(job: int) -> None:
+            if job in jobs:
+                jobs.remove(job)
+            close(job)
+
+        monkeypatch.setattr(api, "create_job", created)
+        monkeypatch.setattr(api, "close", closed)
+
+    def alive() -> list[str]:
+        return [f"job {job}: pids {api.process_ids(job)}" for job in list(jobs)]
+
+    capture = request.config.pluginmanager.getplugin("capturemanager")
+    with deadline(request.node.nodeid, TEST_DEADLINE_S, alive, capture=capture):
+        yield
 
 
 @pytest.fixture(scope="module")
@@ -979,14 +1025,61 @@ def test_the_job_api_on_one_suspended_sleeper(tmp_path, capsys):
 
     driver_file = tmp_path / "group_zero.py"
     driver_file.write_text(DRIVER_GROUP_ZERO)
-    driver = subprocess.run(
-        [sys.executable, str(driver_file)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+    returncode, out, err = _run_in_a_job_of_its_own(
+        [sys.executable, str(driver_file)], 60, getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
     )
-    assert driver.stdout.strip() == "REFUSED", (driver.returncode, driver.stdout, driver.stderr)
+    assert out.strip() == "REFUSED", (returncode, out, err)
+
+
+def _run_in_a_job_of_its_own(
+    argv: list[str], timeout: float, creationflags: int
+) -> tuple[int | None, str, str]:
+    """`subprocess.run(argv, capture_output=True, timeout=timeout)`, bounded all the way.
+
+    `run` on Windows, once its timeout passes, kills the one process and then calls
+    `communicate()` with no timeout, whose reader threads wait for every holder of the pipes'
+    write ends (`Lib/subprocess.py`, 3.13) -- so a process the driver started, or any other that
+    inherited those handles, makes it wait for ever. Here the driver starts suspended inside a
+    job of its own, everything in the job is ended at the deadline, and the read after that is
+    bounded too; a pipe still held past it fails the test, saying so.
+    """
+    if sys.platform != "win32":
+        raise RuntimeError("a job is a Windows object")
+    from litetune import winjob
+
+    api = winjob.API
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=creationflags | envs._CREATE_SUSPENDED,
+    )
+    job = api.create_job()
+    try:
+        api.assign(job, proc)
+        api.resume(proc)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            left = api.process_ids(job)
+            api.terminate(job, envs._JOB_KILL_EXIT_CODE)
+            try:
+                out, err = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                pytest.fail(
+                    f"{argv[-1]} did not finish within {timeout:g} s, and its pipes were still "
+                    f"held 10 s after its job (pids {left}) was ended: a process outside the "
+                    "job inherited them"
+                )
+            pytest.fail(
+                f"{argv[-1]} did not finish within {timeout:g} s; its job held pids {left}, "
+                f"ended. stdout {out!r}, stderr {err!r}"
+            )
+        return proc.returncode, out, err
+    finally:
+        # Kill-on-close: whatever is still in the job ends with this handle.
+        api.close(job)
 
 
 @on_windows
