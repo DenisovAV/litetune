@@ -1009,6 +1009,12 @@ SECRETS = [
     ("password=123456", "123456"),
     (f"token=2,password={_X}", _X),
     ("token=123abc456", "123abc"),
+    (f'{{"eos_token":2,"password":"two words {_X}"}}', _X),
+    (f'{{"eos_token":2,"password": "{_X}"}}', _X),
+    (f"token=None,--password {_X}", _X),
+    (f"password=2024,{_X}", _X),
+    (f"--password 1234){_X}", _X),
+    (f"api_key=true,{_X}", _X),
     (f"password='ab {_X}", _X),
     (f"token=b'ab {_X}'", _X),
     (f"token=('ab {_X}')", _X),
@@ -1261,3 +1267,12 @@ def test_a_resumed_run_s_marker_is_not_rewritten(tmp_path):
     after = (out / owned.MARKER).stat()
     assert (after.st_ino, after.st_mtime_ns) == (stamp.st_ino, stamp.st_mtime_ns)
     assert [p.name for p in out.iterdir()] == [owned.MARKER]
+
+
+def test_a_long_line_of_token_counts_is_read_in_one_pass():
+    # One report line with a count after a token name many times: it was read again from each
+    # count's end, one call deeper each time, and raised RecursionError past about 1000.
+    line = ",".join(['{"eos_token":2,"loss":0.5}'] * 5000)
+    assert envs._masked_values(line) == line
+    said = envs._masked_values(line + ',{"password":"X9secret"}')
+    assert said == line + ',{"password":***}'

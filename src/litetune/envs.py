@@ -166,7 +166,8 @@ def _masked(text: str) -> str:
 _VALUE_AFTER_NAME = re.compile(
     rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
     rf"|{_CREDENTIAL_NAME}[ \t]*[:=]>?[ \t]*)"
-    r"""(?:[bBrRuU]{0,2}\(?(\\?["'])(?:\2\2|(?!\2)(?:\\.|.))*(?:\2|$)|\S+)"""
+    r"""(?:[bBrRuU]{0,2}\(?(\\?["'])(?:\2\2|(?!\2)(?:\\.|.))*(?:\2|$)"""
+    r"""|(?P<literal>-?\d+(?:\.\d+)?|true|false|null|None|True|False)(?=[,}\])\s]|$)|\S+)"""
 )
 # An authorization header's value is its scheme and everything after it (`token X`, `Digest
 # username="u", response="X"`): the rest of the line.
@@ -199,27 +200,42 @@ def _masked_values(text: str) -> str:
     text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
     text = _AUTHORIZATION_VALUE.sub(lambda m: f"{m.group(1)}***", text)
     text = _SCHEME_VALUE.sub(_scheme_value, text)
-    return _VALUE_AFTER_NAME.sub(_value_masked, text)
+    return _values_masked(text)
 
 
 # A token name's value that is a count or a constant, not a secret (`"eos_token":2`,
-# `token=None,`): left as it is, with what follows it read again. Not after `password` or
-# `secret`, whose value may be all digits.
+# `token=None,`): matched alone (`literal` in `_VALUE_AFTER_NAME`) and left as it is, so the one
+# pass goes on from its end. Not after `password` or `secret`, whose value may be all digits.
 _TOKEN_NAME = re.compile(r"""(?i)tokens?["']?[ \t]*(?:[:=]>?)?[ \t]*$""")
-_LITERAL = re.compile(r"(?:-?\d+(?:\.\d+)?|true|false|null|None|True|False)(?=[,}\])\s]|$)")
 
 
-def _value_masked(match: re.Match[str]) -> str:
-    # Kept only when the whole value is the mask already: a value that merely ends in one,
-    # `password=X,token=hf_***`, still holds X.
-    value = match.group(0)[len(match.group(1)) :]
-    if value == "***":
-        return match.group(0)
-    literal = _LITERAL.match(value) if _TOKEN_NAME.search(match.group(1)) else None
-    if literal:
-        rest = value[literal.end() :]
-        return match.group(1) + literal.group(0) + _VALUE_AFTER_NAME.sub(_value_masked, rest)
-    return f"{match.group(1)}***"
+_NON_SPACE = re.compile(r"\S+")
+
+
+def _values_masked(text: str) -> str:
+    """Every value `_VALUE_AFTER_NAME` finds masked, in one pass from left to right.
+
+    A value is kept when it is the mask already (one that merely ends in it,
+    `password=X,token=hf_***`, still holds X), or when it is a count or a constant after a
+    token name. After any other name a count is no value of its own: the value is the whole
+    word it starts (`password=2024,X`), as for any unquoted value."""
+    said: list[str] = []
+    at = 0
+    while (match := _VALUE_AFTER_NAME.search(text, at)) is not None:
+        start = match.end(1)
+        end = match.end()
+        if text[start:end] == "***" or (
+            match.group("literal") and _TOKEN_NAME.search(match.group(1))
+        ):
+            said.append(text[at:end])
+        else:
+            if match.group("literal"):
+                word = _NON_SPACE.match(text, start)
+                end = word.end() if word is not None else end
+            said.append(text[at:start] + "***")
+        at = end
+    said.append(text[at:])
+    return "".join(said)
 
 
 def masked_data(value: Any) -> Any:
