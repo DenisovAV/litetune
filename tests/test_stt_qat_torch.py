@@ -756,7 +756,7 @@ def test_a_cache_write_that_fails_for_another_reason_says_so(script, tmp_path, m
             lambda grids, biases: grids.update(
                 w=(grids["w"][0], np.full((2, 1), np.nan, np.float32))
             ),
-            "w has a scale that is not positive and finite",
+            "w has a scale that is negative or not finite",
         ),
         (lambda grids, biases: biases.update(w=np.full(2, np.inf, np.float32)), "w's bias is not"),
         (lambda grids, biases: biases.update(w=np.zeros(3, np.float32)), "w's bias is not"),
@@ -769,6 +769,46 @@ def test_a_cache_entry_that_is_not_this_models_weights_is_not_used(script, tmp_p
     assert script["check_int4_entry"](folder, int4, grids, biases, meta) is None
     change(grids, biases)
     assert said in script["check_int4_entry"](folder, int4, grids, biases, meta)
+
+
+def test_a_zero_scale_on_a_block_of_zeros_is_a_cache_hit(script, tmp_path):
+    # GPTQ stores a block whose every weight is 0 with a scale of 0: its integers are all 0,
+    # and any scale gives it back exactly. Refusing it would refuse the trained weights.
+    grids = {"w": (np.zeros((2, 64), np.int8), np.array([[0.0, 0.5], [0.25, 0.0]], np.float32))}
+    grids["w"][0][0, 32:] = 3
+    grids["w"][0][1, :32] = -2
+    meta = {"schema": script["INT4_CACHE_SCHEMA"], "key": "key"}
+    check = script["check_int4_entry"]
+    assert check(str(tmp_path / "key"), {"w": _layer(cols=64)}, grids, {}, meta) is None
+
+
+@pytest.mark.parametrize(
+    ("scales", "codes", "said"),
+    [
+        # A zero scale on a block with a code that is not 0 gives that code back as 0.
+        ([[0.0, 0.5], [0.5, 0.5]], 1, "w has a scale of 0 on a block whose integers are not 0"),
+        ([[-0.5, 0.5], [0.5, 0.5]], 0, "w has a scale that is negative or not finite"),
+        ([[np.nan, 0.5], [0.5, 0.5]], 0, "w has a scale that is negative or not finite"),
+        ([[np.inf, 0.5], [0.5, 0.5]], 0, "w has a scale that is negative or not finite"),
+    ],
+)
+def test_a_scale_that_cannot_give_the_block_back_is_a_miss(script, tmp_path, scales, codes, said):
+    grids = {"w": (np.full((2, 64), codes, np.int8), np.array(scales, np.float32))}
+    meta = {"schema": script["INT4_CACHE_SCHEMA"], "key": "key"}
+    found = script["check_int4_entry"](
+        str(tmp_path / "key"), {"w": _layer(cols=64)}, grids, {}, meta
+    )
+    assert found is not None and said in found, found
+
+
+def test_a_zero_scale_on_a_head_row_of_zeros_is_a_cache_hit(script, tmp_path):
+    name = "proj_out"
+    assert script["is_head"](name)
+    grids = {name: (np.zeros((2, 32), np.int8), np.array([0.0, 0.5], np.float32))}
+    grids[name][0][1] = 5
+    meta = {"schema": script["INT4_CACHE_SCHEMA"], "key": "key"}
+    check = script["check_int4_entry"]
+    assert check(str(tmp_path / "key"), {name: _layer()}, grids, {}, meta) is None
 
 
 def _edit_json(path: Path, **kw: Any) -> None:

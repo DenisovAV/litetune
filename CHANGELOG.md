@@ -53,6 +53,7 @@ Newest first. Full notes for each release are on
 - A reason a Whisper stage, `towers` or a LoRA adapter write quotes from what a child process said has its tokens and credentials masked before it is cut, as the container steps did (#TBD).
 - A report written but not recorded as the stage's is named as written, and a report that could not be written is named with the error alone, without a temporary path or a traceback (#TBD).
 - A second `tune` started into an empty output directory another run has just claimed is refused, where the two wrote into one folder (#TBD).
+- A Whisper int4 `convert` reads its trained weights from `LITETUNE_CACHE_DIR` also when a block of zeros is stored with a scale of 0, as GPTQ stores it, where it trained them again (#TBD).
 ## 0.13.3 — 2026-12-29
 - π0.5 policies such as `lerobot/pi05_libero_finetuned_v044`: `tune` with LoRA; `convert litertlm` and `convert onnx` in fp32, fp16, int8 and int4; `verify` offline on the CPU and the GPU, and in LIBERO (#255).
 - Convert a `webgpu-fp16` or `webgpu-int8` folder again: `convert onnx` now has WebGPU add up their MatMuls in float32 (`enableMatmulFp32Accumulation`) (#253).

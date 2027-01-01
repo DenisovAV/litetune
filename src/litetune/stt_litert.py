@@ -1445,7 +1445,8 @@ def use_int4_cache(torch, int4, hit):
 def check_int4_entry(folder, int4, grids, biases, meta):
     """Why the entry in `folder` cannot be the int4 weights of the modules `int4`, or None: its
     layout and key, every module's grid and bias there with its shape, its integers in range,
-    its scales positive and finite, its biases finite."""
+    its scales finite and not negative, 0 only on a block whose integers are all 0, its biases
+    finite."""
     import os
     import numpy as np
     if meta.get("schema") != INT4_CACHE_SCHEMA:
@@ -1468,8 +1469,13 @@ def check_int4_entry(folder, int4, grids, biases, meta):
         lo, hi = (-HEAD_QMAX, HEAD_QMAX) if head else (-8, 7)
         if q.size and (int(q.min()) < lo or int(q.max()) > hi):
             return "%s's integers leave %d..%d" % (n, lo, hi)
-        if not (np.isfinite(s).all() and (s > 0).all()):
-            return "%s has a scale that is not positive and finite" % n
+        if not (np.isfinite(s).all() and (s >= 0).all()):
+            return "%s has a scale that is negative or not finite" % n
+        # A scale of 0 is GPTQ's for a block whose every weight is 0: its integers are all 0,
+        # which any scale gives back. On a block with a code that is not 0 it would lose it.
+        blocks = q.reshape(rows, -1) if head else q.reshape(rows, cols // 32, 32)
+        if ((s == 0) & (blocks != 0).any(axis=-1)).any():
+            return "%s has a scale of 0 on a block whose integers are not 0" % n
         if n in biases and (biases[n].shape != tuple(m.bias.shape)
                             or not np.isfinite(biases[n]).all()):
             return "%s's bias is not its layer's" % n
