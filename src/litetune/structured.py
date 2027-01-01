@@ -196,6 +196,7 @@ def check_schema(schema: Any, where: str = "$") -> None:
 # `flutter_edge_ai` 2.9.6's `_maxDepth` (lib/src/structured/response_format.dart): how many
 # subschemas deep, the root the first.
 _APP_DEPTH = 32
+_APP_TAKES = "flutter_edge_ai's ResponseFormat.jsonSchema takes"
 
 
 def app_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
@@ -205,17 +206,67 @@ def app_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
     (lib/src/structured/response_format.dart) takes a narrower form of the same keywords:
     `type` one name and given at the root, `required` names among `properties`, `enum` values
     distinct, `$schema` and `$comment` outside its dialect. Each is rewritten where another
-    spelling says the same thing; the rest raises `SchemaError`, naming the key and where.
+    spelling says the same thing; the rest raises `SchemaError`, naming the key, where, and a
+    form it takes. LiteRT-LM 0.21.0 takes those too, so this refuses nothing by itself:
+    `app_schema_note` says it.
     """
     return _app_schema(schema, "$", 1)
 
 
+def app_schema_note(schema: Mapping[str, Any]) -> str | None:
+    """What keeps `schema` from a form `ResponseFormat.jsonSchema` takes; `None` if it has one."""
+    try:
+        app_schema(schema)
+    except SchemaError as exc:
+        return str(exc)
+    return None
+
+
+def with_app_schema(section: Mapping[str, Any]) -> dict[str, Any]:
+    """A contract's `structured_output` section, with `app_schema` where it says another text.
+
+    `schema` and `schema_sha256` stay what the model was trained and measured with. A schema
+    the application takes as it is, or has no form of, leaves the section as it was.
+    """
+    out = dict(section)
+    try:
+        form = app_schema(section["schema"])
+    except SchemaError:
+        return out
+    return (
+        out
+        if schema_digest(form) == schema_digest(section["schema"])
+        else {**out, "app_schema": form}
+    )
+
+
+def check_numbers(schema: Mapping[str, Any], where: str = "$") -> None:
+    """Refuse a number no double holds, naming the key and where. Raises `SchemaError`.
+
+    LiteRT-LM 0.21.0 does not build a constraint from such a schema ("Failed to create
+    LLGuidance constraint: number out of range", 2027-01-01).
+    """
+    for key, value in schema.items():
+        if key == "properties":
+            for name, sub in value.items():
+                check_numbers(sub, f"{where}.properties.{name}")
+        elif key == "items":
+            check_numbers(value, f"{where}.items")
+        elif _beyond_double(value):
+            raise SchemaError(
+                f"{key!r} at {where} carries a number larger than a double holds, and LiteRT-LM "
+                "0.21.0 refuses to hold a reply to a schema with one"
+            )
+
+
 def _app_schema(schema: Mapping[str, Any], where: str, level: int) -> dict[str, Any]:
     if level > _APP_DEPTH:
-        raise SchemaError(f"the schema at {where} is nested deeper than {_APP_DEPTH} subschemas")
-    for key, value in schema.items():
-        if key not in ("properties", "items") and _beyond_double(value):
-            raise SchemaError(f"{key!r} at {where} carries a number larger than a double holds")
+        raise SchemaError(
+            f"{_APP_TAKES} up to {_APP_DEPTH} nested subschemas, and this schema goes deeper, at "
+            f"{where}; for an app on flutter_edge_ai, a flatter schema is one it takes"
+        )
+    if level == 1:
+        check_numbers(schema)
     out = {key: value for key, value in schema.items() if key not in ("$schema", "$comment")}
     # The values a `const` or an `enum` leaves are a finite list, so their type is read off them.
     listed: list[Any] | None = None
@@ -229,7 +280,10 @@ def _app_schema(schema: Mapping[str, Any], where: str, level: int) -> dict[str, 
         if isinstance(schema.get("type"), list):
             distinct = [v for v in distinct if _of_types(v, schema["type"])]
         if not distinct:
-            raise SchemaError(f"no value of the 'enum' at {where} is of its 'type'")
+            raise SchemaError(
+                f"{_APP_TAKES} a non-empty 'enum', and at {where} no value of it is of the "
+                "'type' beside it; for an app on flutter_edge_ai, leave the property out"
+            )
         out["enum"] = distinct
         listed = distinct if listed is None else listed
     kind = _app_type(schema, listed, where)
@@ -263,8 +317,8 @@ def _app_type(schema: Mapping[str, Any], listed: list[Any] | None, where: str) -
         if listed is not None and (kind := _common_type(listed)) is not None:
             return kind
         raise SchemaError(
-            "the schema at $ gives no 'type'. An application's ResponseFormat.jsonSchema "
-            "(flutter_edge_ai 2.9.6) needs one type at the root; add the one the answers have"
+            f"{_APP_TAKES} a schema whose root names its 'type', and this one gives none at $; "
+            "for an app on flutter_edge_ai, name there the one type the answers have"
         )
     # An integer is a number, so the two together are `number`.
     kinds = [kind for kind in given if not (kind == "integer" and "number" in given)]
@@ -278,9 +332,13 @@ def _app_type(schema: Mapping[str, Any], listed: list[Any] | None, where: str) -
     if where != "$" and set(kinds) >= set(TYPES) - {"integer"}:
         return None
     raise SchemaError(
-        f"the schema at {where} gives 'type' as the list {json.dumps(given)}. An application's "
-        "ResponseFormat.jsonSchema (flutter_edge_ai 2.9.6) takes one type name; give one, and "
-        "for a value that may be absent leave its property out of 'required' instead of null"
+        f"{_APP_TAKES} one name as a 'type', and 'type' at {where} is the list "
+        f"{json.dumps(given)}; for an app on flutter_edge_ai, name one type"
+        + (
+            ""
+            if where == "$"
+            else ", and leave a property whose value may be absent out of 'required'"
+        )
     )
 
 

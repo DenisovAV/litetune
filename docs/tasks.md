@@ -89,14 +89,12 @@ for any text task: litetune does not put the schema into it.
   `properties` lists them, so every row is spelled one way. `tune` records the
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
   give another schema.
-  `prepare` and `tune` also refuse, before training, a schema that
-  `ResponseFormat.jsonSchema` in flutter_edge_ai 2.9.6 cannot be given in any equivalent
-  form, naming the key and where: a `type` list such as `["string", "null"]` (for a value
-  that may be absent, give one type and leave the property out of `required`), a root
-  with no `type`, more than 32 subschemas deep, or a number no double holds. What has an exact
-  equivalent is taken: a list of one type, `["integer", "number"]`, a `type` list beside an
-  `enum` inside a property, a root `enum` or `const` whose values are of one type, a repeated
-  `enum` value, and a `required` name that `properties` does not declare.
+  flutter_edge_ai's `ResponseFormat.jsonSchema` takes the same keywords in a narrower form:
+  one name as a `type`, given at the root, and up to 32 nested subschemas. Where a row's
+  schema says the same in that form, `bundle` writes it beside the schema (`app_schema`,
+  below). Where it does not, as with the `type` list `["string", "null"]` or a root with no
+  `type`, `prepare` and `tune` say so before training, with the key, where it is and a form
+  the package takes, and go on.
 - **`verify`** scores the rows with `json-schema`, chosen by the rows; a text
   `--scorer` is refused for them. An answer is the generation with its turn markers off, and it has
   to be one JSON value: a code fence or a sentence around it is not one.
@@ -132,7 +130,10 @@ for any text task: litetune does not put the schema into it.
   and the manifest records the constrained run as not applicable, with why.
 - **`bundle`** and `bundle --lora-file` write the schema, its digest, the scorer
   and what the constrained run measured into `structured_output` in the
-  contract (or the LoRA file's `generation`), and refuse `--declarations`.
+  contract (or the LoRA file's `generation`), and refuse `--declarations`. `schema` is the
+  text the model was trained and measured with. Where flutter_edge_ai's
+  `ResponseFormat.jsonSchema` takes it in another form, without `$schema` and `$comment` for
+  one, the contract has that form too, as `app_schema`: pass it there.
 
 ## Tool calling through the runtime
 

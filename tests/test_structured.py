@@ -990,6 +990,54 @@ def test_the_contract_carries_the_schema_and_needs_no_declarations(tmp_path, cap
     assert contract["declarations_sha256"] is None
 
 
+def _manifest_for(schema: dict[str, Any]) -> dict[str, Any]:
+    manifest = _structured_manifest()
+    manifest["structured_output"] = {
+        "schema": schema,
+        "schema_sha256": structured.schema_digest(schema),
+    }
+    return manifest
+
+
+def _bundled(tmp_path: Path, schema: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    main(_bundle_argv(tmp_path, _manifest_for(schema)))
+    out = tmp_path / "out"
+    return (
+        json.loads((out / "contract.json").read_text(encoding="utf-8")),
+        json.loads((out / "report.json").read_text(encoding="utf-8")),
+    )
+
+
+def test_the_contract_adds_the_app_s_form_and_keeps_the_trained_schema(tmp_path, capsys):
+    from litetune.bundle import Contract, ContractError
+
+    trained = {"$schema": "https://json-schema.org/x", **SCHEMA}
+    contract, report = _bundled(tmp_path, trained)
+    section = contract["structured_output"]
+    assert structured.schema_digest(section["schema"]) == section["schema_sha256"]
+    assert json.dumps(section["schema"]) == json.dumps(trained)
+    # Key order too: `properties` is the order the answer is written in.
+    assert json.dumps(section["app_schema"]) == json.dumps(SCHEMA)
+    assert not any("ResponseFormat" in text for text in report["limitations"])
+
+    assert Contract.read(contract).as_dict()["structured_output"] == section
+    section["app_schema"] = {"type": "object"}
+    with pytest.raises(ContractError, match="app_schema is not the form"):
+        Contract.read(contract)
+
+
+def test_a_schema_the_app_takes_as_it_is_leaves_the_section_as_it_was(tmp_path, capsys):
+    contract, _ = _bundled(tmp_path, SCHEMA)
+    assert contract["structured_output"] == structured.bundle_section(_manifest_for(SCHEMA))
+
+
+def test_a_bundle_says_when_the_app_has_no_form_of_the_schema(tmp_path, capsys):
+    contract, report = _bundled(tmp_path, NULLABLE)
+    assert contract["structured_output"]["schema"] == NULLABLE
+    assert "app_schema" not in contract["structured_output"]
+    assert report["limitations"].count(NULLABLE_NOTE) == 1
+
+
 def test_a_bundle_of_a_structured_model_refuses_declarations(tmp_path, capsys):
     (tmp_path / "d.json").write_text("[]", encoding="utf-8")
     argv = _bundle_argv(
@@ -1148,21 +1196,27 @@ def nested(levels: int) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("schema", "said"),
     [
-        (record_of({"type": ["string", "null"]}), r"at \$\.properties\.a gives 'type' as the list"),
-        ({"type": ["string", "null"]}, r"at \$ gives 'type' as the list"),
-        ({"type": ["string", "null"], "enum": ["x", None]}, r"at \$ gives 'type' as the list"),
-        ({"properties": {"a": {"type": "string"}}}, r"at \$ gives no 'type'"),
-        ({"enum": ["x", None]}, r"at \$ gives no 'type'"),
-        ({}, r"at \$ gives no 'type'"),
-        (nested(32), "deeper than 32 subschemas"),
+        (record_of({"type": ["string", "null"]}), r"'type' at \$\.properties\.a is the list"),
+        ({"type": ["string", "null"]}, r"'type' at \$ is the list .* name one type$"),
+        ({"type": ["string", "null"], "enum": ["x", None]}, r"'type' at \$ is the list"),
+        ({"properties": {"a": {"type": "string"}}}, r"root names its 'type', .* none at \$"),
+        ({"enum": ["x", None]}, r"none at \$"),
+        ({}, r"none at \$"),
+        (nested(32), r"up to 32 nested subschemas, .* at \$\.items"),
         (record_of({"maximum": 10**400}), r"'maximum' at \$\.properties\.a carries a number"),
-        (record_of({"type": ["string"], "enum": [3]}), r"'enum' at \$\.properties\.a is of"),
+        (
+            record_of({"type": ["string"], "enum": [3]}),
+            r"'enum', and at \$\.properties\.a no value",
+        ),
     ],
 )
-def test_a_schema_with_no_such_form_is_refused_naming_the_key_and_where(schema, said):
+def test_a_schema_with_no_such_form_says_the_key_and_where(schema, said):
     structured.check_schema(schema)
     with pytest.raises(SchemaError, match=said):
         structured.app_schema(schema)
+    note = structured.app_schema_note(schema)
+    assert note is not None and re.search(said, note)
+    assert structured.with_app_schema({"schema": schema}) == {"schema": schema}
 
 
 def test_31_levels_of_items_are_the_deepest_taken():
@@ -1212,17 +1266,49 @@ def test_the_rewritten_schema_accepts_exactly_what_the_row_s_does():
     assert compared > 900
 
 
-@pytest.mark.parametrize("read", ["prepare", "tune"])
-def test_a_schema_the_application_cannot_take_is_refused_before_training(tmp_path, read):
-    schema = {"type": "object", "properties": {"name": {"type": ["string", "null"]}}}
-    rows = [{"prompt": f"p{i}", "schema": schema, "target": {"name": None}} for i in range(40)]
-    data = write_rows(tmp_path / "raw.jsonl", rows)
-    with pytest.raises(PrepareError, match=r"\$\.properties\.name gives 'type' as the list"):
-        if read == "prepare":
-            prepare(PrepareRequest(data=data, output_dir=tmp_path / "out", context_length=512))
-        else:
-            read_rows(data)
-    assert not (tmp_path / "out").exists()
+NULLABLE: dict[str, Any] = {
+    "type": "object",
+    "properties": {"name": {"type": ["string", "null"]}},
+}
+NULLABLE_NOTE = (
+    "flutter_edge_ai's ResponseFormat.jsonSchema takes one name as a 'type', and 'type' at "
+    '$.properties.name is the list ["string", "null"]; for an app on flutter_edge_ai, name one '
+    "type, and leave a property whose value may be absent out of 'required'"
+)
+
+
+def rows_of(schema: dict[str, Any], target: Any = None) -> list[dict[str, Any]]:
+    return [{"prompt": f"p{i}", "schema": schema, "target": target} for i in range(40)]
+
+
+def test_prepare_takes_a_schema_the_engine_takes_and_says_once_what_the_app_would(tmp_path):
+    data = write_rows(tmp_path / "raw.jsonl", rows_of(NULLABLE, {"name": None}))
+    result = prepare(PrepareRequest(data=data, output_dir=tmp_path / "out", context_length=512))
+    assert (tmp_path / "out" / "train.jsonl").exists()
+    assert result.limitations.count(NULLABLE_NOTE) == 1
+
+
+@pytest.mark.parametrize("schema", [{}, {"type": ["object", "null"]}, nested(40)])
+def test_a_schema_the_engine_takes_is_read_for_training(tmp_path, schema):
+    target: Any = None
+    if "items" in schema:
+        target = []
+    assert len(read_rows(write_rows(tmp_path / "raw.jsonl", rows_of(schema, target)))) == 40
+
+
+def test_a_schema_with_an_app_form_gives_prepare_nothing_to_say(tmp_path):
+    data = write_rows(
+        tmp_path / "raw.jsonl", [row(i, {"$schema": "x", **SCHEMA}) for i in range(40)]
+    )
+    result = prepare(PrepareRequest(data=data, output_dir=tmp_path / "out", context_length=512))
+    assert not any("ResponseFormat" in text for text in result.limitations)
+
+
+def test_a_number_the_engine_refuses_is_refused_before_training(tmp_path):
+    schema = record_of({"type": "integer", "maximum": 10**400})
+    data = write_rows(tmp_path / "raw.jsonl", rows_of(schema, {"a": 1}))
+    with pytest.raises(PrepareError, match=r"'maximum' at \$\.properties\.a carries a number"):
+        read_rows(data)
 
 
 def test_a_null_target_is_an_answer_not_a_missing_label():

@@ -5891,6 +5891,7 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
         # `read_rows` has refused a split with two schemas, or schema rows beside others.
         contract = structured.one_schema(row.target for row in rows)
         result.structured_output_sha256 = contract.schema_sha256 if contract else None
+        schema_note = structured.app_schema_note(contract.schema) if contract else None
         decision = decide_prompt_mode(
             prompts,
             request.prompt_mode,
@@ -5923,6 +5924,8 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
     )
     result.checks.add(decided)
     events.check(decided)
+    if schema_note is not None:
+        events.note(schema_note, data=str(request.data))
 
     # -- how many steps, and is the base one convert can name? ---------------
     # Before the environment: the script trains this same schedule

@@ -1809,9 +1809,9 @@ def _rows_from(
     try:
         contract = structured.one_schema(row.target for row in rows)
         if contract is not None:
-            # Before training: an application holds the replies to this schema, and the
-            # answers are trained on it, so one it cannot take is not found out after.
-            structured.app_schema(contract.schema)
+            # Before training: the answers are trained on this schema, and the runtime
+            # holds no reply to one it cannot read.
+            structured.check_numbers(contract.schema)
     except structured.SchemaError as exc:
         raise PrepareError(f"{path}: {exc}") from exc
     return rows
@@ -5407,6 +5407,10 @@ def _prepare(
     # as written, in whatever format it is in.
     if wire is None and any(isinstance(row.target, ToolCall) and row.rendered for row in rows):
         result.limitation(ASSUMED_WIRE_FORMAT)
+    if result.structured_output is not None and (
+        note := structured.app_schema_note(result.structured_output.schema)
+    ):
+        result.limitation(note)
     if request.declarations is not None and wire is None and any(not r.rendered for r in rows):
         result.limitation(
             f"the completions this file gives were read against {request.declarations} in "

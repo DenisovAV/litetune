@@ -266,6 +266,14 @@ class Contract:
                     f"contract.structured_output: the schema hashes to {digest}, and the "
                     f"contract records {section.get('schema_sha256')}"
                 )
+            # Compared as text: the order of `properties` is the order of the answer.
+            if "app_schema" in section and json.dumps(section["app_schema"]) != json.dumps(
+                structured.with_app_schema({"schema": schema}).get("app_schema")
+            ):
+                raise ContractError(
+                    "contract.structured_output: app_schema is not the form of the schema beside "
+                    "it that flutter_edge_ai's ResponseFormat.jsonSchema takes"
+                )
         object.__setattr__(self, "established_against", dict(self.established_against))
         object.__setattr__(self, "stop_tokens", tuple(self.stop_tokens))
         object.__setattr__(self, "notes", tuple(self.notes))
@@ -1212,7 +1220,7 @@ def _bundle_manifest(request: BundleRequest, result: BundleResult) -> RunManifes
 def _sorted_keys(value: Any) -> Any:
     """`value` with every mapping's keys sorted, as `sort_keys=True` writes it -- but a schema.
 
-    A structured-output schema keeps its key order: its `properties` order is
+    A structured-output schema, and its `app_schema`, keeps its key order: its `properties` order is
     the order the model writes its answer in, and its digest is taken over that
     order (`structured.schema_digest`). Sorted, the shipped schema would hash to
     another digest than the one beside it, and an application handing it to
@@ -1222,7 +1230,7 @@ def _sorted_keys(value: Any) -> Any:
         return {
             str(k): (
                 {
-                    kk: vv if kk == "schema" else _sorted_keys(vv)
+                    kk: vv if kk in ("schema", "app_schema") else _sorted_keys(vv)
                     for kk, vv in sorted(value[k].items())
                 }
                 if k == "structured_output" and isinstance(value[k], Mapping)
