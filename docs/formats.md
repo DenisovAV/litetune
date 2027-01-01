@@ -191,7 +191,9 @@ recipe, the int4 ones included. To give one another recipe, pass the exporter's 
 `--flag`, as in `--flag=--vision_encoder_quantization_recipe=dynamic_wi8_afp32` (or
 `--audio_encoder_quantization_recipe`). `convert` reads the stored types back from the bundle:
 `exports[].weight_types` counts each section's weights by operator and type, and a `none` or
-`weight_only_wf16_afp32` bundle whose encoders hold another type is failed and set aside.
+`weight_only_wf16_afp32` bundle whose encoders hold another type is failed and set aside. An encoder
+whose recipe you gave through `--flag` holds what you asked for: its types are counted and not
+checked, the other encoder's still are, and `exports[].weight_types.detail` says which is which.
 
 #### int4 by GPTQ
 

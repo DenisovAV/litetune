@@ -74,15 +74,23 @@ class WeightTypes:
         return {"passed": self.passed, "detail": self.detail, "sections": self.sections}
 
 
+def _named(keys: Collection[str]) -> str:
+    """The encoders of these recipe keywords: "vision and audio encoder"."""
+    return " and ".join(key.split("_", 1)[0] for key in keys) + " encoder"
+
+
 def judge(
     sections: dict[str, dict[str, dict[str, int]]], recipe: str, encoders: Mapping[str, bool]
 ) -> WeightTypes:
     """The verdict on `SCRIPT`'s reading. `encoders` names each encoder recipe keyword of this
     export, and whether litetune set it: one the caller set is recorded and not judged."""
     want = FLOAT_RECIPES.get(resolve(recipe))
-    if want is None:
-        return WeightTypes(True, "the exporter's own encoder recipe", sections)
     judged = [key for key, ours in encoders.items() if ours]
+    given = [key for key, ours in encoders.items() if not ours]
+    asked = [f"{_named(given)}: the recipe is the caller's own --flag, not checked"] * bool(given)
+    if want is None:
+        exported = [f"{_named(judged)}: the exporter's own recipe, not checked"] * bool(judged)
+        return WeightTypes(True, "; ".join(exported + asked), sections)
     for key in judged:
         held = [s for s in SECTIONS[key] if sections.get(s)]
         if not held:
@@ -99,9 +107,8 @@ def judge(
             ]
             if wrong:
                 return WeightTypes(False, f"{section} holds {'; '.join(wrong)}", sections)
-    if not judged:
-        return WeightTypes(True, "the encoders' recipes are the caller's own", sections)
-    return WeightTypes(True, f"the encoders hold {recipe}'s own types", sections)
+    checked = [f"{_named(judged)}: {recipe}'s own types, checked"] * bool(judged)
+    return WeightTypes(True, "; ".join(checked + asked), sections)
 
 
 def read(

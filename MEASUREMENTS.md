@@ -6780,7 +6780,8 @@ frames, each one a picture in its turn with the checkpoint's own text around it.
 `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` at `4cde9d20`, LoRA on the text model, lr 2e-4,
 2 epochs, batch 8, seed 0, `tune` on MPS in float32 with a sequence length of 8192: 200 steps in
 2,532 s, final loss 0.2895, the 199 frozen tensors unchanged. `convert litertlm` built all four
-recipes with an 8192-token cache, `int4` by GPTQ on 256 training rows. `convert onnx` built the
+recipes with an 8192-token cache, `int4` by GPTQ on 256 training rows; the vision encoder is int8
+in all four, `fp32` and `fp16` included. `convert onnx` built the
 CPU and WebGPU folders; their vision graph, its attention onnxruntime's MultiHeadAttention, takes
 up to 64 frames of a video (`max_frames`) in one run, 4,096 rows for 64, and two pictures in one batch give
 each one's rows alone to 2.1e-06.

@@ -19,6 +19,9 @@ from conftest import buildable_here, mark_provisioned
 from llm_image_fixtures import pin_template, write_checkpoint
 from test_export import FakeToolchain
 from test_llm_images_export import MULTIMODAL_TOML, _gemma4
+from test_smolvlm2 import VISION_TOML as SMOLVLM2_TOML
+from test_smolvlm2 import _checkpoint as smolvlm2_checkpoint
+from test_smolvlm2 import _fast_vlm, _graphs
 
 from litetune import envs, tower_types
 from litetune.export import REFUSED_SUFFIX, ExportRequest, run_export
@@ -108,6 +111,30 @@ def test_a_callers_own_encoder_recipe_wins_and_is_recorded(tmp_path, toolchain, 
     assert named == [f"{spelled}=dynamic_wi8_afp32"]
     # The other encoder's is still litetune's, and still held to the recipe.
     assert f"{AUDIO}=none" in call.argv
+    types = export.as_dict()["weight_types"]
+    assert types["detail"] == (
+        "audio encoder: none's own types, checked; "
+        "vision encoder: the recipe is the caller's own --flag, not checked"
+    )
+
+
+@pytest.mark.parametrize("recipe", ["fp32", "fp16"])
+def test_a_model_that_takes_pictures_alone_is_judged_on_its_vision_encoder(
+    tmp_path, toolchain, recipe
+):
+    toolchain.repack_toml = SMOLVLM2_TOML
+    toolchain.metadata_extra = _fast_vlm()
+    toolchain.repack_graphs = _graphs()
+    model = smolvlm2_checkpoint(tmp_path)
+    (export,) = run_export(
+        ExportRequest(model=str(model), output_dir=tmp_path / "out", recipes=(recipe,))
+    ).exports
+    assert export.ok, export.check.detail
+    (call,) = toolchain.exports
+    assert _recipes(call.argv) == {VISION: toolchain_argument(recipe)}
+    types = export.as_dict()["weight_types"]
+    assert types["detail"] == f"vision encoder: {recipe}'s own types, checked"
+    assert set(types["sections"]) == {"prefill_decode", "vision_encoder", "vision_adapter"}
 
 
 def test_only_an_exported_encoder_is_given_a_recipe():
@@ -134,7 +161,7 @@ def test_a_text_export_is_given_no_encoder_recipe_and_read_for_none(tmp_path, to
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("recipe", ["none", "weight_only_wf16_afp32"])
+@pytest.mark.parametrize("recipe", ["none", "fp32", "weight_only_wf16_afp32", "fp16"])
 def test_a_float_bundle_with_int8_encoders_is_refused_and_set_aside(tmp_path, toolchain, recipe):
     towers = {"FULLY_CONNECTED": {"INT8": 15}}
     toolchain.types_report = {"sections": {"vision_encoder": towers, "audio_encoder_hw": towers}}
@@ -200,6 +227,24 @@ def test_a_refusal_names_every_wrong_operator_of_the_section():
 
 def test_an_fp32_encoder_holds_no_fp16_weight():
     assert not tower_types.judge(_towers(), "fp32", BOTH).passed
+
+
+def test_the_report_says_which_encoders_were_checked():
+    ours = BOTH | {"vision_encoder_quantization_recipe": False}
+    asked = "the recipe is the caller's own --flag, not checked"
+    said = {
+        ("fp16", True): "vision and audio encoder: fp16's own types, checked",
+        ("fp16", False): "audio encoder: fp16's own types, checked; vision encoder: " + asked,
+        ("int8", True): "vision and audio encoder: the exporter's own recipe, not checked",
+        ("int8", False): "audio encoder: the exporter's own recipe, not checked; vision encoder: "
+        + asked,
+    }
+    for (recipe, both), detail in said.items():
+        held = tower_types.judge(_towers(), recipe, BOTH if both else ours)
+        assert held.passed and held.detail == detail
+    none_of_ours = {"vision_encoder_quantization_recipe": False}
+    held = tower_types.judge(_towers(), "fp16", none_of_ours)
+    assert held.passed and held.detail == "vision encoder: " + asked
 
 
 def test_an_encoder_the_caller_set_is_not_judged_and_the_other_is():
