@@ -530,6 +530,7 @@ class _Op:
 
 BMM, GATHER, LOOKUP = 126, 36, 7
 TRANSPOSE, RESHAPE = 39, 22
+CONV, DEPTHWISE, CONV3D, TRANSPOSE_CONV = 3, 4, 113, 67
 
 
 def _fake_file(
@@ -605,6 +606,10 @@ def _fake_file(
             "EMBEDDING_LOOKUP": LOOKUP,
             "TRANSPOSE": TRANSPOSE,
             "RESHAPE": RESHAPE,
+            "CONV_2D": CONV,
+            "DEPTHWISE_CONV_2D": DEPTHWISE,
+            "CONV_3D": CONV3D,
+            "TRANSPOSE_CONV": TRANSPOSE_CONV,
         },
     )
     schema.TensorType = type(  # type: ignore[attr-defined]

@@ -777,6 +777,29 @@ def test_each_weight_the_rules_select_is_audited(recipe, row, value, said):
     assert said in check.detail
 
 
+@pytest.mark.parametrize("op", ["CONV_2D", "DEPTHWISE_CONV_2D", "CONV_3D", "TRANSPOSE_CONV"])
+def test_a_robot_int4_with_a_quantized_convolution_kernel_fails_the_audit(op):
+    # Every linear weight int4 as the recipe writes it, and one convolution kernel int8: the
+    # robot int4 layout keeps convolutions float.
+    audit = _audit("int4")
+    audit["weights"] = [*audit["weights"], [op, "INT8", True, False, False, False, False, 1]]
+    check = audit_verdict("int4", audit)
+    assert check.outcome is Outcome.FAILED, check.detail
+    assert f"1 {op} weight(s) are INT8 quantized, not FLOAT32" in check.detail
+    # Its kernel float32: the file passes.
+    audit["weights"][-1] = [op, "FLOAT32", False, False, False, False, False, 1]
+    assert audit_verdict("int4", audit).outcome is Outcome.PASSED
+    # The other precisions' convolution kernels are not held by this table: their audit is what
+    # it was.
+    for recipe in ("fp16", "int8"):
+        other = _audit(recipe)
+        other["weights"] = [*other["weights"], [op, "INT8", True, False, False, False, False, 1]]
+        assert audit_verdict(recipe, other).outcome is Outcome.PASSED
+    fp32 = _audit("fp32")
+    fp32["weights"] = [*fp32["weights"], [op, "INT8", True, False, False, False, False, 1]]
+    assert audit_verdict("fp32", fp32).outcome is Outcome.FAILED
+
+
 def test_a_vla_recipe_without_its_weights_is_could_not_check():
     for recipe in ("fp32", "fp16", "int8", "int4"):
         assert audit_verdict(recipe, {**_audit(recipe), "weights": None}).outcome is (
@@ -1563,6 +1586,9 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
         _WTensor(f32, [1, 50, 720], 0),  # 9 a 3-D output
         _WTensor(f32, [500, 64], 10),  # 10 a float32 table read by GATHER
         _WTensor(f32, [1, 8], 0),  # 11 an activation GATHER reads: no weight
+        _WTensor(i8, [768, 16, 16, 3], 11, _WQuant(scales=768)),  # 12 an int8 conv kernel
+        _WTensor(f32, [1, 32, 32, 3], 0),  # 13 a picture
+        _WTensor(f32, [1, 3, 3, 64], 12),  # 14 a float32 depthwise kernel
     ]
     tensors[1].name = "first/fc"
     tensors[9].name = "second/fc"
@@ -1575,8 +1601,10 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
         _FbOp(1, [7, 8], 9),  # EMBEDDING_LOOKUP of table 8
         _FbOp(3, [10, 7], 9),  # GATHER of table 10 (its first input)
         _FbOp(3, [11, 7], 9),  # GATHER of an activation
+        _FbOp(4, [13, 12], 9),  # CONV_2D: its kernel, the second input
+        _FbOp(5, [13, 14], 9),  # DEPTHWISE_CONV_2D
     ]
-    codes = [fc, emb, deq, gather]
+    codes = [fc, emb, deq, gather, 3, 4]
 
     class Code:
         def __init__(self, builtin: int) -> None:
@@ -1632,6 +1660,10 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
             "BATCH_MATMUL": 126,
             "TRANSPOSE": 39,
             "RESHAPE": 22,
+            "CONV_2D": 3,
+            "DEPTHWISE_CONV_2D": 4,
+            "CONV_3D": 113,
+            "TRANSPOSE_CONV": 67,
         },
     )
     schema.TensorType = type(
@@ -1653,6 +1685,8 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
             ["FULLY_CONNECTED", "FLOAT16", False, False, False, False, False, 1],
             ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, False, 1],
             ["GATHER", "FLOAT32", False, False, False, False, False, 1],
+            ["CONV_2D", "INT8", True, False, False, False, False, 1],
+            ["DEPTHWISE_CONV_2D", "FLOAT32", False, False, False, False, False, 1],
         ],
         key=str,
     )

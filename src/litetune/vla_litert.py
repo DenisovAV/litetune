@@ -1394,8 +1394,13 @@ def _counts(value: Any) -> dict[str, int] | None:
 # block wide or not, and flattening or not (`weight_audit`). Read from the rules. Under `VLA_INT4`
 # every fully connected weight is int4, whatever its width: in blocks where a block of 32 divides
 # its input and it is wider than one block, channelwise otherwise; only the embedding table (an
-# EMBEDDING_LOOKUP's or a constant GATHER's) is int8. A file holding an int8 or float linear
-# weight fails its audit.
+# EMBEDDING_LOOKUP's or a constant GATHER's) is int8, and a convolution's kernel stays float32
+# (the recipe's rules select fully connected ops and lookups only). A file holding an int8 or
+# float linear weight, or a quantized convolution kernel, fails its audit. The other recipes'
+# convolution kernels are not held here (`weight_problems` skips them).
+CONVOLUTIONS: Final = frozenset({"CONV_2D", "DEPTHWISE_CONV_2D", "CONV_3D", "TRANSPOSE_CONV"})
+
+
 def expected_weight(
     resolved: str,
     op: str,
@@ -1406,6 +1411,8 @@ def expected_weight(
     """The weight a VLA recipe must have written, or None for a recipe this table does not hold."""
     if resolved == recipes.NO_QUANTIZATION:
         return ("FLOAT32", False, False)
+    if op in CONVOLUTIONS:
+        return ("FLOAT32", False, False) if resolved == VLA_INT4 else None
     if resolved == VLA_FP16:
         return ("FLOAT16", False, False) if op == "FULLY_CONNECTED" else ("FLOAT32", False, False)
     if resolved == VLA_INT8:
@@ -1438,6 +1445,8 @@ def weight_problems(resolved: str, weights: Any) -> list[str] | None:
         wanted = expected_weight(
             resolved, op, bool(unaligned), bool(single_block), bool(flattening)
         )
+        if wanted is None and op in CONVOLUTIONS:
+            continue
         if wanted is None:
             return None
         if (dtype, bool(quantized), bool(blockwise)) != wanted:
@@ -2457,7 +2466,8 @@ def audit(path):
 
 
 def weight_audit(path, block, marked=None):
-    """Every weight a FULLY_CONNECTED, EMBEDDING_LOOKUP, GATHER or BATCH_MATMUL op reads (a
+    """Every weight a FULLY_CONNECTED, EMBEDDING_LOOKUP, GATHER, BATCH_MATMUL or convolution
+    (CONV_2D, DEPTHWISE_CONV_2D, CONV_3D, TRANSPOSE_CONV: its kernel) op reads (a
     GATHER's table is its first input, the others' weight their second; a BATCH_MATMUL's either
     operand where it is a constant, as a linear layer litert_torch did not write as
     FULLY_CONNECTED is, GR00T's one-row tables in the float graphs), as the file holds it,
@@ -2483,7 +2493,11 @@ def weight_audit(path, block, marked=None):
     read_by = {schema.BuiltinOperator.FULLY_CONNECTED: ("FULLY_CONNECTED", 1),
                schema.BuiltinOperator.EMBEDDING_LOOKUP: ("EMBEDDING_LOOKUP", 1),
                schema.BuiltinOperator.GATHER: ("GATHER", 0),
-               schema.BuiltinOperator.BATCH_MATMUL: ("BATCH_MATMUL", 1)}
+               schema.BuiltinOperator.BATCH_MATMUL: ("BATCH_MATMUL", 1),
+               schema.BuiltinOperator.CONV_2D: ("CONV_2D", 1),
+               schema.BuiltinOperator.DEPTHWISE_CONV_2D: ("DEPTHWISE_CONV_2D", 1),
+               schema.BuiltinOperator.CONV_3D: ("CONV_3D", 1),
+               schema.BuiltinOperator.TRANSPOSE_CONV: ("TRANSPOSE_CONV", 1)}
     found = {}
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
         model = schema.Model.GetRootAs(buf, 0)
