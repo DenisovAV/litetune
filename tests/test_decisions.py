@@ -217,6 +217,33 @@ def test_a_character_that_splitlines_splits_on_is_a_line_break(char):
         decision_from({"question": "Q?", "options": [{"id": f"a{char}b"}, {"id": "b"}]}, "q")
 
 
+@pytest.mark.parametrize("text", ["\ufeff", "\ufeffjoy", "joy\ufeff", "\ufeff joy"])
+@pytest.mark.parametrize(
+    ("what", "asked"),
+    [
+        ("the question", lambda text: {"question": text}),
+        ("the id", lambda text: {"options": [{"id": "joy"}, {"id": text}]}),
+        (
+            "the description",
+            lambda text: {"options": [{"id": "joy"}, {"id": "b", "description": text}]},
+        ),
+        ("the none_option", lambda text: {"none_option": text}),
+    ],
+    ids=["question", "id", "description", "none_option"],
+)
+def test_a_byte_order_mark_that_dart_trims_off_is_refused(what, asked, text):
+    obj = {"question": "Q?", "options": [{"id": "a"}, {"id": "b"}], **asked(text)}
+
+    with pytest.raises(DecisionError, match=f"{what} .*starts or ends with U\\+FEFF"):
+        decision_from(obj, "q")
+
+
+def test_a_byte_order_mark_inside_a_text_is_left_as_written():
+    """Dart's `trim()` leaves it where it is, so both sides read one id."""
+    decision = decision_from({"question": "Q?", "options": [{"id": "a\ufeffb"}, {"id": "b"}]}, "q")
+    assert decision.ids == ("a\ufeffb", "b")
+
+
 def test_a_lone_surrogate_is_refused_naming_it():
     with pytest.raises(DecisionError, match="lone surrogate U\\+D800"):
         decision_from({"question": "Q?", "options": [{"id": "a\ud800"}, {"id": "b"}]}, "q")

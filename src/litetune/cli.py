@@ -873,9 +873,10 @@ def _add_prepare(sub) -> None:
             "the decision the rows are trained for: one question, its type (choice, noul or "
             "score), its options in order with optional descriptions, and an optional "
             'none_option for rows labelled null. Each row is {"prompt": <the state>, '
-            '"label": <option id>}, rendered into the prompt createDecider is to '
-            "score (the 2026-10-16 design). Rows with labels and no completions are decisions "
-            "without it too, asked a generic question about their sorted labels. For --base-model "
+            '"label": <option id>}, rendered into the prompt flutter_edge_ai\'s '
+            "createDecider (2.9.6, experimental) scores. Rows with labels and no completions "
+            "are decisions without it too, asked a generic question about their sorted labels. "
+            "For --base-model "
             f"{EMBEDDING_MODEL} a row may instead be an image row, "
             '{"image": <a PNG or JPEG file, relative to --data or absolute>, "label": <option '
             "id>}; the file is checked and copied into the split, and a rows file is all image "
@@ -4075,6 +4076,7 @@ def _bundle_lora(args: argparse.Namespace) -> int:
         events=_stream(),
     )
     lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in result.checks.checks]
+    lines += [f"  note: {text}" for text in result.record.get("limitations", ())]
     _report({"checks": result.checks.as_dict(), "adapter": result.record}, lambda: lines, args.json)
     if result.artifact is None:
         # Nothing was bundled: the exit code is the check's.
@@ -4236,6 +4238,10 @@ def _bundle(args: argparse.Namespace) -> int:
         structured_output = structured.bundle_section(manifest)
     except structured.SchemaError as exc:
         raise BundleInputError(f"{args.verify_manifest}: {exc}") from exc
+    schema_note = None
+    if structured_output is not None:
+        schema_note = structured.schema_note(structured_output["schema"])
+        structured_output = structured.with_app_schema(structured_output)
     if structured_output is not None and args.declarations is not None:
         raise BundleInputError(
             "--verify-manifest measured a structured-output model, which answers with a JSON "
@@ -4307,6 +4313,7 @@ def _bundle(args: argparse.Namespace) -> int:
         attribution=manifest.get("attribution") or {},
         limitations=tuple(manifest.get("limitations") or ())
         + runtime_notes
+        + ((schema_note,) if schema_note is not None else ())
         + tuple(models.limitations_for(args.base_model))
         # Only when there are declarations to order. A model called without
         # tools cannot be affected by this, and a limitation that does not
@@ -4487,7 +4494,7 @@ def summarise_bundle(result: BundleResult) -> list[str]:
             f"{str(contract.decision.get('section_sha256', '')).split(':')[-1][:16]}"
         )
         lines.append("  use it with:")
-        call = str(contract.decision.get("create_decider", ""))
+        call = str(contract.decision.get("dart", ""))
         lines.extend(f"    {line}" for line in call.splitlines())
     for check in result.checks.checks:
         if check.outcome is not Outcome.PASSED:

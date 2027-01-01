@@ -50,6 +50,7 @@ from typing import Any, Final, Literal
 from litetune import envs, jsonfile, llm_video, owned, structured, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_section import (
+    METHOD_FRESH_ENGINE,
     SECTION_NAME,
     dart_call,
     payload_bytes,
@@ -266,6 +267,16 @@ class Contract:
                     f"contract.structured_output: the schema hashes to {digest}, and the "
                     f"contract records {section.get('schema_sha256')}"
                 )
+            # Compared as text: the order of `properties` is the order of the answer.
+            form = structured.with_app_schema({"schema": schema})
+            if "app_schema" in section and (
+                "app_schema" not in form
+                or json.dumps(section["app_schema"]) != json.dumps(form["app_schema"])
+            ):
+                raise ContractError(
+                    "contract.structured_output: app_schema is not the form of the schema beside "
+                    "it that flutter_edge_ai's ResponseFormat.jsonSchema takes"
+                )
         object.__setattr__(self, "established_against", dict(self.established_against))
         object.__setattr__(self, "stop_tokens", tuple(self.stop_tokens))
         object.__setattr__(self, "notes", tuple(self.notes))
@@ -291,11 +302,17 @@ class Contract:
                 "must not apply a template of its own (litert-lm: --no-template)"
             )
         if self.decision is not None:
-            return (
-                "the serving runtime applies its own chat template to the one user turn the "
-                "decider renders from the decision section (the input, the question and one "
-                "option per line), then scores each option; no tools are declared"
+            turn = (
+                "the serving runtime applies its own chat template to one user turn: the input, "
+                "then the decision section's question and one option per line"
             )
+            payload = self.decision.get("payload") or {}
+            if payload.get("method") == METHOD_FRESH_ENGINE:
+                return (
+                    f"{turn}; the model answers with the option's id, generated as the contract's "
+                    "decision.dart does, and no tools are declared"
+                )
+            return f"{turn}; the decider scores each option, and no tools are declared"
         if self.structured_output is not None:
             return (
                 "the serving runtime applies its own chat template to the conversation; no tools "
@@ -379,10 +396,39 @@ class Contract:
                 WireConvention(data["wire_convention"]) if data.get("wire_convention") else None
             ),
             notes=data.get("notes") or (),
-            decision=data.get("decision"),
+            decision=_with_decision_calls(data.get("decision")),
             structured_output=data.get("structured_output"),
             video=data.get("video"),
         )
+
+
+def _decision_calls(payload: Mapping[str, Any]) -> dict[str, str]:
+    """The Dart an app runs the decision with, by its keys in the contract.
+
+    `create_decider` is the key litetune 0.13.3 wrote, for every decision. It stays
+    where the call is `createDecider`, for a reader of that contract.
+    """
+    call = dart_call(dict(payload))
+    if payload.get("method") == METHOD_FRESH_ENGINE:
+        return {"dart": call}
+    return {"dart": call, "create_decider": call}
+
+
+def _with_decision_calls(decision: Any) -> Any:
+    """A contract's decision, its calls written from the payload where it records no `dart`.
+
+    litetune 0.13.3 wrote `create_decider` alone, without the question, and wrote it
+    for a `fresh_engine` decision too.
+    """
+    if not isinstance(decision, Mapping) or "create_decider" not in decision or "dart" in decision:
+        return decision
+    kept = {key: value for key, value in decision.items() if key != "create_decider"}
+    try:
+        return {**kept, **_decision_calls(kept["payload"])}
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ContractError(
+            f"contract.decision.payload is not a decision litetune wrote: {exc!r}"
+        ) from exc
 
 
 # -- a model trained on video -----------------------------------------------------------------
@@ -773,10 +819,9 @@ class BundleResult:
             "checks": self.checks.as_dict(),
             "limitations": list(self.limitations),
             # Only once the section is in the file: a model without it is an
-            # ordinary chat model, which the 2026-10-16 design has createDecider
-            # refuse.
+            # ordinary chat model, which createDecider refuses.
             "use": (
-                {"dart": self.request.contract.decision["create_decider"]}
+                {"dart": self.request.contract.decision["dart"]}
                 if self.request.contract.decision is not None
                 else None
             ),
@@ -1212,7 +1257,7 @@ def _bundle_manifest(request: BundleRequest, result: BundleResult) -> RunManifes
 def _sorted_keys(value: Any) -> Any:
     """`value` with every mapping's keys sorted, as `sort_keys=True` writes it -- but a schema.
 
-    A structured-output schema keeps its key order: its `properties` order is
+    A structured-output schema, and its `app_schema`, keeps its key order: its `properties` order is
     the order the model writes its answer in, and its digest is taken over that
     order (`structured.schema_digest`). Sorted, the shipped schema would hash to
     another digest than the one beside it, and an application handing it to
@@ -1222,7 +1267,7 @@ def _sorted_keys(value: Any) -> Any:
         return {
             str(k): (
                 {
-                    kk: vv if kk == "schema" else _sorted_keys(vv)
+                    kk: vv if kk in ("schema", "app_schema") else _sorted_keys(vv)
                     for kk, vv in sorted(value[k].items())
                 }
                 if k == "structured_output" and isinstance(value[k], Mapping)
@@ -1389,8 +1434,8 @@ def _build(
     # recorded, so the member and the check below name the bytes that ship, in
     # the event stream and in `report.json` alike. Into the copy, never the
     # caller's file: the question, the trained options and the calibration travel
-    # inside the `.litertlm`, where the 2026-10-16 design has flutter_edge_ai's
-    # `createDecider` read them. When verify's status withholds the section, any
+    # inside the `.litertlm`, where flutter_edge_ai's `createDecider` reads
+    # them. When verify's status withholds the section, any
     # section the file already carries is taken out instead.
     section_check: Check | None = None
     withheld: Check | None = None
@@ -1647,9 +1692,9 @@ def _section_target(request: BundleRequest, copied: Path | None) -> Check | None
     if copied.is_dir() or copied.suffix != ".litertlm":
         return Check.failed(
             name,
-            f"{copied.name} is not a .litertlm; the decision section is part of the bundle "
-            "file the 2026-10-16 design has createDecider load, so a decision model is bundled "
-            "as its converted file",
+            f"{copied.name} is not a .litertlm; the decision section is part of the "
+            "file flutter_edge_ai's createDecider loads, so a decision model is bundled as its "
+            "converted file",
         )
     if request.verified_sha256 is None:
         return Check.failed(
@@ -1727,7 +1772,7 @@ def _write_decision_section(request: BundleRequest, copied: Path, events: EventS
         # Of the section's bytes in the file, in the order verify wrote the keys;
         # `payload` above is the same object, written sorted with the contract.
         "section_sha256": hash_bytes(data),
-        "create_decider": dart_call(payload),
+        **_decision_calls(payload),
     }
     report = written.report
     return Check.passed(

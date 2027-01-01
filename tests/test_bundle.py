@@ -1913,6 +1913,11 @@ def test_a_bundle_without_tools_does_not_explain_its_prompt_mode_by_tool_declara
     decision = a_contract(prompt_mode=runtime, decision={"name": "litetune.decision"})
     assert "decider" in decision.as_dict()["prompt_mode_meaning"]
     assert "no tools are declared" in decision.as_dict()["prompt_mode_meaning"]
+    payload = {"method": "fresh_engine"}
+    fresh = a_contract(prompt_mode=runtime, decision={"payload": payload})
+    meaning = fresh.as_dict()["prompt_mode_meaning"]
+    assert "generated" in meaning and "no tools are declared" in meaning
+    assert "scores" not in meaning
     bare = a_contract(prompt_mode=runtime)
     assert "declares no tools" in bare.as_dict()["prompt_mode_meaning"]
     tools = a_contract(prompt_mode=runtime, declarations_sha256="sha256:" + "0" * 64)
