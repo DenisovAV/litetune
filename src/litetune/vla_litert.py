@@ -2586,19 +2586,34 @@ def from_constants(model, sub):
         made_by[op.Outputs(0)] = [op.Inputs(i) for i in range(op.InputsLength())]
     known = {}
 
-    def constant(index, seen=()):
-        if index in known:
-            return known[index]
+    def holds_data(index):
         tensor = sub.Tensors(index)
         data = model.Buffers(tensor.Buffer()) if tensor.Buffer() > 0 else None
-        if data is not None and (data.DataLength() > 0 or data.Offset() > 1):
-            got = True
-        elif index not in made_by or index in seen:
-            got = False
-        else:
-            got = all(constant(i, (*seen, index)) for i in made_by[index] if i >= 0)
-        known[index] = got
-        return got
+        return data is not None and (data.DataLength() > 0 or data.Offset() > 1)
+
+    def constant(index):
+        # Depth first on an explicit stack, a graph's chain of ops being as deep as it is long:
+        # each tensor is first opened (its inputs pushed), then, when they are known, decided.
+        # One reached again while still open is on a cycle, which no constant closes: decided
+        # then, from inputs not yet known taken as not constant.
+        stack, opened = [index], set()
+        while stack:
+            at = stack[-1]
+            if at in known:
+                stack.pop()
+                continue
+            inputs = [i for i in made_by.get(at, ()) if i >= 0]
+            if at not in opened:
+                opened.add(at)
+                if holds_data(at):
+                    known[at] = True
+                elif at not in made_by:
+                    known[at] = False
+                else:
+                    stack.extend(i for i in inputs if i not in known)
+                continue
+            known[at] = all(known.get(i, False) for i in inputs)
+        return known[index]
 
     return constant
 

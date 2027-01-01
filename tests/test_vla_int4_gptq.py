@@ -3734,3 +3734,77 @@ def test_a_channelwise_weight_stored_negated_with_no_folded_constant_is_refused(
         assert got["channelwise"]["by_integers"] == matched
         assert got["absent"] == ([] if matched else ["m.r0"])
         assert int4_gptq.judge(got).passed is bool(matched)
+
+
+class _ChainTensor:
+    def __init__(self, buffer: int) -> None:
+        self.buffer = buffer
+
+    def Buffer(self) -> int:  # noqa: N802
+        return self.buffer
+
+
+class _ChainOp:
+    def __init__(self, inputs: list[int], outputs: list[int]) -> None:
+        self.inputs, self.outputs = inputs, outputs
+
+    def InputsLength(self) -> int:  # noqa: N802
+        return len(self.inputs)
+
+    def Inputs(self, k: int) -> int:  # noqa: N802
+        return self.inputs[k]
+
+    def OutputsLength(self) -> int:  # noqa: N802
+        return len(self.outputs)
+
+    def Outputs(self, k: int) -> int:  # noqa: N802
+        return self.outputs[k]
+
+
+class _ChainData:
+    def DataLength(self) -> int:  # noqa: N802
+        return 4
+
+    def Offset(self) -> int:  # noqa: N802
+        return 0
+
+
+class _ChainModel:
+    def Buffers(self, k: int) -> _ChainData:  # noqa: N802
+        return _ChainData()
+
+
+class _ChainSub:
+    """Tensors 0..n, tensor 0 holding data where `constant`, each other one an op's output."""
+
+    def __init__(self, ops: list[_ChainOp], constant: set[int]) -> None:
+        self.ops, self.constant = ops, constant
+
+    def OperatorsLength(self) -> int:  # noqa: N802
+        return len(self.ops)
+
+    def Operators(self, k: int) -> _ChainOp:  # noqa: N802
+        return self.ops[k]
+
+    def Tensors(self, k: int) -> _ChainTensor:  # noqa: N802
+        return _ChainTensor(1 if k in self.constant else 0)
+
+
+@pytest.mark.parametrize("source_is_constant", [False, True])
+def test_a_kernel_behind_a_chain_deeper_than_the_recursion_limit_is_still_resolved(
+    source_is_constant,
+):
+    # A graph's chain of ops is as deep as it is long: tensor k+1 = op(tensor k), 3000 deep.
+    ns = _script()
+    n = 3000
+    sub = _ChainSub(
+        [_ChainOp([k], [k + 1]) for k in range(n)], {0} if source_is_constant else set()
+    )
+    assert ns["from_constants"](_ChainModel(), sub)(n) is source_is_constant
+
+
+def test_a_cycle_of_ops_is_not_computed_from_constants():
+    ns = _script()
+    # 1 = op(2, 0), 2 = op(1): a cycle through 0, which holds data, closes nothing.
+    sub = _ChainSub([_ChainOp([2, 0], [1]), _ChainOp([1], [2])], {0})
+    assert ns["from_constants"](_ChainModel(), sub)(1) is False
