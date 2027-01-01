@@ -90,11 +90,11 @@ for any text task: litetune does not put the schema into it.
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
   give another schema.
   flutter_edge_ai's `ResponseFormat.jsonSchema` takes the same keywords in a narrower form:
-  one name as a `type`, given at the root, and up to 32 nested subschemas. Where a row's
-  schema says the same in that form, `bundle` writes it beside the schema (`app_schema`,
-  below). Where it does not, as with the `type` list `["string", "null"]` or a root with no
-  `type`, `prepare` and `tune` say so before training, with the key, where it is and a form
-  the package takes, and go on.
+  one name as a `type`, given at the root, up to 32 nested subschemas, and integers below
+  2^53. Where litetune can spell a row's schema that way, `bundle` writes it beside the schema
+  (`app_schema`, below). For any other, such as one with the `type` list `["string", "null"]`
+  or a root with no `type`, `prepare` and `tune` say before training which key it is, where,
+  and what the package takes there, and train on the schema as it is.
 - **`verify`** scores the rows with `json-schema`, chosen by the rows; a text
   `--scorer` is refused for them. An answer is the generation with its turn markers off, and it has
   to be one JSON value: a code fence or a sentence around it is not one.
@@ -133,7 +133,7 @@ for any text task: litetune does not put the schema into it.
   contract (or the LoRA file's `generation`), and refuse `--declarations`. `schema` is the
   text the model was trained and measured with. Where flutter_edge_ai's
   `ResponseFormat.jsonSchema` takes it in another form, without `$schema` and `$comment` for
-  one, the contract has that form too, as `app_schema`: pass it there.
+  one, the contract and the LoRA file have that form too, as `app_schema`: pass it there.
 
 ## Tool calling through the runtime
 

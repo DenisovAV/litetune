@@ -42,7 +42,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -207,14 +207,23 @@ def app_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
     `type` one name and given at the root, `required` names among `properties`, `enum` values
     distinct, `$schema` and `$comment` outside its dialect. Each is rewritten where another
     spelling says the same thing; the rest raises `SchemaError`, naming the key, where, and a
-    form it takes. LiteRT-LM 0.21.0 takes those too, so this refuses nothing by itself:
-    `app_schema_note` says it.
+    form it takes. Nothing is refused by it: `schema_note` says it.
     """
     return _app_schema(schema, "$", 1)
 
 
-def app_schema_note(schema: Mapping[str, Any]) -> str | None:
-    """What keeps `schema` from a form `ResponseFormat.jsonSchema` takes; `None` if it has one."""
+def schema_note(schema: Mapping[str, Any]) -> str | None:
+    """What a runtime or an application takes that `schema` is not; `None` when it has both.
+
+    Said, never refused: the model is trained on the schema as the rows give it.
+    """
+    if found := _past_double(schema, "$"):
+        # LiteRT-LM 0.21.0, sent a maximum of 401 digits on 2027-01-01: "Failed to create
+        # LLGuidance constraint: number out of range".
+        return (
+            "LiteRT-LM 0.21.0 holds a reply to a schema whose numbers a double can hold, and "
+            f"{found} carries a larger one"
+        )
     try:
         app_schema(schema)
     except SchemaError as exc:
@@ -240,23 +249,19 @@ def with_app_schema(section: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
-def check_numbers(schema: Mapping[str, Any], where: str = "$") -> None:
-    """Refuse a number no double holds, naming the key and where. Raises `SchemaError`.
-
-    LiteRT-LM 0.21.0 does not build a constraint from such a schema ("Failed to create
-    LLGuidance constraint: number out of range", 2027-01-01).
-    """
+def _past_double(schema: Mapping[str, Any], where: str) -> str | None:
+    """Where `schema` first carries a number past a double's range: the key and its path."""
     for key, value in schema.items():
         if key == "properties":
             for name, sub in value.items():
-                check_numbers(sub, f"{where}.properties.{name}")
+                if found := _past_double(sub, f"{where}.properties.{name}"):
+                    return found
         elif key == "items":
-            check_numbers(value, f"{where}.items")
+            if found := _past_double(value, f"{where}.items"):
+                return found
         elif _beyond_double(value):
-            raise SchemaError(
-                f"{key!r} at {where} carries a number larger than a double holds, and LiteRT-LM "
-                "0.21.0 refuses to hold a reply to a schema with one"
-            )
+            return f"{key!r} at {where}"
+    return None
 
 
 def _app_schema(schema: Mapping[str, Any], where: str, level: int) -> dict[str, Any]:
@@ -265,9 +270,21 @@ def _app_schema(schema: Mapping[str, Any], where: str, level: int) -> dict[str, 
             f"{_APP_TAKES} up to {_APP_DEPTH} nested subschemas, and this schema goes deeper, at "
             f"{where}; for an app on flutter_edge_ai, a flatter schema is one it takes"
         )
-    if level == 1:
-        check_numbers(schema)
-    out = {key: value for key, value in schema.items() if key not in ("$schema", "$comment")}
+    for key, value in schema.items():
+        if key in _CONSTRAINTS - {"properties", "items"} and _rounded(value):
+            raise SchemaError(
+                f"flutter_edge_ai's ResponseFormat.jsonSchema compares integers exactly below "
+                f"2^53, and {key!r} at {where} carries a larger one; for an app on "
+                "flutter_edge_ai, write such a value as a string"
+            )
+    out = {
+        key: value
+        for key, value in schema.items()
+        if key not in ("$schema", "$comment")
+        # The package copies an annotation and reads no number in it, but one past a double's
+        # range is not a number it takes.
+        and not (key in _ANNOTATIONS and _beyond_double(value))
+    }
     # The values a `const` or an `enum` leaves are a finite list, so their type is read off them.
     listed: list[Any] | None = None
     if "const" in schema:
@@ -278,12 +295,9 @@ def _app_schema(schema: Mapping[str, Any], where: str, level: int) -> dict[str, 
             if not any(same_json(value, other) for other in distinct):
                 distinct.append(value)
         if isinstance(schema.get("type"), list):
-            distinct = [v for v in distinct if _of_types(v, schema["type"])]
-        if not distinct:
-            raise SchemaError(
-                f"{_APP_TAKES} a non-empty 'enum', and at {where} no value of it is of the "
-                "'type' beside it; for an app on flutter_edge_ai, leave the property out"
-            )
+            # Where none is of the types, no value conforms, and all of them beside one of the
+            # types say that too.
+            distinct = [v for v in distinct if _of_types(v, schema["type"])] or distinct
         out["enum"] = distinct
         listed = distinct if listed is None else listed
     kind = _app_type(schema, listed, where)
@@ -298,8 +312,17 @@ def _app_schema(schema: Mapping[str, Any], where: str, level: int) -> dict[str, 
             name: _app_schema(sub, f"{where}.properties.{name}", level + 1)
             for name, sub in schema.get("properties", {}).items()
         }
-        for name in schema.get("required", ()):
-            properties.setdefault(name, {})
+        undeclared = [name for name in schema.get("required", ()) if name not in properties]
+        if len(undeclared) > 1:
+            # The answers give these in each target's own order (`_ordered`); LiteRT-LM 0.21.0
+            # holds a reply to the order of `required` (llguidance 1.9.1, `gen_json_object`).
+            raise SchemaError(
+                f"{_APP_TAKES} 'required' names that 'properties' lists, and at {where} it "
+                f"lists none of {json.dumps(undeclared)}; for an app on flutter_edge_ai, list "
+                "them there in the order the answers give them"
+            )
+        for name in undeclared:
+            properties[name] = _app_schema({}, f"{where}.properties.{name}", level + 1)
         out["properties"] = properties
     if "items" in schema:
         out["items"] = _app_schema(schema["items"], f"{where}.items", level + 1)
@@ -325,9 +348,12 @@ def _app_type(schema: Mapping[str, Any], listed: list[Any] | None, where: str) -
     if len(kinds) == 1:
         return str(kinds[0])
     if listed is not None:
-        if (kind := _common_type(listed)) is not None and _of_types(listed[0], kinds):
+        if not any(_of_types(value, kinds) for value in listed):
+            # No value conforms, whichever of the types is named.
+            return str(kinds[0])
+        if (kind := _common_type(listed)) is not None:
             return kind
-        if where != "$" and all(_of_types(value, kinds) for value in listed):
+        if where != "$":
             return None
     if where != "$" and set(kinds) >= set(TYPES) - {"integer"}:
         return None
@@ -355,8 +381,8 @@ def _of_types(value: Any, kinds: Iterable[str]) -> bool:
     return any(_is_type(value, kind) for kind in kinds)
 
 
-def _beyond_double(value: Any) -> bool:
-    """Whether `value` holds an integer no double does, which Dart's reader makes infinite."""
+def _numbers(value: Any) -> Iterator[int | float]:
+    """Every number in a JSON value, booleans not among them."""
     stack = [value]
     while stack:
         item = stack.pop()
@@ -364,12 +390,27 @@ def _beyond_double(value: Any) -> bool:
             stack.extend(item.values())
         elif isinstance(item, list):
             stack.extend(item)
-        elif isinstance(item, int) and not isinstance(item, bool):
-            try:
-                float(item)
-            except OverflowError:
-                return True
+        elif isinstance(item, int | float) and not isinstance(item, bool):
+            yield item
+
+
+def _beyond_double(value: Any) -> bool:
+    """Whether `value` holds an integer past a double's range, which Dart reads as infinite."""
+    for number in _numbers(value):
+        try:
+            float(number)
+        except OverflowError:
+            return True
     return False
+
+
+def _rounded(value: Any) -> bool:
+    """Whether `value` holds an integral number an application may read as its neighbour.
+
+    Dart's `jsonDecode` gives a double for an integer outside int64, and on the web for every
+    one, where 2^53 + 1 reads as 2^53.
+    """
+    return any(abs(n) >= 2**53 and n == int(n) for n in _numbers(value))
 
 
 def _count(value: Any) -> bool:

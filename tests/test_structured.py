@@ -1078,6 +1078,44 @@ def test_a_lora_copy_carries_the_schema(tmp_path):
     assert section["constrained_decoding"]["measured"] is False
 
 
+def _lora_copy(tmp_path: Path, schema: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    lora_file, base_artifact, manifest = measured(tmp_path, "passed")
+    manifest = generative(manifest)
+    manifest["scorer"] = {"name": "json-schema"}
+    manifest["structured_output"] = _manifest_for(schema)["structured_output"]
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+    assert result.artifact is not None, result.checks.as_dict()
+    copy = lora.read_adapter(result.artifact)
+    assert copy.metadata is not None
+    # The checks a LoRA file is read with, as before.
+    assert lora.check_adapter_file(copy, manifest["lora"]["base"]) == []
+    return copy.metadata["generation"]["structured_output"], result.record.get("limitations", [])
+
+
+def test_a_lora_copy_adds_the_app_s_form_and_keeps_the_trained_schema(tmp_path):
+    trained = {"$schema": "https://json-schema.org/x", **SCHEMA}
+    section, notes = _lora_copy(tmp_path, trained)
+    assert json.dumps(section["schema"]) == json.dumps(trained)
+    assert section["schema_sha256"] == structured.schema_digest(trained)
+    assert json.dumps(section["app_schema"]) == json.dumps(SCHEMA)
+    assert notes == []
+
+
+def test_a_lora_copy_says_what_the_app_takes_where_it_has_no_form(tmp_path):
+    section, notes = _lora_copy(tmp_path, NULLABLE)
+    assert "app_schema" not in section
+    assert notes == [NULLABLE_NOTE]
+
+
+def test_a_lora_copy_with_no_room_for_the_second_text_is_written_without_it(tmp_path, monkeypatch):
+    trained = {"$comment": "c", **SCHEMA, "title": "t" * 4000}
+    monkeypatch.setattr(lora, "ADAPTER_METADATA_MAX", 8000)
+    section, notes = _lora_copy(tmp_path, trained)
+    assert section["schema"] == trained
+    assert "app_schema" not in section
+    assert len(notes) == 1 and "over 8000 bytes" in notes[0]
+
+
 def test_a_lora_copy_refuses_an_edited_schema(tmp_path):
     lora_file, base_artifact, manifest = measured(tmp_path, "passed")
     manifest = generative(manifest)
@@ -1153,6 +1191,28 @@ def record_of(sub: dict[str, Any], **extra: Any) -> dict[str, Any]:
             record_of({"enum": ["x", None]}),
         ),
         (record_of({"type": [*structured.TYPES]}), record_of({})),
+        # No value conforms, and none does in the form either: the type is not dropped.
+        (record_of({"type": ["string"], "enum": [3]}), record_of({"type": "string", "enum": [3]})),
+        (
+            record_of({"type": ["string", "null"], "enum": [3, 3.0]}),
+            record_of({"type": "string", "enum": [3]}),
+        ),
+        (
+            record_of({"type": ["string", "null"], "const": 3}),
+            record_of({"type": "string", "const": 3}),
+        ),
+        (
+            record_of({"type": ["string", "null"], "const": "x", "enum": [None, "x", 3]}),
+            record_of({"type": "string", "const": "x", "enum": [None, "x"]}),
+        ),
+        ({"const": 1, "enum": ["x", 1]}, {"type": "integer", "const": 1, "enum": ["x", 1]}),
+        ({"type": "integer", "maximum": 2**53 - 1}, {"type": "integer", "maximum": 2**53 - 1}),
+        # The package reads no number in an annotation; one Dart makes infinite is left out.
+        (
+            {"type": "integer", "examples": [2**63 + 1]},
+            {"type": "integer", "examples": [2**63 + 1]},
+        ),
+        ({"type": "integer", "examples": [10**400]}, {"type": "integer"}),
         (
             {"type": "object", "required": ["b"]},
             {"type": "object", "required": ["b"], "properties": {"b": {}}},
@@ -1186,11 +1246,14 @@ def test_only_the_keywords_go_not_names_or_values_spelled_like_them():
     }
 
 
-def nested(levels: int) -> dict[str, Any]:
-    schema: dict[str, Any] = {"type": "string"}
+def wrapped(schema: dict[str, Any], levels: int) -> dict[str, Any]:
     for _ in range(levels):
         schema = {"type": "array", "items": schema}
     return schema
+
+
+def nested(levels: int) -> dict[str, Any]:
+    return wrapped({"type": "string"}, levels)
 
 
 @pytest.mark.parametrize(
@@ -1203,10 +1266,15 @@ def nested(levels: int) -> dict[str, Any]:
         ({"enum": ["x", None]}, r"none at \$"),
         ({}, r"none at \$"),
         (nested(32), r"up to 32 nested subschemas, .* at \$\.items"),
-        (record_of({"maximum": 10**400}), r"'maximum' at \$\.properties\.a carries a number"),
+        ({"const": 2**63 + 1}, r"below 2\^53, and 'const' at \$ carries"),
+        ({"enum": [2**63, 2**63 + 1]}, r"below 2\^53, and 'enum' at \$ carries"),
+        ({"enum": [10**30, 1e30]}, r"below 2\^53, and 'enum' at \$ carries"),
+        (record_of({"const": {"k": [-(2**53)]}}), r"'const' at \$\.properties\.a carries"),
+        (record_of({"maximum": 2**53}), r"below 2\^53, and 'maximum' at \$\.properties\.a"),
+        (wrapped({"type": "object", "required": ["b"]}, 31), r"deeper, at \$.*\.properties\.b;"),
         (
-            record_of({"type": ["string"], "enum": [3]}),
-            r"'enum', and at \$\.properties\.a no value",
+            {"type": "object", "properties": {"z": {}}, "required": ["b", "z", "a"]},
+            r'and at \$ it lists none of \["b", "a"\]; .* in the order the answers give them',
         ),
     ],
 )
@@ -1214,13 +1282,25 @@ def test_a_schema_with_no_such_form_says_the_key_and_where(schema, said):
     structured.check_schema(schema)
     with pytest.raises(SchemaError, match=said):
         structured.app_schema(schema)
-    note = structured.app_schema_note(schema)
+    note = structured.schema_note(schema)
     assert note is not None and re.search(said, note)
     assert structured.with_app_schema({"schema": schema}) == {"schema": schema}
 
 
 def test_31_levels_of_items_are_the_deepest_taken():
     assert structured.app_schema(nested(31)) == nested(31)
+    required = wrapped({"type": "object", "required": ["b"]}, 30)
+    assert structured.schema_note(required) is None
+
+
+def test_a_note_says_what_the_package_takes_not_that_no_form_exists():
+    """`"x"` is the one value this takes, and an app schema for it can be written by hand."""
+    note = structured.schema_note({"enum": ["x", 1], "minimum": 2})
+    assert note == (
+        "flutter_edge_ai's ResponseFormat.jsonSchema takes a schema whose root names its "
+        "'type', and this one gives none at $; for an app on flutter_edge_ai, name there the "
+        "one type the answers have"
+    )
 
 
 def test_the_rewritten_schema_accepts_exactly_what_the_row_s_does():
@@ -1288,7 +1368,9 @@ def test_prepare_takes_a_schema_the_engine_takes_and_says_once_what_the_app_woul
     assert result.limitations.count(NULLABLE_NOTE) == 1
 
 
-@pytest.mark.parametrize("schema", [{}, {"type": ["object", "null"]}, nested(40)])
+@pytest.mark.parametrize(
+    "schema", [{}, {"type": ["object", "null"]}, nested(40), {"maximum": 10**400}]
+)
 def test_a_schema_the_engine_takes_is_read_for_training(tmp_path, schema):
     target: Any = None
     if "items" in schema:
@@ -1304,11 +1386,20 @@ def test_a_schema_with_an_app_form_gives_prepare_nothing_to_say(tmp_path):
     assert not any("ResponseFormat" in text for text in result.limitations)
 
 
-def test_a_number_the_engine_refuses_is_refused_before_training(tmp_path):
+def test_a_number_past_a_double_is_trained_on_and_said(tmp_path, capsys):
     schema = record_of({"type": "integer", "maximum": 10**400})
     data = write_rows(tmp_path / "raw.jsonl", rows_of(schema, {"a": 1}))
-    with pytest.raises(PrepareError, match=r"'maximum' at \$\.properties\.a carries a number"):
-        read_rows(data)
+    result = prepare(PrepareRequest(data=data, output_dir=tmp_path / "out", context_length=512))
+    said = (
+        "LiteRT-LM 0.21.0 holds a reply to a schema whose numbers a double can hold, and "
+        "'maximum' at $.properties.a carries a larger one"
+    )
+    assert (tmp_path / "out" / "train.jsonl").exists()
+    assert result.limitations.count(said) == 1
+    (tmp_path / "b").mkdir()
+    contract, report = _bundled(tmp_path / "b", schema)
+    assert contract["structured_output"]["schema"] == schema
+    assert report["limitations"].count(said) == 1
 
 
 def test_a_null_target_is_an_answer_not_a_missing_label():

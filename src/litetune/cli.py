@@ -4079,6 +4079,7 @@ def _bundle_lora(args: argparse.Namespace) -> int:
         events=_stream(),
     )
     lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in result.checks.checks]
+    lines += [f"  note: {text}" for text in result.record.get("limitations", ())]
     _report({"checks": result.checks.as_dict(), "adapter": result.record}, lambda: lines, args.json)
     if result.artifact is None:
         # Nothing was bundled: the exit code is the check's.
@@ -4242,7 +4243,7 @@ def _bundle(args: argparse.Namespace) -> int:
         raise BundleInputError(f"{args.verify_manifest}: {exc}") from exc
     schema_note = None
     if structured_output is not None:
-        schema_note = structured.app_schema_note(structured_output["schema"])
+        schema_note = structured.schema_note(structured_output["schema"])
         structured_output = structured.with_app_schema(structured_output)
     if structured_output is not None and args.declarations is not None:
         raise BundleInputError(

@@ -5891,7 +5891,7 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
         # `read_rows` has refused a split with two schemas, or schema rows beside others.
         contract = structured.one_schema(row.target for row in rows)
         result.structured_output_sha256 = contract.schema_sha256 if contract else None
-        schema_note = structured.app_schema_note(contract.schema) if contract else None
+        schema_note = structured.schema_note(contract.schema) if contract else None
         decision = decide_prompt_mode(
             prompts,
             request.prompt_mode,

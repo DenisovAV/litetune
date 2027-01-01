@@ -2570,7 +2570,11 @@ def _generation_of(manifest: Mapping[str, Any]) -> dict[str, Any]:
         "prompt_mode": harness.get("prompt_mode"),
         "declarations_sha256": harness.get("declarations_sha256"),
         "scorer": scorer.get("name"),
-        **({"structured_output": section} if section is not None else {}),
+        **(
+            {"structured_output": structured.with_app_schema(section)}
+            if section is not None
+            else {}
+        ),
         "twin": lora_record.get("twin"),
         "gates": [
             {"name": g.get("name"), "outcome": g.get("outcome")}
@@ -2744,7 +2748,23 @@ def bundle_adapter(
         source_sha256=source.get("source_sha256"),
         generation=generation,
     )
+    notes: list[str] = []
+    answers = (generation or {}).get("structured_output")
+    if answers is not None and (note := structured.schema_note(answers["schema"])) is not None:
+        notes.append(note)
     text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if (
+        answers is not None
+        and "app_schema" in answers
+        and len(text.encode("utf-8")) > lora.ADAPTER_METADATA_MAX
+    ):
+        # The copy is not lost for the second text of its schema.
+        del answers["app_schema"]
+        notes.append(
+            "the schema's form for flutter_edge_ai's ResponseFormat.jsonSchema is not in the "
+            f"file: with it the metadata is over {lora.ADAPTER_METADATA_MAX} bytes"
+        )
+        text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(text.encode("utf-8")) > lora.ADAPTER_METADATA_MAX:
         checks.add(
             Check.failed(
@@ -2812,6 +2832,7 @@ def bundle_adapter(
         "decision_written": with_decision,
         "generation_written": generation is not None,
         "metadata": metadata,
+        **({"limitations": notes} if notes else {}),
     }
     _record_artifact(output_dir, final, result.record, BUNDLE_MARKER)
     checks.add(
