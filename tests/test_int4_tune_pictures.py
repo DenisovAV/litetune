@@ -122,6 +122,15 @@ def test_picture_rows_are_drawn_rendered_and_split_as_text_rows_are(script, tmp_
         ]
 
     monkeypatch.setattr(script, "picture_examples", picture_examples)
+    # The stand-in model has no token table; `media_row`'s re-embedding is checked with torch
+    # (test_int4_tune_torch.py).
+    monkeypatch.setattr(
+        script,
+        "media_row",
+        lambda torch, model, row, media_id: script.tuned_row(
+            torch, row, max(i for i, t in enumerate(row["ids"]) if t == media_id)
+        ),
+    )
     monkeypatch.setattr(script, "picture_rows", picture_rows)
     model = _Model()
     got = script.picture_rows_for(
@@ -155,6 +164,15 @@ def test_a_gemma_4_picture_spec_without_an_image_token_reads_its_processors_own(
     images = {k: v for k, v in IMAGES.items() if k != "image_token"}
     spec = {"model": "m", "data": str(data), "data_dir": str(tmp_path), "images": images}
     settings = dict(int4_tune.TUNING) | {"fit_rows": 72, "choose_rows": 9, "seed": 5}
+    # The stand-in model has no token table; `media_row`'s re-embedding is checked with torch
+    # (test_int4_tune_torch.py).
+    monkeypatch.setattr(
+        script,
+        "media_row",
+        lambda torch, model, row, media_id: script.tuned_row(
+            torch, row, max(i for i, t in enumerate(row["ids"]) if t == media_id)
+        ),
+    )
     monkeypatch.setattr(
         script,
         "picture_examples",
@@ -192,6 +210,15 @@ def test_audio_rows_take_the_kl_from_the_clips_last_soft_token_on(script, tmp_pa
         return [([1, 77, 77, 77, 5, 6, 7], None, {}) for _ in drawn], [7], [3] * len(drawn)
 
     monkeypatch.setattr(script, "audio_examples", audio_examples)
+    # The stand-in model has no token table; `media_row`'s re-embedding is checked with torch
+    # (test_int4_tune_torch.py).
+    monkeypatch.setattr(
+        script,
+        "media_row",
+        lambda torch, model, row, media_id: script.tuned_row(
+            torch, row, max(i for i, t in enumerate(row["ids"]) if t == media_id)
+        ),
+    )
     monkeypatch.setattr(
         script,
         "picture_rows",
@@ -315,7 +342,8 @@ class _FakeModel:
     def parameters(self):
         return []
 
-    table = object()
+    # A table with a weight: the student reads it at int8 (`int8_rows`, a stand-in here).
+    table = types.SimpleNamespace(weight=None)
 
     def get_output_embeddings(self):
         return None
@@ -355,6 +383,7 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row, norms=(), g
     torch = types.ModuleType("torch")
     torch.manual_seed = lambda seed: None
     torch.float32 = "float32"
+    torch.nn = types.SimpleNamespace(Parameter=lambda w, requires_grad=True: w)
     transformers = types.ModuleType("transformers")
     transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda *a, **k: "tok")
     transformers.AutoModelForCausalLM = Loader
@@ -376,6 +405,7 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row, norms=(), g
     )
     monkeypatch.setattr(script, "norms_in", lambda torch, model, owner: list(norms))
     monkeypatch.setattr(script, "norm_form", lambda torch, norm, device: "plain")
+    monkeypatch.setattr(script, "int8_rows", lambda torch, weight: weight)
     monkeypatch.setattr(
         script, "picture_rows_for", lambda *a: order.append("picture rows") or "picture"
     )
@@ -432,11 +462,12 @@ def test_text_rows_are_made_after_the_model_is_placed_as_they_were(script, tmp_p
 
 
 def test_the_record_names_what_the_student_computes_in_float(script, tmp_path, monkeypatch):
-    # The token table is not GPTQ's to put on the grid: the student reads it in float, where the
-    # file holds the exporter's rounding of it, and the record says so.
+    # The token table is not GPTQ's to put on the grid: on LiteRT the student reads it at int8
+    # per channel, as the file stores it, so nothing is left in float, and the record says so.
     RECORDS.clear()
     _tune_main_order(script, tmp_path, monkeypatch, {}, '{"prompt": "p", "completion": "c"}\n')
-    assert RECORDS[-1]["student_in_float"] == ["model.embed_tokens"]
+    assert RECORDS[-1]["student_in_float"] == []
+    assert RECORDS[-1]["student_table"] == "int8 per channel, as the file stores it"
 
 
 def test_what_the_exporter_keeps_as_the_float_models_is_neither_tuned_nor_said_to_be_on_the_grid(

@@ -511,10 +511,8 @@ def test_with_a_split_pi05s_int4_names_the_readback_rules_and_the_frames(tmp_pat
     result = _pi05(tmp_path, run, calibration_data=_split_file(tmp_path))
     spec = run.calls[-1]["spec"]
     (entry,) = spec["recipes"]
-    assert entry["gptq"] == {
-        "readback": str(recipes.readback_recipe(vla_litert.LLM_INT4)),
-        "off_grid_rule": vla_litert.off_grid_rule(),
-    }
+    assert Path(entry["gptq"]["readback"]).name == vla_litert.READBACK_RULES_NAME
+    assert entry["gptq"]["off_grid_rule"] == vla_litert.off_grid_rule()
     assert spec["calibration"]["episodes"] == SPLIT["train_episodes"]
     assert spec["calibration"]["block"] == vla_litert.INT4_BLOCK
     assert Path(spec["gptq_float_dir"]).name == vla_litert.GPTQ_FLOAT_DIR
@@ -1360,7 +1358,8 @@ def test_a_layer_called_several_times_a_frame_stops_after_its_last_call_with_the
             ns["sequential_gptq"] = seq
         got[after] = (hs[0], len(trailing))
     assert np.array_equal(got[True][0], got[False][0])
-    # Measuring: 3 frames through the work after the last call, or none of them.
+    # Measuring: 3 frames through the work after the last call, or none of them (frames 1 and 2
+    # also run once whole to count their own calls, either way).
     assert got[False][1] - got[True][1] == 3
 
 
@@ -1376,6 +1375,22 @@ def test_a_frame_that_calls_the_layer_fewer_times_than_frame_0_stops_gptq():
         torch.tanh(a(item)) for _ in range(3 if float(item.sum()) > 0 else 2)
     ][-1]
     with pytest.raises(ValueError, match="read 2 inputs on frame 1, not the 3 of frame 0"):
+        ns["graphs_gptq"](torch, np, core, [stage], {"a": a}, 0, 32, ns["fresh_report"](), {})
+
+
+def test_a_frame_that_calls_the_layer_more_times_than_frame_0_stops_gptq():
+    # Stopped at frame 0's count, frame 1's third input would be lost without a word.
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _ns()
+    a, stage = _repeating_stage(torch, lambda item: 3, [])
+    # Frame 0 calls `a` twice, frame 1 three times.
+    stage["items"] = lambda: [-torch.ones(4, 64), torch.ones(4, 64)]
+    stage["run"] = lambda item: [
+        torch.tanh(a(item)) for _ in range(3 if float(item.sum()) > 0 else 2)
+    ][-1]
+    with pytest.raises(ValueError, match="read 3 inputs on frame 1, not the 2 of frame 0"):
         ns["graphs_gptq"](torch, np, core, [stage], {"a": a}, 0, 32, ns["fresh_report"](), {})
 
 
@@ -1646,3 +1661,31 @@ def test_groots_tables_become_linear_only_inside_make_gptq():
     inner = inner[: inner.index("\n\n    ", 1)]
     assert "tables_as_linear(" in inner
     assert source.count("tables_as_linear(") == 2  # its definition and that one call
+
+
+def test_pi05s_gptq_graphs_are_given_the_readback_rules_its_report_records(tmp_path, run):
+    """The script is handed the LLM's readback rules without its output-projection rule
+    (`vla_litert.readback_rules`), the rules the report records for the graphs GPTQ wrote."""
+    given: list[Any] = []
+
+    def answer(spec: dict[str, Any]) -> dict[str, Any]:
+        (entry,) = spec["recipes"]
+        given.append(json.loads(Path(entry["gptq"]["readback"]).read_text(encoding="utf-8")))
+        got = pi05_base.FakePi05Run._answer(run, spec)
+        got["recipes"]["int4"]["int4_weights"] = account
+        return got
+
+    account = _gptq_answer()
+    run._answer = answer
+    result = _pi05(tmp_path, run, calibration_data=_split_file(tmp_path))
+    assert result.outcome is Outcome.PASSED, [
+        (n, v, detail(result, n)) for n, v in checks(result).items() if v != "passed"
+    ]
+    report = json.loads((tmp_path / "out" / "int4" / "convert.json").read_text("utf-8"))
+    recorded = report["recipe_rules"]["prefix"]
+    (rules,) = given
+    assert rules == recorded[: len(rules)] == vla_litert.readback_base()
+    assert recipes.HEAD_RULE_REGEX not in {r.get("regex") for r in rules}
+    assert recipes.HEAD_RULE_REGEX in {
+        r.get("regex") for r in recipes.readback_definition(vla_litert.LLM_INT4) or []
+    }

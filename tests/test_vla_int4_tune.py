@@ -913,6 +913,8 @@ def test_a_tuned_litert_file_that_is_not_sound_is_named(tmp_path, monkeypatch):
         [fc, "INT4", True, no, no, True, no, 2],
         [fc, "INT4", True, True, no, no, no, 163],
         [fc, "INT4", True, no, True, no, True, 18],
+        # The vision tower's patch convolution, its kernel float32.
+        ["CONV_2D", "FLOAT32", no, no, no, no, no, 1],
     ]
     good = {
         "int4_weights": {"method": "gptq", "bundle_check": held},

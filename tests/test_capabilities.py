@@ -692,7 +692,7 @@ def test_a_family_s_unloadable_recipes_are_not_listed(monkeypatch):
         models,
         "identify_name",
         # What `int4` and `int4-tuned` stand for (`recipes.resolve`).
-        lambda name: replace(rules, unloadable_recipes=("dynamic_wi4b32_afp32",)),
+        lambda name: replace(rules, unloadable_recipes=("dynamic_wi4b32_emb8_afp32",)),
     )
     cap = c.of("Qwen/Qwen3-0.6B", files_of("Qwen/Qwen3-0.6B"))
     cell = cap.grid[c.TEXT][c.LITERTLM]

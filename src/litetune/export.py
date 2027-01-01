@@ -43,6 +43,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from litetune import (
     devices,
     envs,
+    general_text,
     int4_gptq,
     int4_resume,
     int4_scales,
@@ -73,6 +74,7 @@ from litetune.recipes import (
     source_of,
     toolchain_argument,
 )
+from litetune.recipes import head_int8 as recipe_head_int8
 from litetune.recipes import tuned as tuned_recipe
 from litetune.template_checks import PROBE_TEXT, ConversationCheck
 
@@ -361,6 +363,10 @@ class NoRecipesRequested(ValueError):
     """Raised when a conversion would fall back to the toolchain's default recipe."""
 
 
+class RecipesConflict(ValueError):
+    """A sweep whose recipes one GPTQ run cannot serve together: refused before anything runs."""
+
+
 def _tail(text: str, limit: int = _DETAIL_TAIL) -> str:
     stripped = (text or "").strip()
     return stripped[-limit:] if stripped else ""
@@ -614,6 +620,10 @@ class ExportRequest:
     # Without either: rows the model writes itself (`int4_gptq.SELF_GENERATED`), for a LoRA
     # base, shared by adapters whose tasks it does not know; False rounds to nearest instead.
     self_calibration: bool = field(default=False, kw_only=True)
+    # For a checkpoint `tune` left no record beside, general text before rows the model writes
+    # (`general_text`): what `convert` calibrates a base model on. False for a LoRA base
+    # (`lora_export`), which calibrates on rows the model writes.
+    general_calibration: bool = field(default=True, kw_only=True)
     # The GPTQ step's time limit, and the bundle check's after it; None, the default, is none.
     # Not `timeout_s`: a Gemma 4 E2B checkpoint's GPTQ step did not finish in its 1,800 s on a
     # 24-vCPU machine, and a limit that ends GPTQ ends the recipe (`int4_gptq.GPTQ_UNFINISHED`),
@@ -663,6 +673,18 @@ class ExportRequest:
             raise ValueError(
                 f"--recipe {int4_tune.RECIPE} tunes GPTQ's int4 weights, and this request runs "
                 "no GPTQ (gptq=False); pass gptq=True, as `convert litertlm` does"
+            )
+        served = [r for r in cleaned if self.gptq and readback_recipe(r) is not None]
+        int8_head = [r for r in served if recipe_head_int8(r)]
+        if int8_head and len(int8_head) != len(served):
+            # One GPTQ run serves every int4 recipe of the sweep, and it either leaves the output
+            # projection in float for an int8 rule or puts it on its int4 grid: refused here,
+            # before GPTQ, rather than failing one of the recipes after it.
+            others = [r for r in served if r not in int8_head]
+            raise RecipesConflict(
+                f"--recipe {' and '.join(int8_head)} keeps the output projection at int8 and "
+                f"--recipe {' and '.join(others)} makes it int4, and one GPTQ run serves every "
+                "int4 recipe of a convert: run them separately"
             )
         object.__setattr__(self, "recipes", tuple(cleaned))
         object.__setattr__(self, "_merged_recipes", tuple(merged))
@@ -1081,6 +1103,15 @@ class ExportRequest:
         )
 
     @property
+    def head_int8(self) -> bool:
+        """Whether every int4 recipe GPTQ serves keeps the output projection at int8 per channel
+        (`recipes.head_int8`): GPTQ then leaves it in float, for the readback rules to round.
+        A sweep that also asks for int4 everywhere has the projection GPTQ'd, and the int8-head
+        recipe's bundle check fails on it rather than ship a head of neither kind."""
+        served = [r for r in self.recipes if self.gptq_applies(r)]
+        return bool(served) and all(recipe_head_int8(r) for r in served)
+
+    @property
     def exporter_model(self) -> str:
         """What the exporter and GPTQ load: the checkpoint, or its repaired copy."""
         return self._exporter_model or self.model  # type: ignore[attr-defined]
@@ -1093,8 +1124,17 @@ class ExportRequest:
         if cached is not None:
             return cached
         source = int4_gptq.calibration_source(
-            self.model, self.calibration_data, self_generated=self.self_calibration
+            self.model,
+            self.calibration_data,
+            self_generated=self.self_calibration,
+            general=self.general_calibration,
         )
+        if source.origin == int4_gptq.GENERAL_TEXT:
+            built, said = general_text.ensure(events=events, provision=self.auto_provision)
+            if built is None:
+                weights = int4_gptq.unfinished(said, source)
+                object.__setattr__(self, "_int4", weights)
+                return weights
         try:
             record = models.read_training_record(self.model)
         except (OSError, ValueError):
@@ -1113,6 +1153,7 @@ class ExportRequest:
                 self.model, mode if isinstance(mode, str) else None, self.base_model
             ),
             untie_head=self.unties_head,
+            head_int8=self.head_int8,
             timeout=self.gptq_timeout_s,
             environ=_cpu_only_environ(),
             events=events,
@@ -4547,12 +4588,12 @@ def export_recipe(
 ) -> RecipeExport:
     """Run one export; for a block-32 int4 recipe under `convert`, with GPTQ's weights.
 
-    GPTQ that does not apply to the checkpoint leaves the recipe rounded to nearest, and says
-    why. A GPTQ step that does not finish exports nothing for the recipe: could not check, not
-    a rounded bundle in its place. An export of GPTQ's weights the exporter rejects is repeated
-    rounded to nearest, and says so; one that was killed or ran out of memory or disk is not
-    repeated. A bundle whose int4
-    weights are not GPTQ's is failed: that is not a fallback, it is a wrong file.
+    No int4 file is rounded to nearest in GPTQ's place. GPTQ that does not apply to the
+    checkpoint fails the recipe, and says why; so does an export of GPTQ's weights the exporter
+    rejects (the readback refused: a weight the rules reached that GPTQ did not put on the
+    grid). A GPTQ step that does not finish exports nothing for the recipe: could not check. An
+    export that was killed or ran out of memory or disk is could not check too. A bundle whose
+    int4 weights are not GPTQ's is failed: that is not a fallback, it is a wrong file.
     """
     if not request.gptq_applies(recipe):
         return _export_recipe(request, recipe, composed)
@@ -4570,11 +4611,14 @@ def export_recipe(
             int4=weights.as_dict(),
         )
     if not weights.gptq:
-        done = _export_recipe(request, recipe, composed)
-        return replace(
-            done,
-            int4=_zero_scales_kept(weights.as_dict(), done),
-            check=_with_int4(done.check, weights),
+        return RecipeExport(
+            recipe=recipe,
+            check=Check.failed(
+                check_name(recipe),
+                int4_gptq.not_gptq_detail(weights.reason or "no reason given"),
+                observed={"recipe": recipe},
+            ),
+            int4=weights.as_dict(),
         )
     done = _export_recipe(request, recipe, composed, weights)
     if done.int4 is None:
@@ -4601,25 +4645,18 @@ def export_recipe(
             ),
         )
     # The exporter refused the readback (a weight it changed on the way, an op the rules
-    # reached that GPTQ did not put on the grid): the recipe as it was before, said plainly.
-    fallback = int4_gptq.rounded(
-        f"the export of GPTQ's weights exited {done.returncode}, so the recipe was exported "
-        f"again rounded to nearest: {_tail(done.stderr) or 'no stderr'}",
-        weights.calibration,
-    )
-    again = _export_recipe(request, recipe, composed)
-    record = fallback.as_dict() | {"gptq_attempt": weights.as_dict()}
+    # reached that GPTQ did not put on the grid): failed, not exported again rounded to nearest.
     return replace(
-        again, int4=_zero_scales_kept(record, again), check=_with_int4(again.check, fallback)
+        done,
+        check=Check.failed(
+            done.check.name,
+            int4_gptq.not_gptq_detail(
+                f"the export of GPTQ's weights exited {done.returncode}: "
+                f"{_tail(done.stderr) or 'no stderr'}"
+            ),
+            observed=done.check.observed,
+        ),
     )
-
-
-def _zero_scales_kept(record: dict[str, Any], done: RecipeExport) -> dict[str, Any]:
-    """`record`, the int4 weights' own, with the `zero_scales` `_export_recipe` wrote into
-    `done.int4` for this bundle kept: replacing the record must not drop what was done to the
-    file."""
-    given = (done.int4 or {}).get("zero_scales")
-    return record if given is None else record | {"zero_scales": given}
 
 
 def _export_tuned(
@@ -4653,15 +4690,6 @@ def _export_tuned(
     if done.int4 is None:
         done = replace(done, int4=weights.as_dict())
     return done
-
-
-def _with_int4(check: Check, weights: int4_gptq.Int4Weights) -> Check:
-    """A passed check's detail with how its int4 weights were made appended; weights rounded to
-    nearest where GPTQ could not apply make it a pass with a caveat, never a plain ✓."""
-    if check.outcome is not Outcome.PASSED:
-        return check
-    caveat = None if weights.gptq else int4_gptq.rounded_caveat(weights.reason)
-    return replace(check, detail=f"{check.detail}; {_int4_said(weights)}", caveat=caveat)
 
 
 def _int4_said(weights: int4_gptq.Int4Weights) -> str:
@@ -5951,16 +5979,6 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
             # Links and one file of this run's own; the links are removed, never followed.
             shutil.rmtree(shadow, ignore_errors=True)
             object.__setattr__(request, "_exporter_model", None)
-
-    rounded = sorted(
-        {
-            e.int4["reason"]
-            for e in result.exports
-            if e.int4 is not None and e.int4.get("method") == int4_gptq.ROUND_TO_NEAREST
-        }
-    )
-    for reason in rounded:
-        result.limitations.append(int4_gptq.rounded_limitation(reason))
 
     _check_conversations(result, request, events)
     _record_sources(result, request, events)

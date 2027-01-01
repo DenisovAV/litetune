@@ -864,7 +864,9 @@ def script_spec(
         if calibration is not None
         else None
     )
-    readback = recipes.readback_recipe(vl.LLM_INT4)
+    # The LLM's readback rules without its output-projection rule (`vl.readback_rules`), as the
+    # report records them.
+    readback = vl.readback_rules(staging.root)
     return {
         "policy": str(source.policy_dir.absolute()),
         "float_dir": str(staging.float_dir),

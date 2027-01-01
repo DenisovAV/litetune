@@ -168,6 +168,25 @@ def _isolated_env_cache(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _general_text_rows(monkeypatch, tmp_path):
+    """The general-text calibration rows (`general_text`) as a small file of this test's own:
+    no test fetches wikitext and C4 or builds an environment to read them. A test of the real
+    build holds its own reference to `general_text.ensure`, taken at import."""
+    from litetune import general_text
+
+    path = tmp_path / "litetune-general-text.jsonl"
+
+    def ensure(env=None, events=None, provision=True):
+        path.write_text(
+            '{"prompt": "The river", "completion": "runs to the sea."}\n', encoding="utf-8"
+        )
+        return path, general_text.DETAIL
+
+    monkeypatch.setattr(general_text, "rows_path", lambda: path)
+    monkeypatch.setattr(general_text, "ensure", ensure)
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_reference_cache_host(monkeypatch):
     """The LLM reference cache's host facts (`llm_reference_cache`), fixed for every test.
 

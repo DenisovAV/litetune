@@ -974,7 +974,10 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     x86-64 container where Docker runs, and --calibration-data's that every VLA policy's int4
     reads it, the splits taken without it in order, and that with none int4 is not written, and
     that a split given with it that cannot be read stops the run before anything is converted,
-    and --timeout-s' default for a Whisper's whole conversion."""
+    and --timeout-s' default for a Whisper's whole conversion, and --recipe's int4 and int4-tuned
+    standing for dynamic_wi4b32_emb8_afp32, and --calibration-data's general text for a
+    checkpoint with no tune record and its int4 recipes failing where they were rounded to
+    nearest."""
     fixture = Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json"
     expected = json.loads(fixture.read_text(encoding="utf-8"))
     parser = _convert_format(build_parser(), "litertlm")
@@ -1277,7 +1280,8 @@ def test_convert_auto_corrects_a_gemma4_export_and_prints_the_reason(toolchain, 
             "--output-dir",
             str(tmp_path / "out"),
             "--recipe",
-            "dynamic_wi4b32_afp32",
+            # Not a block-32 int4 recipe: the fake toolchain runs no GPTQ, and such a recipe fails.
+            "dynamic_wi8_afp32",
         ]
     )
     captured = capsys.readouterr()
@@ -3400,7 +3404,7 @@ def test_convert_help_names_the_recipe_litetune_defines(capsys):
     assert "dynamic_wi4b32_emb8_afp32" in out
     # The catalogue's own one-line description reaches the user, the way the
     # scorer help is held to `SCORERS`' `describes`.
-    assert "int4 weights in blocks of 32 with int8 embeddings" in out
+    assert "int4 weights in blocks of 32 with int8 embeddings, and under convert" in out
 
 
 def test_bundle_takes_the_declarations_digest_from_the_training_record(tmp_path, deliverable):
@@ -3864,3 +3868,15 @@ def test_the_convert_timeout_help_gives_a_whispers_default(fmt, capsys):
         build_parser().parse_args(["convert", fmt, "--help"])
     text = " ".join(capsys.readouterr().out.split())
     assert "Whisper's whole" in text and str(stt_litert.DEFAULT_TIMEOUT_S) in text
+
+
+def test_int4_recipes_one_gptq_run_cannot_serve_are_refused_without_a_traceback(tmp_path, capsys):
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    argv = ["convert", "litertlm", "--model", str(checkpoint), "--output-dir", str(tmp_path / "o")]
+    code = main([*argv, "--recipe", "int4", "--recipe", "dynamic_wi4b32_afp32", "--no-provision"])
+    err = capsys.readouterr().err
+    assert "one GPTQ run serves every int4 recipe" in err, err
+    assert "Traceback" not in err, err
+    assert code == 4
