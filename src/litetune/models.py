@@ -701,7 +701,8 @@ _GEMMA4_RECIPE_REASON = (
     "recipes reach int4. This is a recommendation and not a substitution: the recipe you asked for "
     "is the recipe that was exported. Of the two, litetune has measured dynamic_wi4b32_afp32 once, "
     "on base weights rather than a tuned checkpoint (MEASUREMENTS.md), and dynamic_wi4c_hr_afp32 "
-    "not at all"
+    "not at all. litetune's int4, dynamic_wi4b32_emb8_afp32, is that block-32 int4 with the "
+    "embedding table and the output projection at int8"
 )
 
 # Sourced: peft 0.20.0 ships this scope itself. Its
@@ -871,7 +872,12 @@ def _gemma4(
         ),
         min_transformers="5.5.0",
         min_transformers_reason=_GEMMA4_TRANSFORMERS_REASON,
-        recommended_recipes=("dynamic_wi4c_hr_afp32", "dynamic_wi4b32_afp32"),
+        # With litetune's int4, the recommended block-32 int4 with its table and head at int8.
+        recommended_recipes=(
+            "dynamic_wi4c_hr_afp32",
+            "dynamic_wi4b32_afp32",
+            "dynamic_wi4b32_emb8_afp32",
+        ),
         recipe_reason=_GEMMA4_RECIPE_REASON,
         limitations=(_GEMMA4_NOT_GOOGLES_ARTIFACT, *limitations),
         extra_stop_tokens=("<turn|>", "<|tool_response>"),
@@ -4177,7 +4183,7 @@ def plan_export(
 
     recommendations: list[str] = []
     if rules.recommended_recipes and recipes:
-        # By the recipe a name stands for, as above: `int4` is `dynamic_wi4b32_afp32`.
+        # By the recipe a name stands for, as above: `int4` is `dynamic_wi4b32_emb8_afp32`.
         overlap = [r for r in recipes if _resolve_recipe(r) in rules.recommended_recipes]
         if not overlap:
             recommendations.append(

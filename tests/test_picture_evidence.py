@@ -34,7 +34,7 @@ from test_onnx_convert import (  # noqa: F401 -- the fixtures are used by name
 )
 from test_onnx_own_layout import SMOL_CONFIG, _smol_checkpoint, own_run  # noqa: F401
 
-from litetune import export, int4_gptq, int4_tune, llm_images, onnx_convert
+from litetune import export, int4_gptq, int4_onnx, int4_tune, llm_images, onnx_convert
 from litetune.checks import Outcome
 from litetune.events import EventStream
 from litetune.llm_images import (
@@ -485,6 +485,8 @@ def test_convert_onnx_hands_gptq_and_the_tuning_its_base_model(tmp_path, monkeyp
     monkeypatch.setattr(int4_tune, "probe", lambda *a, **k: None)
     monkeypatch.setattr(int4_gptq, "run_gptq", run_gptq)
     monkeypatch.setattr(int4_tune, "run_tune", run_tune)
+    # The exporter's 8-bit head, computed in the build environment on the ONNX path.
+    monkeypatch.setattr(int4_onnx, "head8", lambda *a, **k: ({"digest": "d" * 64}, None))
     onnx_convert._tuned_int4(request, result, EventStream(echo_json=False), {}, tmp_path / "work")
     assert seen["gptq"]["base_model"] == GEMMA and seen["tune"]["base_model"] == GEMMA
 
@@ -926,6 +928,8 @@ def test_gptq_and_the_tuning_render_with_the_base_models_thinking(tmp_path, monk
     monkeypatch.setattr(int4_tune, "probe", lambda *a, **k: None)
     monkeypatch.setattr(int4_gptq, "run_gptq", run_gptq)
     monkeypatch.setattr(int4_tune, "run_tune", run_tune)
+    # The exporter's 8-bit head, computed in the build environment on the ONNX path.
+    monkeypatch.setattr(int4_onnx, "head8", lambda *a, **k: ({"digest": "d" * 64}, None))
     request = export.ExportRequest(
         model=str(model),
         base_model=qwen,

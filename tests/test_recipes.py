@@ -138,9 +138,10 @@ def test_the_precision_names_stand_for_these_recipes():
         "fp32": "none",
         "fp16": FP16,
         "int8": "dynamic_wi8_afp32",
-        "int4": "dynamic_wi4b32_afp32",
+        # Every fully connected weight int4, the table and the head int8 per channel.
+        "int4": "dynamic_wi4b32_emb8_afp32",
         # The same layout, its scales and norms tuned on a GPU (`int4_tune`); told apart by name.
-        "int4-tuned": "dynamic_wi4b32_afp32",
+        "int4-tuned": "dynamic_wi4b32_emb8_afp32",
     }
 
 
@@ -150,7 +151,7 @@ def test_the_precision_names_stand_for_these_recipes():
         ("fp32", "none", TOOLCHAIN),
         ("int8", "dynamic_wi8_afp32", TOOLCHAIN),
         ("fp16", str(DEFINED_RECIPES[FP16].path), LITETUNE),
-        ("int4", "dynamic_wi4b32_afp32", TOOLCHAIN),
+        ("int4", str(DEFINED_RECIPES["dynamic_wi4b32_emb8_afp32"].path), LITETUNE),
     ],
 )
 def test_a_precision_name_hands_the_toolchain_its_recipe(alias, argument, source):
@@ -199,3 +200,29 @@ def test_the_lookup_is_read_back_only_where_the_table_is_shared():
     # An int8 lookup keeps its rules with or without a shared table: it cannot read int4.
     assert readback_recipe(OWNED, shared_table=True) == readback_recipe(OWNED)
     assert readback_recipe("dynamic_wi8_afp32", shared_table=True) is None
+
+
+def test_the_int4_layout_keeps_the_head_at_int8_and_its_rule_reaches_it():
+    from litetune.recipes import head_int8, readback_definition
+
+    assert head_int8("int4") and head_int8("int4-tuned")
+    assert not head_int8("dynamic_wi4b32_afp32")
+    rules = readback_definition("int4")
+    fc = [r for r in rules if r["operation"] == "FULLY_CONNECTED"]
+    # The quantizer applies the last rule that matches an op's output name: the head's comes
+    # after the readback of every other fully connected weight, and matches the names the
+    # exporter gives the projection's output.
+    head = fc[-1]
+    assert head["algorithm_key"] == "min_max_uniform_quantize"
+    assert head["op_config"]["weight_tensor_config"] == {
+        "num_bits": 8,
+        "symmetric": True,
+        "granularity": "CHANNELWISE",
+        "dtype": "INT",
+    }
+    import re
+
+    assert re.fullmatch(head["regex"], "decode_logits_output")
+    assert re.fullmatch(head["regex"], "a/torch.nn.modules.linear.Linear_lm_head;")
+    assert not re.fullmatch(head["regex"], "a/torch.nn.modules.linear.Linear_in_proj;1")
+    assert fc[0]["algorithm_key"] == "dequantized_weight_recovery"

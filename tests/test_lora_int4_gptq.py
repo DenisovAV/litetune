@@ -41,7 +41,7 @@ from test_lora_export_hf import (
 from test_lora_export_hf import MODEL as QWEN
 from test_lora_orchestration import MODEL, BaseEnv, tune_output
 
-from litetune import export, gptq_core, int4_gptq, owned
+from litetune import export, general_text, gptq_core, int4_gptq, owned
 from litetune.checks import Outcome
 from litetune.lora_export import EXPORT_CHECK, LoraBaseRequest, export_lora_base
 from litetune.recipes import readback_recipe
@@ -669,22 +669,6 @@ def test_a_bundle_without_gptq_s_weights_is_failed_and_not_kept(tmp_path):
     assert not Path(env.gptq_spec["out"]).exists()
 
 
-def test_a_refused_readback_is_exported_again_rounded_and_said(tmp_path):
-    env = GptqBaseEnv(tmp_path)
-    env.base_fails_with_readback = True
-
-    result = gptq_export(tmp_path, env)
-
-    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
-    first, again = env.base_specs
-    assert first["readback"] is not None and again["readback"] is None
-    assert again["checkpoint"] == MODEL and "litetune_int4_compare.py" not in env.calls
-    int4 = record_of(result)["int4"]
-    assert int4["method"] == int4_gptq.ROUND_TO_NEAREST
-    assert "exported again rounded to nearest" in int4["reason"]
-    assert int4["gptq_attempt"]["method"] == "gptq"
-
-
 @pytest.mark.parametrize(
     "code, stderr",
     [
@@ -706,22 +690,6 @@ def test_an_export_of_gptq_weights_killed_or_out_of_memory_is_not_repeated_round
     assert result.checks.outcome is Outcome.UNCHECKED, result.checks.as_dict()
     assert result.artifact is None
     assert not any("rounded to nearest, not computed" in t for t in result.limitations)
-
-
-def test_a_gptq_step_that_declines_leaves_the_base_rounded_with_its_reason(tmp_path):
-    env = GptqBaseEnv(tmp_path)
-    env.gptq_report = {"method": "round_to_nearest", "reason": "the rows did not render"}
-
-    result = gptq_export(tmp_path, env)
-
-    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
-    (spec,) = env.base_specs
-    assert spec["readback"] is None and spec["checkpoint"] == MODEL
-    int4 = record_of(result)["int4"]
-    assert int4["method"] == int4_gptq.ROUND_TO_NEAREST
-    assert int4["reason"] == "the rows did not render"
-    (exported,) = [c for c in result.checks.checks if c.name == EXPORT_CHECK]
-    assert exported.caveat == int4_gptq.rounded_caveat("the rows did not render")
 
 
 def test_the_lora_summary_says_a_rounded_base_with_a_caveat(monkeypatch, tmp_path, capsys):
@@ -898,6 +866,8 @@ def test_the_export_hf_plan_asks_for_gptq_with_the_model_s_own_rows_by_default(
     assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
     (plan,) = fake.plans
     assert plan.gptq is True and plan.self_calibration is True and plan.calibration_data is None
+    # A base calibrates on rows it writes, not on `convert`'s general text.
+    assert plan.general_calibration is False
     assert record_of(result)["int4"] == made
 
 
@@ -1079,21 +1049,6 @@ def gptq_out(env: GptqBaseEnv) -> Path:
     return Path(env.gptq_spec["out"])
 
 
-def test_a_refused_readback_says_the_converter_s_words_and_cleans_up(tmp_path):
-    env = GptqBaseEnv(tmp_path)
-    env.base_fails_with_readback = True
-
-    result = gptq_export(tmp_path, env)
-
-    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
-    _, again = env.base_specs
-    assert again["revision"] == "c0ffee"
-    reason = record_of(result)["int4"]["reason"]
-    assert "ValueError: readback refused a weight" in reason
-    assert any("rounded to nearest, not computed by GPTQ" in t for t in result.limitations)
-    assert not gptq_out(env).exists()
-
-
 def test_a_readback_that_runs_out_of_time_is_not_exported_again(tmp_path):
     env = GptqBaseEnv(tmp_path)
     env.base_times_out_with_readback = True
@@ -1107,34 +1062,6 @@ def test_a_readback_that_runs_out_of_time_is_not_exported_again(tmp_path):
     assert result.artifact is None and not gptq_out(env).exists()
 
 
-def test_when_the_rounded_export_fails_too_the_failure_carries_the_gptq_attempt(tmp_path):
-    env = GptqBaseEnv(tmp_path)
-    env.base_always_fails = True
-
-    result = gptq_export(tmp_path, env)
-
-    assert result.checks.outcome is Outcome.FAILED and result.artifact is None
-    (check,) = [c for c in result.checks.checks if c.name == EXPORT_CHECK]
-    int4 = check.observed["int4"]
-    assert int4["method"] == int4_gptq.ROUND_TO_NEAREST
-    assert int4["gptq_attempt"]["method"] == "gptq"
-    assert not gptq_out(env).exists()
-
-
-def test_a_merged_twin_whose_readback_is_refused_is_exported_again_from_its_checkpoint(
-    tmp_path,
-):
-    env = GptqBaseEnv(tmp_path)
-    env.base_fails_with_readback = True
-    checkpoint = tune_output(tmp_path)
-
-    result = gptq_export(tmp_path, env, model=str(checkpoint), rank=0)
-
-    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
-    _, again = env.base_specs
-    assert again["checkpoint"] == str(checkpoint) and again["readback"] is None
-
-
 def test_a_revision_asked_for_wins_over_the_snapshot_s_name(tmp_path):
     env = GptqBaseEnv(tmp_path)
 
@@ -1142,15 +1069,6 @@ def test_a_revision_asked_for_wins_over_the_snapshot_s_name(tmp_path):
 
     assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
     assert record_of(result)["base_model_revision"] == "abc123"
-
-
-def test_a_declined_gptq_step_is_said_in_the_limitations(tmp_path):
-    env = GptqBaseEnv(tmp_path)
-    env.gptq_report = {"method": "round_to_nearest", "reason": "the rows did not render"}
-
-    result = gptq_export(tmp_path, env)
-
-    assert any("the rows did not render" in t for t in result.limitations)
 
 
 def test_a_gptq_base_says_nothing_about_rounding(tmp_path):
@@ -1216,22 +1134,25 @@ def test_the_plan_s_gptq_step_writes_its_own_rows_for_an_untuned_snapshot(tmp_pa
         recipes=(I4,),
         gptq=True,
         self_calibration=True,
+        general_calibration=False,
         env=env,
     )
     plan.int4_weights()
     assert env.spec["data"] is None and env.spec["generate"] is not None
 
 
-def test_convert_s_plan_rounds_an_untuned_snapshot_without_writing_rows(tmp_path):
+def test_convert_s_plan_calibrates_an_untuned_snapshot_on_general_text(tmp_path):
     env = SpecEnv()
     plan = export.ExportRequest(
         model=str(snapshot_dir(tmp_path)),
         output_dir=tmp_path / "out",
         recipes=(I4,),
         gptq=True,
+        self_calibration=True,
         env=env,
     )
-    assert not plan.int4_weights().gptq and env.spec == {}
+    plan.int4_weights()
+    assert env.spec["data"] == str(general_text.rows_path())
 
 
 def test_the_gptq_reports_outlive_the_export_s_working_directory(tmp_path):
@@ -1669,3 +1590,38 @@ def test_a_gemma3_base_keeps_its_weights_in_the_graph():
     assert Builder().build("f") == ("f", True)
     main = BASE_SCRIPT[BASE_SCRIPT.index("def main(") :]
     assert main.index("keep_weights_inline(") < main.index("build_litertlm(")
+
+
+@pytest.mark.parametrize("twin", [False, True])
+def test_a_refused_readback_fails_the_base_and_is_not_exported_again_rounded(tmp_path, twin):
+    # As `convert` does: no base rounded to nearest in GPTQ's place, a merged twin's either.
+    env = GptqBaseEnv(tmp_path)
+    env.base_fails_with_readback = True
+    kw = {"model": str(tune_output(tmp_path)), "rank": 0} if twin else {}
+
+    result = gptq_export(tmp_path, env, **kw)
+
+    assert result.checks.outcome is Outcome.FAILED, result.checks.as_dict()
+    (only,) = env.base_specs
+    assert only["readback"] is not None
+    (check,) = [c for c in result.checks.checks if c.name == EXPORT_CHECK]
+    assert check.detail.startswith("int4 weights could not be computed by GPTQ: the export of ")
+    assert "ValueError: readback refused a weight" in check.detail
+    assert "Nothing was exported for this recipe" in check.detail
+    assert check.observed["int4"]["method"] == "gptq"
+    assert result.artifact is None and not gptq_out(env).exists()
+    assert not any("rounded to nearest" in t for t in result.limitations)
+
+
+def test_a_gptq_step_that_declines_fails_the_base_with_its_reason(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.gptq_report = {"method": "round_to_nearest", "reason": "the rows did not render"}
+
+    result = gptq_export(tmp_path, env)
+
+    assert result.checks.outcome is Outcome.FAILED, result.checks.as_dict()
+    assert env.base_specs == [] and result.artifact is None
+    (check,) = [c for c in result.checks.checks if c.name == EXPORT_CHECK]
+    assert check.detail == int4_gptq.not_gptq_detail("the rows did not render")
+    assert check.observed["int4"]["method"] == int4_gptq.ROUND_TO_NEAREST
+    assert not any("rounded to nearest" in t for t in result.limitations)

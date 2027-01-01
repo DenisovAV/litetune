@@ -75,6 +75,7 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn, NotRequired, TypedDict
 
 from litetune import (
     envs,
+    general_text,
     int4_gptq,
     int4_onnx,
     int4_resume,
@@ -2295,6 +2296,27 @@ def _build_one(
         _remove_staging(result, staging)
 
 
+def student_table(family: str | None) -> str:
+    """How the tuning's student reads `family`'s token table on ONNX: as the folder stores the
+    table the decoder's input is computed from.
+
+    - "head": the builder's decoder, where a tied table reads the output projection's 8 bits
+      (`int4_onnx.head8`), and an untied one stays float (`int4_tune`);
+    - "float": the builder's decoder takes `inputs_embeds` (`exclude_embeds=true`) from an
+      embeddings graph whose table is float -- the builder's own for LFM2.5-VL, which it never
+      quantizes (onnxruntime-genai 0.20.0 builders/lfm2_vl.py `LFM2VLModel`), litetune's for
+      SmolVLM2 and InternVL3 (`onnx_own_layout.embeddings`);
+    - `int4_onnx.TABLE_8BIT_BLOCKS`: mobius' embedding graph (Gemma 4, Bolt), whose Gather of the
+      token table `onnx_mobius.gather_8bit` makes 8-bit GatherBlockQuantized, symmetric, in blocks
+      of 32, the embedding scale multiplied after it (mobius models/gemma4.py
+      `Gemma4ScaledWordEmbedding`)."""
+    if isinstance(exporter_for(family), MobiusPath):
+        return int4_onnx.TABLE_8BIT_BLOCKS
+    if "exclude_embeds=true" in FAMILY_OPTIONS.get(family or "", ()):
+        return "float"
+    return "head"
+
+
 def _tuned_int4(
     request: OnnxExportRequest,
     result: OnnxExportResult,
@@ -2318,7 +2340,16 @@ def _tuned_int4(
     _add(
         result.checks, events, Check.passed(int4_tune.CHECK_NAME, "the export environment has one")
     )
-    source = int4_gptq.calibration_source(request.model, None)
+    source = int4_gptq.calibration_source(request.model, None, general=True)
+    if source.origin == int4_gptq.GENERAL_TEXT:
+        built, said = general_text.ensure(events=events, provision=request.auto_provision)
+        if built is None:
+            # The way out names the cache file: a report that quotes it leaves it out (`_needles`).
+            said = general_text.for_onnx(said)
+            result.calibration_paths = [general_text.rows_path()]
+            result.tuned_reason = said
+            result.limitations.append(int4_tune.tuned_limitation(said))
+            return None
     # Where the rows are is this machine's, and so is every path the records beside the
     # checkpoint name (a reason quotes them): a report that names one leaves it out (`_needles`).
     result.calibration_paths = [
@@ -2347,6 +2378,26 @@ def _tuned_int4(
         result.tuned_reason = f"GPTQ did not run: {gptq.reason}"
         result.limitations.append(int4_tune.tuned_limitation(result.tuned_reason))
         return None
+    # The exporter's 8-bit output projection, computed in the build environment, where its
+    # quantizer is (the tuning's may not have onnxruntime: `envs.EXPORT_VISION`), as that exporter
+    # quantizes it, with zero points (k_quant, for the builder and mobius alike). The student
+    # reads it as stored, and its token table as the folder stores that (`student_table`); the
+    # write step holds the CPU folder's projection to it.
+    table = student_table(result.family)
+    head8, said = int4_onnx.head8(
+        request.build_env,
+        request.model,
+        work / "head8",
+        symmetric=table == int4_onnx.TABLE_8BIT_BLOCKS,
+        table_reads_head=table == "head",
+        table=table if table == int4_onnx.TABLE_8BIT_BLOCKS else None,
+        auto_model=int4_gptq.loader_fields(request.model, request.base_model).get("auto_model"),
+        timeout=request.tune_timeout_s,
+    )
+    if head8 is None:
+        result.tuned_reason = said
+        result.limitations.append(int4_tune.tuned_limitation(said))
+        return None
     tuned = int4_tune.run_tune(
         env,
         request.model,
@@ -2359,6 +2410,7 @@ def _tuned_int4(
         target=int4_gptq.ONNX_GRID,
         base_model=request.base_model,
         store=int4_resume.Store(request.output_dir),
+        head8=head8,
     )
     result.int4_steps.append(tuned)
     result.tuning = (tuned.report or {}).get("tuning")
@@ -2407,6 +2459,15 @@ def _write_tuned(
         result.tuned_file,
         staging.root / "write",
         request.timeout_s,
+        # The student computes as the CPU provider does, on the CPU folder's head; the CUDA and
+        # WebGPU folders store their head in float16 scales of their own, which it does not model.
+        head_digest=(
+            ((result.tuning or {}).get("student_head") or {}).get("digest")
+            if export.execution_provider == "cpu"
+            else None
+        ),
+        table_reads_head=(result.tuning or {}).get("student_table")
+        == "the output projection's 8 bits, which it reads",
     )
     if not written.passed:
         _stop(

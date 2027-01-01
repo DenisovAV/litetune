@@ -680,6 +680,13 @@ def test_int4_tuned_writes_the_tuned_weights_into_the_decoder_s_own_folder(
     result = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
     assert result.outcome is Outcome.PASSED, _not_passed(result)
     assert fake.gptq_specs[0]["grid"] == int4_gptq.ONNX_GRID
+    # mobius asks its 8-bit projection symmetric, as its quantize step does (k_quant stores
+    # zero points either way: `test_head8_is_onnxruntimes_own_8_bits_of_the_checkpoints_
+    # projection`), and its embedding graph stores the token table at 8 bits in blocks of 32
+    # apart from it: the student reads each so.
+    assert fake.head8_specs[0]["symmetric"] is True
+    head8 = fake.tune_specs[0]["head8"]
+    assert head8["table"] == int4_onnx.TABLE_8BIT_BLOCKS and head8["table_reads_head"] is False
     # Built as int4 by mobius and the quantize step, then written where genai_config.json puts
     # the decoder.
     assert [s["bits"] for s in fake.quantize_specs] == [4, 4, 4]
