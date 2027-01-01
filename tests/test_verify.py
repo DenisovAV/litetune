@@ -2959,6 +2959,9 @@ def test_a_qwen35_candidate_gets_an_engine_per_prompt(write_split):
         == models.identify("Qwen/Qwen3.5-0.8B").engine_per_prompt_reason
     )
     assert "google-ai-edge/LiteRT-LM#3165" in candidate.engine_per_prompt_reason
+    # The part of #3165 about a new conversation is fixed in v0.20.0; what stays is a rewind.
+    assert "v0.20.0 zeroes it for a new conversation" in candidate.engine_per_prompt_reason
+    assert "has not landed" not in candidate.engine_per_prompt_reason
     # LFM2.5 generates on one Engine (measured, MEASUREMENTS.md "LiquidAI LFM2.5"); only
     # its scoring is kept off a rewind (`ModelRules.rewind_refused_reason`).
     for reference in ("Qwen/Qwen3-0.6B", "org/unknown-model", "LiquidAI/LFM2.5-350M"):

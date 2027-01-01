@@ -193,6 +193,127 @@ def check_schema(schema: Any, where: str = "$") -> None:
             raise SchemaError(f"{low} at {where} is above {high}; no value satisfies both")
 
 
+# `flutter_edge_ai` 2.9.6's `_maxDepth` (lib/src/structured/response_format.dart): how many
+# subschemas deep, the root the first.
+_APP_DEPTH = 32
+
+
+def app_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """A schema `ResponseFormat.jsonSchema` takes that accepts exactly the values `schema` does.
+
+    `schema` is one `check_schema` accepted. flutter_edge_ai 2.9.6
+    (lib/src/structured/response_format.dart) takes a narrower form of the same keywords:
+    `type` one name and given at the root, `required` names among `properties`, `enum` values
+    distinct, `$schema` and `$comment` outside its dialect. Each is rewritten where another
+    spelling says the same thing; the rest raises `SchemaError`, naming the key and where.
+    """
+    return _app_schema(schema, "$", 1)
+
+
+def _app_schema(schema: Mapping[str, Any], where: str, level: int) -> dict[str, Any]:
+    if level > _APP_DEPTH:
+        raise SchemaError(f"the schema at {where} is nested deeper than {_APP_DEPTH} subschemas")
+    for key, value in schema.items():
+        if key not in ("properties", "items") and _beyond_double(value):
+            raise SchemaError(f"{key!r} at {where} carries a number larger than a double holds")
+    out = {key: value for key, value in schema.items() if key not in ("$schema", "$comment")}
+    # The values a `const` or an `enum` leaves are a finite list, so their type is read off them.
+    listed: list[Any] | None = None
+    if "const" in schema:
+        listed = [schema["const"]]
+    if "enum" in schema:
+        distinct: list[Any] = []
+        for value in schema["enum"]:
+            if not any(same_json(value, other) for other in distinct):
+                distinct.append(value)
+        if isinstance(schema.get("type"), list):
+            distinct = [v for v in distinct if _of_types(v, schema["type"])]
+        if not distinct:
+            raise SchemaError(f"no value of the 'enum' at {where} is of its 'type'")
+        out["enum"] = distinct
+        listed = distinct if listed is None else listed
+    kind = _app_type(schema, listed, where)
+    if kind is None:
+        out.pop("type", None)
+    elif "type" in schema:
+        out["type"] = kind
+    else:
+        out = {"type": kind, **out}
+    if "properties" in schema or schema.get("required"):
+        properties = {
+            name: _app_schema(sub, f"{where}.properties.{name}", level + 1)
+            for name, sub in schema.get("properties", {}).items()
+        }
+        for name in schema.get("required", ()):
+            properties.setdefault(name, {})
+        out["properties"] = properties
+    if "items" in schema:
+        out["items"] = _app_schema(schema["items"], f"{where}.items", level + 1)
+    return out
+
+
+def _app_type(schema: Mapping[str, Any], listed: list[Any] | None, where: str) -> str | None:
+    """The one `type` name that says what `schema`'s type does; `None` where none is needed."""
+    given = schema.get("type")
+    if isinstance(given, str):
+        return given
+    if given is None:
+        if where != "$":
+            return None
+        if listed is not None and (kind := _common_type(listed)) is not None:
+            return kind
+        raise SchemaError(
+            "the schema at $ gives no 'type'. An application's ResponseFormat.jsonSchema "
+            "(flutter_edge_ai 2.9.6) needs one type at the root; add the one the answers have"
+        )
+    # An integer is a number, so the two together are `number`.
+    kinds = [kind for kind in given if not (kind == "integer" and "number" in given)]
+    if len(kinds) == 1:
+        return str(kinds[0])
+    if listed is not None:
+        if (kind := _common_type(listed)) is not None and _of_types(listed[0], kinds):
+            return kind
+        if where != "$" and all(_of_types(value, kinds) for value in listed):
+            return None
+    if where != "$" and set(kinds) >= set(TYPES) - {"integer"}:
+        return None
+    raise SchemaError(
+        f"the schema at {where} gives 'type' as the list {json.dumps(given)}. An application's "
+        "ResponseFormat.jsonSchema (flutter_edge_ai 2.9.6) takes one type name; give one, and "
+        "for a value that may be absent leave its property out of 'required' instead of null"
+    )
+
+
+def _common_type(values: Iterable[Any]) -> str | None:
+    """The narrowest type name every value is of, or `None`."""
+    found = list(values)
+    for kind in ("null", "boolean", "string", "array", "object", "integer", "number"):
+        if all(_is_type(value, kind) for value in found):
+            return kind
+    return None
+
+
+def _of_types(value: Any, kinds: Iterable[str]) -> bool:
+    return any(_is_type(value, kind) for kind in kinds)
+
+
+def _beyond_double(value: Any) -> bool:
+    """Whether `value` holds an integer no double does, which Dart's reader makes infinite."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, int) and not isinstance(item, bool):
+            try:
+                float(item)
+            except OverflowError:
+                return True
+    return False
+
+
 def _count(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 

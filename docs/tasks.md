@@ -89,6 +89,14 @@ for any text task: litetune does not put the schema into it.
   `properties` lists them, so every row is spelled one way. `tune` records the
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
   give another schema.
+  `prepare` and `tune` also refuse, before training, a schema that
+  `ResponseFormat.jsonSchema` in flutter_edge_ai 2.9.6 cannot be given in any equivalent
+  form, naming the key and where: a `type` list such as `["string", "null"]` (for a value
+  that may be absent, give one type and leave the property out of `required`), a root
+  with no `type`, more than 32 subschemas deep, or a number no double holds. What has an exact
+  equivalent is taken: a list of one type, `["integer", "number"]`, a `type` list beside an
+  `enum` inside a property, a root `enum` or `const` whose values are of one type, a repeated
+  `enum` value, and a `required` name that `properties` does not declare.
 - **`verify`** scores the rows with `json-schema`, chosen by the rows; a text
   `--scorer` is refused for them. An answer is the generation with its turn markers off, and it has
   to be one JSON value: a code fence or a sentence around it is not one.

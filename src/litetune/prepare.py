@@ -1807,7 +1807,11 @@ def _rows_from(
             "(scored exact-text). One run measures one task; put each kind in a file of its own"
         )
     try:
-        structured.one_schema(row.target for row in rows)
+        contract = structured.one_schema(row.target for row in rows)
+        if contract is not None:
+            # Before training: an application holds the replies to this schema, and the
+            # answers are trained on it, so one it cannot take is not found out after.
+            structured.app_schema(contract.schema)
     except structured.SchemaError as exc:
         raise PrepareError(f"{path}: {exc}") from exc
     return rows

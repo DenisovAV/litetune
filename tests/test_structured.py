@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
 import sys
 import types
@@ -1071,6 +1072,157 @@ def test_a_target_that_is_not_finite_or_too_deep_is_refused():
         structured.read_structured({}, float("inf"))
     with pytest.raises(SchemaError, match="nests deeper"):
         structured.read_structured({}, json.loads("[" * 70 + "]" * 70))
+
+
+# ---------------------------------------------------------------------------
+# the form an application's ResponseFormat.jsonSchema takes
+# ---------------------------------------------------------------------------
+
+
+def record_of(sub: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    return {"type": "object", "properties": {"a": sub}, **extra}
+
+
+@pytest.mark.parametrize(
+    ("given", "taken"),
+    [
+        (SCHEMA, SCHEMA),
+        (
+            {"$schema": "https://json-schema.org/x", "$comment": "c", "type": "string"},
+            {"type": "string"},
+        ),
+        (
+            record_of({"type": "array", "items": {"type": "null", "$comment": "c"}}),
+            record_of({"type": "array", "items": {"type": "null"}}),
+        ),
+        ({"type": ["string"]}, {"type": "string"}),
+        ({"type": ["integer", "number"]}, {"type": "number"}),
+        ({"enum": ["x", "y", "x"]}, {"type": "string", "enum": ["x", "y"]}),
+        ({"enum": [1, 1.0, 2.5]}, {"type": "number", "enum": [1, 2.5]}),
+        ({"const": None}, {"type": "null", "const": None}),
+        (
+            record_of({"type": ["string", "null"], "enum": ["x", None, 3]}),
+            record_of({"enum": ["x", None]}),
+        ),
+        (record_of({"type": [*structured.TYPES]}), record_of({})),
+        (
+            {"type": "object", "required": ["b"]},
+            {"type": "object", "required": ["b"], "properties": {"b": {}}},
+        ),
+    ],
+)
+def test_a_schema_is_rewritten_into_the_form_the_application_takes(given, taken):
+    before = json.dumps(given)
+    assert json.dumps(structured.app_schema(given)) == json.dumps(taken)
+    assert json.dumps(given) == before, "the row's own schema is left as it was"
+
+
+def test_only_the_keywords_go_not_names_or_values_spelled_like_them():
+    schema = {
+        "type": "object",
+        "properties": {
+            "$comment": {"type": "string", "$comment": "gone"},
+            "$schema": {"const": {"$schema": 1}},
+            "e": {"enum": [{"$comment": "kept"}], "examples": [{"$comment": "kept"}]},
+        },
+        "required": ["$comment"],
+    }
+    assert structured.app_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "$comment": {"type": "string"},
+            "$schema": {"const": {"$schema": 1}},
+            "e": {"enum": [{"$comment": "kept"}], "examples": [{"$comment": "kept"}]},
+        },
+        "required": ["$comment"],
+    }
+
+
+def nested(levels: int) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "string"}
+    for _ in range(levels):
+        schema = {"type": "array", "items": schema}
+    return schema
+
+
+@pytest.mark.parametrize(
+    ("schema", "said"),
+    [
+        (record_of({"type": ["string", "null"]}), r"at \$\.properties\.a gives 'type' as the list"),
+        ({"type": ["string", "null"]}, r"at \$ gives 'type' as the list"),
+        ({"type": ["string", "null"], "enum": ["x", None]}, r"at \$ gives 'type' as the list"),
+        ({"properties": {"a": {"type": "string"}}}, r"at \$ gives no 'type'"),
+        ({"enum": ["x", None]}, r"at \$ gives no 'type'"),
+        ({}, r"at \$ gives no 'type'"),
+        (nested(32), "deeper than 32 subschemas"),
+        (record_of({"maximum": 10**400}), r"'maximum' at \$\.properties\.a carries a number"),
+        (record_of({"type": ["string"], "enum": [3]}), r"'enum' at \$\.properties\.a is of"),
+    ],
+)
+def test_a_schema_with_no_such_form_is_refused_naming_the_key_and_where(schema, said):
+    structured.check_schema(schema)
+    with pytest.raises(SchemaError, match=said):
+        structured.app_schema(schema)
+
+
+def test_31_levels_of_items_are_the_deepest_taken():
+    assert structured.app_schema(nested(31)) == nested(31)
+
+
+def test_the_rewritten_schema_accepts_exactly_what_the_row_s_does():
+    """Generated schemas and values: one verdict under both, for every schema with a form."""
+    rng = random.Random(0)
+    values = [None, True, 0, 1, 1.0, 2.5, "", "x", "yy", [], [1], ["x", None], {}]
+    values += [{"a": 1}, {"a": "x"}, {"a": None, "b": 1}, {"b": "x"}, {"a": [1]}]
+
+    def some(level: int = 0) -> dict[str, Any]:
+        schema: dict[str, Any] = {}
+        if rng.random() < 0.7:
+            kinds = rng.sample(structured.TYPES, rng.choice([1, 1, 2, 3, 7]))
+            schema["type"] = kinds if len(kinds) > 1 or rng.random() < 0.5 else kinds[0]
+        if rng.random() < 0.3:
+            schema["enum"] = rng.choices(values, k=3)
+        if rng.random() < 0.1:
+            schema["const"] = rng.choice(values)
+        if rng.random() < 0.2:
+            schema["$comment"] = "c"
+        if rng.random() < 0.2:
+            schema["minimum"] = 1
+        if level < 2 and rng.random() < 0.6:
+            schema["properties"] = {n: some(level + 1) for n in "ab" if rng.random() < 0.6}
+        if level < 2 and rng.random() < 0.3:
+            schema["items"] = some(level + 1)
+        if rng.random() < 0.3:
+            schema["required"] = ["a"]
+        return schema
+
+    compared = 0
+    for _ in range(4000):
+        schema = some()
+        try:
+            taken = structured.app_schema(schema)
+        except SchemaError:
+            continue
+        compared += 1
+        structured.check_schema(taken)
+        assert isinstance(taken["type"], str)
+        for value in values:
+            ours, theirs = structured.validate(value, schema), structured.validate(value, taken)
+            assert bool(ours) == bool(theirs), (schema, taken, value)
+    assert compared > 900
+
+
+@pytest.mark.parametrize("read", ["prepare", "tune"])
+def test_a_schema_the_application_cannot_take_is_refused_before_training(tmp_path, read):
+    schema = {"type": "object", "properties": {"name": {"type": ["string", "null"]}}}
+    rows = [{"prompt": f"p{i}", "schema": schema, "target": {"name": None}} for i in range(40)]
+    data = write_rows(tmp_path / "raw.jsonl", rows)
+    with pytest.raises(PrepareError, match=r"\$\.properties\.name gives 'type' as the list"):
+        if read == "prepare":
+            prepare(PrepareRequest(data=data, output_dir=tmp_path / "out", context_length=512))
+        else:
+            read_rows(data)
+    assert not (tmp_path / "out").exists()
 
 
 def test_a_null_target_is_an_answer_not_a_missing_label():

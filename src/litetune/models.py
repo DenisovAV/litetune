@@ -741,13 +741,17 @@ _NO_CONTAINER_GRANITE = (
 )
 
 # And the one family that mapping does not cover at all.
-# Sourced: google-ai-edge/LiteRT-LM#3165, open, and its fix #3945, closed unmerged on
-# 2026-10-21 because the change moved to an internal CL that has not landed.
+# Sourced: google-ai-edge/LiteRT-LM#3165, open; e1f86b05 (from #3945, in v0.20.0 and v0.21.0);
+# and v0.21.0's `llm_litert_compiled_model_executor.cc`: `Reset()` resets the state buffers,
+# `RestoreContext` and `SetCurrentStep` reach it at step 0, and for a step between 0 and the last
+# one `SetCurrentStep` moves `current_step` and leaves the buffers. The prompts one Engine
+# answered otherwise before v0.20.0: MEASUREMENTS.md, "A shared Engine carries Qwen 3.5's state".
 _ENGINE_PER_PROMPT_REASON = (
-    "Qwen3.5's gated-delta-net layers carry recurrent state, and on a shared LiteRT-LM Engine "
-    "a new conversation that shares a prefix with the previous one skips the shared tokens and "
-    "rewinds only the step counter, not that state, so it can continue from the previous "
-    "conversation's (google-ai-edge/LiteRT-LM#3165, open; its fix, #3945, has not landed): "
+    "Qwen3.5's gated-delta-net layers carry recurrent state. LiteRT-LM v0.20.0 zeroes it for a "
+    "new conversation and a rewind to step 0 (e1f86b05); as of v0.21.0 a rewind to a later step "
+    "moves the step counter and not that state, so what follows continues from a state the "
+    "rewind should have taken back (google-ai-edge/LiteRT-LM#3165, open). Before v0.20.0 a new "
+    "conversation on a shared Engine could continue from the previous one's state too, and "
     "held-out prompts share their instructions, so one answer could depend on the prompts "
     "scored before it. verify builds an Engine for every "
     "prompt and closes it before the next, which costs an engine load per prompt and is "
