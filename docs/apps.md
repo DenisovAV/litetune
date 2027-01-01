@@ -181,16 +181,22 @@ folder or an NPU file gets none.
 
 ## Decision models and prompt modes
 
-A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, which
-is a proposal ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an
-embedding model's file, EmbeddingGemma 2's or bge-small-en-v1.5's, for its `EmbeddingModel.createDecider`
+A decision model carries its question, options and calibration inside the `.litertlm`
+([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an
+embedding model's file, EmbeddingGemma 2's or bge-small-en-v1.5's, is for flutter_edge_ai's
+`EmbeddingModel.createDecider`
 ([Decisions on an embedding model](tasks.md#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 The section's `method` says how its options were scored: `rewind`, one session
 rewound to the prompt after each option, or `fresh_engine`, each option on an Engine
-and session of its own, never rewound. A decider has to score them that way;
-Qwen 3.5's, LFM2's and LFM2.5's sections say `fresh_engine`, because a rewound session
-keeps their recurrent and short-convolution state
+and session of its own, never rewound. Qwen 3.5's, LFM2's and LFM2.5's sections say
+`fresh_engine`, because a rewound session keeps their recurrent and short-convolution state
 ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
+
+- **`rewind`**: flutter_edge_ai's `InferenceModel.createDecider` (2.9.6, experimental)
+  scores the options from the section and applies its calibration.
+- **`fresh_engine`**: use the call `bundle` prints, in `contract.json` as `decision.dart`.
+  It sends the same prompt and the model writes the option's id, without a probability, so
+  the abstain threshold is not applied.
 
 A model trained on prompts the app renders (`prerendered`) has to be called that way, and a tool-calling model
 measured through the runtime's tool path has to be served the way it was measured:

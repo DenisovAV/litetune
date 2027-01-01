@@ -36,8 +36,7 @@ recorded as scored alone with no cache, whatever the batch gave. MEASUREMENTS.md
 has what batching changed in time and in the scores.
 
 **The runtime** (`ENGINE_SCRIPT`, `envs.RUNTIME`) scores through LiteRT-LM's
-session API on the CPU or the GPU, as the flutter_edge_ai design of
-2026-10-16 has its decider do. It renders with
+session API on the CPU or the GPU, as flutter_edge_ai's `createDecider` does. It renders with
 `Conversation.render_message_to_string`, prefills the prompt, saves a
 checkpoint, and per option scores and rewinds. LiteRT-LM 0.19.1 and 0.20.0 include the
 #3561 fix, so their self-check says `not dropped` and selects mode `plain`.

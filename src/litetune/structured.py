@@ -13,10 +13,9 @@ names.
 hold the model to, so rows that give different schemas are refused rather than
 merged.
 
-**The subset is the one proposed for the application side.** The design for
-structured output in flutter_edge_ai 2.6 (`doc/design/structured-output-2-6.md`,
-section 4.2 "Schema check in core"; a proposal, not implemented, on the branch
-`design/structured-output-2-6`) checks `type`, `properties`, `required`,
+**The subset is the application side's.** flutter_edge_ai's
+`ResponseFormat.jsonSchema` (`lib/src/structured/response_format.dart`, read in
+2.9.6) takes `type`, `properties`, `required`,
 `additionalProperties: false`, `items`, `enum`, `const`,
 `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
 annotations `title`, `description` and `examples`, and refuses `$ref`,
@@ -75,8 +74,7 @@ SUPPORTED = (
     "title, description, examples, $schema and $comment"
 )
 SUBSET_SOURCE = (
-    "the keyword set proposed for flutter_edge_ai's structured output (design 2.6, section "
-    "4.2), which litetune takes"
+    "the keyword set of flutter_edge_ai's ResponseFormat.jsonSchema, which litetune takes"
 )
 # How deep a value may nest. The validator and the canonical form recurse, and
 # Python's reader takes nesting far deeper than its own recursion limit, so a

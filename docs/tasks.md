@@ -404,12 +404,13 @@ passes the declarations to onnxruntime-genai and reads the calls out of the repl
 
 A decision model answers a question about a text with one of a fixed list of
 options: which emotion, which support issue, yes or no. It is an ordinary
-`.litertlm`, made for flutter_edge_ai's `InferenceModel.createDecider`, which
-is to score every option's log-probability through the runtime instead of
-letting the model generate (a proposal; see below). litetune trains it,
-measures it the way `createDecider` is to use it, and writes the question, the
-options and the calibration into the `.litertlm` itself. Nothing ships beside
-it.
+`.litertlm`. litetune trains it, measures it by scoring every option's
+log-probability through the runtime, and writes the question, the options, the
+calibration and how the options were scored into the `.litertlm` itself. Nothing
+ships beside it. An app makes its decider from a file scored by `rewind` with
+flutter_edge_ai's `InferenceModel.createDecider` (2.9.6, experimental), which scores
+the options the same way. With a `fresh_engine` file, such as Qwen 3.5's or LFM2's, it
+runs the call `bundle` prints, and the model writes the option's id.
 
 Rows carry the text and the option it should get; `questions.json` names the
 question and the options, in the order the prompt lists them:
@@ -462,7 +463,6 @@ What each stage does differently for a decision:
   calibration rows, too few in scope to certify a threshold (the message names
   the `--calibration-size` that can, or says to add rows where none can).
   The prompt is pinned by golden strings that litetune's renderer tests against
-  and that flutter_edge_ai's proposed renderer is to test against too
   (`tests/fixtures/decision-contract-v1.json`). The control text a state, the
   question or an option may not hold is listed, in order, in
   `tests/fixtures/decision-control-text-v1.json`. `prepare`, `tune`, `verify`,
@@ -535,19 +535,38 @@ What each stage does differently for a decision:
   section, and one whose error-budget threshold was not certified, or was
   verified before thresholds were certified, has none it may ship: bundle
   refuses both whatever their status, bundling nothing (exit 4). With the
-  section, it prints the call:
+  section, `bundle` prints the call for the file. For one scored by `rewind`, as
+  Gemma 3's is, the app makes its decider from it:
 
   ```dart
+  // ignore_for_file: experimental_member_use
   final decider = await model.createDecider(
-    options: [DeciderOption('sadness'), DeciderOption('joy'), DeciderOption('anger')],
+    question: 'Which emotion does the text express?',
+    options: [
+      DeciderOption('sadness'),
+      DeciderOption('joy'),
+      DeciderOption('anger', description: 'cross or annoyed'),
+    ],
+    calibration: const InferenceDeciderCalibration.fromModel(),
   );
+  final answer = await decider.choose(
+    DeciderInput(EmbeddingInput.text('i finally got the job and cannot stop smiling')),
+  );
+  print(answer.choice);
   ```
 
-The app passes every trained option, in any order, and never the
-`none_option`: the prompt lists them in the trained order, and the question,
-the `none_option` and the calibration come from the section.
-flutter_edge_ai's `createDecider` for a `.litertlm` is a proposal at the time
-of writing; until it ships, that call throws `DeciderUnsupportedException`.
+The app passes the trained question and every trained option with its
+description, in any order; the prompt lists them in the trained order. The
+temperature, the threshold and the `none_option` come from the section, through
+`InferenceDeciderCalibration.fromModel()`, so the `none_option` may be left out.
+`createDecider` for a `.litertlm` is experimental in flutter_edge_ai 2.9.6: with
+`flutter_edge_ai_litertlm` it scores natively, on the CPU and the GPU, a file whose
+section's `method` is `rewind`
+([Decision models and prompt modes](apps.md#decision-models-and-prompt-modes)). Load the
+model with `PreferredBackend.cpu` for the calibration as it was fitted. For a
+`fresh_engine` file, use the call `bundle` prints: it sends the same prompt and the model
+writes the option's id. That reply carries no probability, so the abstain threshold is not
+applied.
 
 What has and has not been measured:
 
