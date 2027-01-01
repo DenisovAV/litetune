@@ -3105,23 +3105,24 @@ def stored_int8(model, litertlm, section, tensor, q):
 
 
 def per_channel_check(codes, scales, weight):
-    """Whether `codes` at `scales` are `weight` rounded as the quantizer rounds an int8 per-channel
-    tensor: one scale a row of max(max |w|, 1e-9) / 127, each integer the nearest to w / scale
-    within -128..127. Scales are held to 1e-5 of that. Each integer is held to the nearest itself;
-    the other neighbour passes only where w / scale is a half within float32's error, a tie the
-    quantizer's float32 arithmetic may round either way."""
-    expected = np.maximum(np.abs(weight).max(axis=1), 1e-9) / 127.0
-    scale_rel = float(np.max(np.abs(scales - expected) / expected))
-    x = weight.astype(np.float64) / expected.astype(np.float64)[:, None]
-    nearest = np.clip(np.rint(x), -128, 127)
-    tie = np.abs(np.abs(x - np.floor(x)) - 0.5) <= (
-        8 * np.finfo(np.float32).eps * np.maximum(np.abs(x), 1.0))
-    other = np.clip(np.where(nearest > x, nearest - 1, nearest + 1), -128, 127)
-    got = codes.astype(np.int64)
-    ok = (got == nearest) | (tie & (got == other))
-    off = int(np.count_nonzero(~ok))
-    return {"scale_max_rel": scale_rel, "values_off": off,
-            "equal": bool(scale_rel <= 1e-5 and off == 0)}
+    # Whether `codes` at `scales` are `weight` rounded as litert-quantizer 0.12.0 rounds a
+    # symmetric int8 per-channel tensor, reproduced in its own float32 arithmetic, so the check
+    # needs no tolerance (`algorithms/uniform_quantize/uniform_quantize_tensor.py`): the scale of
+    # a row is max(max |w|, 1e-9) / 127 in float32 (:550, :579, :587), each integer
+    # np.rint(w / scale) of the float32 quotient (:370, :379), half to even, clipped to
+    # -127..127, the narrow range of a symmetric tensor of 8 bits (:330, :72-73). Scales and
+    # integers are held to that exactly; a NaN anywhere fails.
+    w = np.asarray(weight, dtype=np.float32)
+    bound = np.maximum(np.abs(w).max(axis=1), np.float32(1e-9)).astype(np.float32)
+    expected = (bound / np.float32(127.0)).astype(np.float32)
+    stored = np.asarray(scales, dtype=np.float32).reshape(-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        scale_rel = float(np.max(np.abs(stored.astype(np.float64) - expected) / expected))
+        q = np.divide(w, stored[:, None], dtype=np.float32)
+        nearest = np.clip(np.rint(q), -127, 127)
+    off = int(np.count_nonzero(~(codes.astype(np.float32) == nearest)))
+    exact = bool(np.array_equal(stored, expected))
+    return {"scale_max_rel": scale_rel, "values_off": off, "equal": exact and off == 0}
 
 
 # Rows a check reads at once: about 2**24 values, a few hundred MB of float64 at most.
@@ -3168,7 +3169,9 @@ def per_channel_check_rows(codes, scales, weight, step=None):
         # Each block's own verdict: a NaN scale fails its block, where max() would drop it.
         equal = equal and got["equal"]
         rel = got["scale_max_rel"]
-        scale_rel = rel if (rel != rel or scale_rel != scale_rel) else max(scale_rel, rel)
+        # A NaN, once seen, stays: a later block's finite maximum does not replace it.
+        if scale_rel == scale_rel:
+            scale_rel = rel if rel != rel else max(scale_rel, rel)
         off += got["values_off"]
     return {"scale_max_rel": scale_rel, "values_off": off, "equal": bool(equal)}
 

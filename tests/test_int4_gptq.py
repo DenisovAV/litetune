@@ -3358,20 +3358,49 @@ def test_a_tied_head_is_held_to_the_token_table_it_is_saved_as():
     "row, codes, equal",
     [
         ([127.0, 0.5001], [127, 1], True),
-        # Off the nearest integer by less than the half step a value check allows.
         ([127.0, 0.5001], [127, 0], False),
         ([127.0, 0.4999], [127, 1], False),
-        # A half within float32's error: the quantizer may round it either way.
+        # Exactly representable in float32 and strictly above the half: 1, as the quantizer's
+        # np.rint of the float32 quotient gives, and not 0.
+        ([127.0, 0.5000004768371582], [127, 1], True),
+        ([127.0, 0.5000004768371582], [127, 0], False),
+        # An exact half, rounded to even as np.rint does: 0.5 to 0, 1.5 to 2.
         ([127.0, 0.5], [127, 0], True),
-        ([127.0, 0.5], [127, 1], True),
-        ([127.0, 0.5], [127, 2], False),
+        ([127.0, 0.5], [127, 1], False),
+        ([127.0, 1.5], [127, 2], True),
+        ([127.0, 1.5], [127, 1], False),
+        # The narrow range of a symmetric 8-bit tensor: -127 at the row's negative bound.
+        ([-127.0, 3.0], [-127, 3], True),
+        ([-127.0, 3.0], [-128, 3], False),
     ],
 )
-def test_each_int8_code_is_the_nearest_integer_a_tie_either_neighbour(row, codes, equal):
+def test_each_int8_code_is_the_quantizers_own_float32_rounding(row, codes, equal):
     check = _compare_namespace()["per_channel_check"]
     weight = np.asarray([row], dtype=np.float32)
     got = check(np.asarray([codes], dtype=np.int8), np.asarray([1.0], np.float32), weight)
     assert got["equal"] is equal, got
+
+
+@pytest.mark.parametrize("code, equal", [(34, True), (33, False)])
+def test_an_int8_code_is_the_float32_quotients_not_the_exact_ones(code, equal):
+    """w / scale in float32 rounds to 34 where the exact quotient rounds to 33: the quantizer
+    divides in float32, so 34 is its integer and 33 is not."""
+    check = _compare_namespace()["per_channel_check"]
+    bound, value = np.float32(5.0563788414001465), np.float32(1.3337692022323608)
+    scale = bound / np.float32(127.0)
+    assert np.rint(np.divide(value, scale, dtype=np.float32)) == 34
+    assert np.rint(np.float64(value) / np.float64(scale)) == 33
+    weight = np.asarray([[bound, value]], dtype=np.float32)
+    got = check(np.asarray([[127, code]], np.int8), np.asarray([scale], np.float32), weight)
+    assert got["equal"] is equal, got
+
+
+def test_a_scale_off_the_quantizers_by_one_float32_step_fails():
+    check = _compare_namespace()["per_channel_check"]
+    weight = np.asarray([[127.0, 3.0]], dtype=np.float32)
+    scale = np.nextafter(np.float32(1.0), np.float32(2.0))
+    got = check(np.asarray([[127, 3]], dtype=np.int8), np.asarray([scale], np.float32), weight)
+    assert got["equal"] is False and got["values_off"] == 0, got
 
 
 def test_the_int8_check_reads_a_weight_in_blocks_of_rows_to_the_same_verdict(tmp_path, monkeypatch):
@@ -3398,12 +3427,13 @@ def test_the_int8_check_reads_a_weight_in_blocks_of_rows_to_the_same_verdict(tmp
         codes[row, 5] += 1 if codes[row, 5] < 127 else -1
     got = space["per_channel_check_rows"](codes, scales, rows, step=3)
     assert not got["equal"] and got["values_off"] == 2
-    # A NaN scale in one block fails the weight, though it counts no integer off.
+    # A NaN scale in one block fails the weight, and the reported maximum keeps it though a later
+    # block's scales are exact.
     codes, scales = _rounded(weight)
     scales = scales.copy()
     scales[4] = np.nan
     got = space["per_channel_check_rows"](codes, scales, rows, step=3)
-    assert not got["equal"], got
+    assert not got["equal"] and np.isnan(got["scale_max_rel"]), got
 
 
 @pytest.mark.parametrize(
