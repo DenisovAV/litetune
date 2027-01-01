@@ -4894,7 +4894,8 @@ def off_grid_fully_connected(np, core, path, grid, block):
                 values = np.frombuffer(
                     np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(), np.float32)
                 present.add(digest(values))
-                bound = {"subgraph": g, "tensor": tensor.Name().decode("utf-8", "replace")}
+                bound = {"subgraph": g, "tensor": tensor.Name().decode("utf-8", "replace"),
+                         "op": sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace")}
                 multiples += [{**m, **bound}
                               for m in constant_multiples(np, values.reshape(shape), grid)]
                 continue
@@ -4969,11 +4970,20 @@ def multiples_of(off):
     graph carries ("ambiguous") is None: no evidence, shared or not, and no int4 weight of that
     name is matched (`_file_readings`). Such a name that also carried a constant is listed under
     "not_bound", [(subgraph, tensor)]: a fold no one weight can be held to, which refuses the
-    file."""
+    file. Each op that read a folded weight (a multiple's "op", its output's name) is listed under
+    "consumers", {(subgraph, op): {"tensor", "factors": {weight: [factors]}}}: in the int4 file
+    that op must read a weight matched at one of those factors (`_file_readings`)."""
     out = {}
+    consumers = {}
     for m in (off or {}).get("multiples") or ():
         key = (int(m.get("subgraph", 0)), str(m.get("tensor")))
         out.setdefault(key, {}).setdefault(m["weight"], []).append(float(m["factor"]))
+        if m.get("op") is not None:
+            reader = consumers.setdefault((key[0], str(m["op"])),
+                                          {"tensor": key[1], "factors": {}})
+            reader["factors"].setdefault(m["weight"], []).append(float(m["factor"]))
+    if consumers:
+        out["consumers"] = consumers
     unbound = []
     for a in (off or {}).get("ambiguous") or ():
         key = (int(a.get("subgraph", 0)), str(a.get("tensor")))
@@ -5044,7 +5054,10 @@ def grid_check_files(np, core, files, grid, block):
     (under `not_int4_block32`). Every constant on record must be held by the one channelwise
     int4 weight of its graph and name: one the file holds under no such name (the quantizer
     renamed it, and it would be read at 1), or bound to a name two float weights carry, is
-    listed under `not_int4_block32` ("fold_not_found", "fold_not_bound")."""
+    listed under `not_int4_block32` ("fold_not_found", "fold_not_bound"); so is each op that
+    read a folded weight in the float file and here reads none matched at its constant
+    ("fold_not_read": a second copy of a shared weight left unfolded reads GPTQ's values at 1,
+    no duplicate of the folded one)."""
     from ai_edge_litert import schema_py_generated as schema
 
     shipped, other = [], []
@@ -5082,8 +5095,11 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
              for i in range(model.OperatorCodesLength())]
     shipped, other, seen, readings = [], [], set(), set()
     channelwise, channelwise_seen, first_channelwise = [], set(), {}
-    # The folds on record that a channelwise int4 weight of their graph and name reads.
+    # The folds on record that a channelwise int4 weight of their graph and name reads; each fully
+    # connected op's weight, by its output's name; and the GPTQ weight and factor each
+    # channelwise int4 weight was matched at.
     held_folds = set()
+    op_reads, read_as_fold, fold_of_buffer = {}, {}, {}
     first_reading, differ = {}, []
     by_other_rules = collections.Counter()
     rounded = 0
@@ -5112,6 +5128,8 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             if index is None:
                 continue
             tensor = sub.Tensors(index)
+            op_reads[(g, sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace"))] = (
+                g, index)
             if moved and tensor.Type() == schema.TensorType.INT4:
                 # An int4 constant read through a TRANSPOSE or RESHAPE: the audit counts it a
                 # linear weight, and its values as the op reads them are not compared here.
@@ -5145,7 +5163,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                 # Each tensor reading the buffer, its own scales with it: decoded below.
                 if (g, index) not in channelwise_seen:
                     channelwise_seen.add((g, index))
-                    channelwise.append((name, tensor))
+                    channelwise.append((name, tensor, index))
                 continue
             if details is None:
                 if first_time:
@@ -5190,8 +5208,8 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                 rounded += 1
                 continue
             shipped.append((name, values))
-        names = collections.Counter(name for name, _ in channelwise)
-        for name, tensor in channelwise:
+        names = collections.Counter(name for name, _, _ in channelwise)
+        for name, tensor, index in channelwise:
             if (factors or {}).get((g, name)):
                 held_folds.add((g, name))
             if names[name] > 1 or (factors or {}).get((g, name), {}) is None:
@@ -5213,7 +5231,12 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                 # as the file computes them, not as the GPTQ weight they matched.
                 if not np.array_equal(first, read):
                     differ.append({"tensor": name})
+                elif (g, tensor.Buffer()) in fold_of_buffer:
+                    read_as_fold[(g, index)] = fold_of_buffer[(g, tensor.Buffer())]
                 continue
+            if matched is not None:
+                read_as_fold[(g, index)] = fold_of_buffer[(g, tensor.Buffer())] = (
+                    matched["weight"], matched["factor"])
             if matched is not None:
                 rows_report["by_integers"] += 1
                 if matched["factor"] != 1.0:
@@ -5225,6 +5248,15 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             other.append({"tensor": key[1], "subgraph": key[0], "fold_not_found": True})
     for g, name in (factors or {}).get("not_bound") or ():
         other.append({"tensor": name, "subgraph": g, "fold_not_bound": True})
+    # Every op that read a folded weight in the float file reads, here, a weight matched at one
+    # of its constants: a second copy of the weight left unfolded (GPTQ's values at 1) is no
+    # duplicate of the folded one.
+    for (g, op_name), reader in sorted(((factors or {}).get("consumers") or {}).items()):
+        weight, factor = read_as_fold.get(op_reads.get((g, op_name)), (None, None))
+        if factor is None or not any(abs(factor / c - 1.0) <= 1e-4
+                                     for c in reader["factors"].get(weight, ())):
+            other.append({"tensor": reader["tensor"], "subgraph": g, "op": op_name,
+                          "fold_not_read": True})
     return {"shipped": shipped, "other": other, "differ": differ,
             "by_other_rules": by_other_rules, "rounded": rounded}
 

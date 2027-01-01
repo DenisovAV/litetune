@@ -1010,7 +1010,16 @@ def test_the_script_counts_the_off_grid_weights_no_gptq_weight_explains(monkeypa
     (m,) = got["multiples"]
     assert m["weight"] == "m.narrow" and m["factor"] == pytest.approx(0.5, rel=1e-5)
     assert m["subgraph"] == 0 and m["tensor"] == "narrow_scaled"
-    assert ns["multiples_of"](got) == {(0, "narrow_scaled"): {"m.narrow": [m["factor"]]}}
+    assert ns["multiples_of"](got) == {
+        (0, "narrow_scaled"): {"m.narrow": [m["factor"]]},
+        # The op that read it, by its output's name.
+        "consumers": {
+            (0, "narrow_scaled;out"): {
+                "tensor": "narrow_scaled",
+                "factors": {"m.narrow": [m["factor"]]},
+            }
+        },
+    }
 
 
 def test_nothing_off_the_grid_appends_no_rule(monkeypatch, tmp_path):
@@ -1821,6 +1830,9 @@ def test_a_channelwise_weight_with_a_negative_folded_constant_is_matched_by_its_
     assert np.array_equal(fq, -q)
     layout = _rows_layout(np, [(fq, fs, 0)])
     layout[0][1] = _T("arith.constant2", I4, [32, 720], 10, _RowQuant(fs, 0))
+    # Its op keeps the float file's scope.
+    layout[0].append(_T("arith.constant2;out", F32, [1, 32], 0))
+    layout[1][0].output = len(layout[0]) - 1
     _fake_file(monkeypatch, *layout)
     graph = tmp_path / "model.tflite"
     graph.write_bytes(b"")
@@ -1867,6 +1879,9 @@ def _int4_named(np, core, weights: list[tuple[str, Any]]):
     tensors, ops, buffers = _rows_layout(np, [(*core.minmax_rows(v), 0) for _, v in weights])
     for i, (name, _) in enumerate(weights):
         tensors[1 + i].name = name
+        # Each op's output named as `_float_named`'s, as the quantizer keeps an op's scope.
+        tensors.append(_T(f"w{i};out", F32, [1, 32], 0))
+        ops[i].output = len(tensors) - 1
     return tensors, ops, buffers
 
 
@@ -1897,12 +1912,20 @@ def test_a_file_that_lost_the_fold_the_float_file_records_is_no_match(monkeypatc
     folded = (tuned * np.float32(-0.1)).astype(np.float32)
     off = _account(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant2", folded)])
     assert ns["multiples_of"](off) == {
-        (0, "arith.constant2"): {"model.action_out_proj": [pytest.approx(-0.1, rel=1e-5)]}
+        (0, "arith.constant2"): {"model.action_out_proj": [pytest.approx(-0.1, rel=1e-5)]},
+        "consumers": {
+            (0, "w0;out"): {
+                "tensor": "arith.constant2",
+                "factors": {"model.action_out_proj": [pytest.approx(-0.1, rel=1e-5)]},
+            }
+        },
     }
     got = _held(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant2", tuned)], off)
     # Its values are GPTQ's own, so by value alone it would pass: the fold on record refuses it.
     assert got["not_int4_block32"] == [
-        {"tensor": "arith.constant2", "fold_not_held": [pytest.approx(-0.1, rel=1e-5)]}
+        {"tensor": "arith.constant2", "fold_not_held": [pytest.approx(-0.1, rel=1e-5)]},
+        # And its op reads no weight at the fold's factor.
+        {"tensor": "arith.constant2", "subgraph": 0, "op": "w0;out", "fold_not_read": True},
     ]
     assert got["channelwise"] == {"by_integers": 0, "scaled": []}
     from litetune import int4_gptq
@@ -1932,7 +1955,8 @@ def test_a_fold_whose_tensor_the_quantizer_renamed_refuses_the_file(monkeypatch,
 
     lost = _held(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant3", tuned)], off)
     assert lost["not_int4_block32"] == [
-        {"tensor": "arith.constant2", "subgraph": 0, "fold_not_found": True}
+        {"tensor": "arith.constant2", "subgraph": 0, "fold_not_found": True},
+        {"tensor": "arith.constant2", "subgraph": 0, "op": "w0;out", "fold_not_read": True},
     ]
     # Read by its integers it is GPTQ's weight at 1: only the record refuses it.
     assert lost["channelwise"] == {"by_integers": 1, "scaled": []}
@@ -1944,6 +1968,86 @@ def test_a_fold_whose_tensor_the_quantizer_renamed_refuses_the_file(monkeypatch,
         "not_int4_block32"
     ]
     assert not int4_gptq.judge(moved).passed
+
+
+def _shared_fold_files(np, core, second):
+    """A float file whose two fully connected ops read one folded weight, arith.constant2 =
+    -0.1 x action_out_proj (SmolVLA's Euler steps, unrolled, share it), and an int4 file whose
+    first op reads the folded weight under that name and whose second reads `second`, under
+    arith.constant3, or the first op's weight too (None): (grid, float layout, int4 layout)."""
+    grid = {"model.action_out_proj": _folded_pair(np, core)["model.action_out_proj"]}
+    tuned = grid["model.action_out_proj"]
+    folded = (tuned * np.float32(-0.1)).astype(np.float32)
+    tensors = [
+        _T("x", F32, [1, 720], 0),
+        _T("arith.constant2", F32, [32, 720], 10),
+        _T("step0;out", F32, [1, 32], 0),
+        _T("step1;out", F32, [1, 32], 0),
+    ]
+    buffers = {10: _Buf(np.ascontiguousarray(folded, np.float32).view(np.uint8).reshape(-1))}
+    ops = [_Op(0, [0, 1], output=2), _Op(0, [0, 1], output=3)]
+    fq, fs = core.minmax_rows(folded)
+    sq, ss = core.minmax_rows(tuned if second is None else second)
+    int4 = [
+        _T("x", F32, [1, 720], 0),
+        _T("arith.constant2", I4, [32, 720], 10, _RowQuant(fs, 0)),
+        _T("arith.constant3", I4, [32, 720], 11, _RowQuant(ss, 0)),
+        _T("step0;out", F32, [1, 32], 0),
+        _T("step1;out", F32, [1, 32], 0),
+    ]
+    int4_buffers = {10: _Buf(_pack(np, fq)), 11: _Buf(_pack(np, sq))}
+    int4_ops = [_Op(0, [0, 1], output=3), _Op(0, [0, 1 if second is None else 2], output=4)]
+    return grid, (tensors, ops, buffers), (int4, int4_ops, int4_buffers)
+
+
+def test_a_shared_folded_weight_one_of_whose_readers_lost_the_fold_refuses_the_file(
+    monkeypatch, tmp_path
+):
+    # Both ops of the float file read -0.1 x action_out_proj. The int4 file keeps the fold for
+    # the first and gives the second GPTQ's weight as it is, under another name: read at 1 it is
+    # GPTQ's weight, a duplicate of the first, and that op has lost its Euler step. Every op
+    # that read the folded weight must read it folded.
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    from litetune import int4_gptq
+
+    grid0 = {"model.action_out_proj": _folded_pair(np, core)["model.action_out_proj"]}
+    tuned = grid0["model.action_out_proj"]
+    grid, float_layout, int4_layout = _shared_fold_files(np, core, tuned)
+    float_file = tmp_path / "gptq.tflite"
+    float_file.write_bytes(b"")
+    _fake_file(monkeypatch, *float_layout)
+    off = ns["off_grid_fully_connected"](np, core, str(float_file), grid, 32)
+    graph = tmp_path / "model.tflite"
+    graph.write_bytes(b"")
+    _fake_file(monkeypatch, *int4_layout)
+    got = ns["grid_check"](np, core, str(graph), grid, 32, (), ns["multiples_of"](off))
+    assert {
+        "tensor": "arith.constant2",
+        "subgraph": 0,
+        "op": "step1;out",
+        "fold_not_read": True,
+    } in got["not_int4_block32"]
+    assert not int4_gptq.judge(got).passed
+    # Each reader of the folded weight is on record, by its op.
+    assert sorted(m["op"] for m in off["multiples"]) == ["step0;out", "step1;out"]
+    # Both readers on the folded weight, as the float file has them: passes.
+    grid, float_layout, int4_layout = _shared_fold_files(np, core, None)
+    _fake_file(monkeypatch, *int4_layout)
+    ok = ns["grid_check"](np, core, str(graph), grid, 32, (), ns["multiples_of"](off))
+    assert ok["not_int4_block32"] == [] and ok["unmatched"] == []
+    assert int4_gptq.judge(ok).passed
+    # The second reader on a tensor of its own over the folded weight's integers and scales
+    # (one buffer): it reads what the first does, the fold with it.
+    grid, float_layout, int4_layout = _shared_fold_files(np, core, None)
+    tensors, int4_ops, buffers = int4_layout
+    tensors[2] = _T("arith.constant2_1", I4, [32, 720], 10, tensors[1].q)
+    int4_ops[1].inputs = [0, 2]
+    _fake_file(monkeypatch, tensors, int4_ops, buffers)
+    same = ns["grid_check"](np, core, str(graph), grid, 32, (), ns["multiples_of"](off))
+    assert same["not_int4_block32"] == [] and same["readings_differ"] == []
+    assert int4_gptq.judge(same).passed
 
 
 def test_a_fold_on_a_name_two_float_weights_carry_refuses_the_file_whatever_the_int4_names(
@@ -2005,7 +2109,9 @@ def test_a_file_holding_another_factor_than_the_recorded_fold_is_no_match(
     wrong = (tuned * np.float32(written)).astype(np.float32)
     got = _held(monkeypatch, tmp_path, np, core, ns, grid, [("arith.constant2", wrong)], off)
     assert got["not_int4_block32"] == [
-        {"tensor": "arith.constant2", "fold_not_held": [pytest.approx(-0.1, rel=1e-5)]}
+        {"tensor": "arith.constant2", "fold_not_held": [pytest.approx(-0.1, rel=1e-5)]},
+        # And its op reads no weight at the fold's factor.
+        {"tensor": "arith.constant2", "subgraph": 0, "op": "w0;out", "fold_not_read": True},
     ]
     assert got["channelwise"]["scaled"] == []
     from litetune import int4_gptq
@@ -2043,8 +2149,10 @@ def test_a_channelwise_weight_whose_name_is_not_unique_is_not_matched(
     ]
     got = _held(monkeypatch, tmp_path, np, core, ns, grid, written, off)
     unbound = {"tensor": "arith.constant2", "subgraph": 0, "fold_not_bound": True}
+    # The float file's reader of the fold reads no weight matched at it either.
+    read = {"tensor": "arith.constant2", "subgraph": 0, "op": "w0;out", "fold_not_read": True}
     assert got["not_int4_block32"] == [{"tensor": "arith.constant2", "name_not_unique": True}] + (
-        [unbound] if repeated == "float" else []
+        [unbound, read] if repeated == "float" else [read]
     )
     assert got["channelwise"]["scaled"] == []
     from litetune import int4_gptq
