@@ -55,7 +55,7 @@ Newest first. Full notes for each release are on
 - A Whisper `tune` that stops part-way writes `tune.json` as "could not check", with the reason, where it kept the checks that had passed (#TBD).
 - A reason a stage quotes from a child process's output or report has its credentials masked (the value after a credential's name or flag, quoted or not, an authorization header, `Bearer`, `hf_` tokens, passwords in URLs) before it is cut; other text is quoted as it is (#TBD).
 - A report written but not recorded as the stage's is named as written, and a report or file that could not be written is named with the error alone, without a temporary path or a traceback (#TBD).
-- A run into an output directory another running litetune process holds is refused until that process ends; a run that was stopped can be resumed into its folder (#TBD).
+- A run into an output directory another running litetune process holds is refused until that process ends, and on a disk that cannot lock one an earlier run already marked is refused; a run that was stopped can be resumed into its folder (#TBD).
 - A Whisper int4 `convert` reads its trained weights from `LITETUNE_CACHE_DIR` also when a block of zeros is stored with a scale of 0, as GPTQ stores it, where it trained them again (#TBD).
 - A stage's Python started with `-c` or `-m` does not import a module from the folder litetune was started in, such as a `torch.py` there, in the library's place (#TBD).
 ## 0.13.3 — 2026-12-29

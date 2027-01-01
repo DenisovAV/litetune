@@ -657,7 +657,7 @@ class OwnedFolder:
             return "/".join(parts[:-1]) in folders
 
         root = output_root(root)
-        hold(root)
+        hold(root, marker)
         try:
             return cls._claim(root, marker, files, folders, accepts)
         except BaseException:
@@ -1169,29 +1169,35 @@ _HELD_ELSEWHERE = frozenset(
 )
 
 
-def _try_lock(fd: int) -> bool | None:
+def _try_lock(fd: int) -> bool | OSError:
     """An exclusive lock on `fd`'s file, without waiting: True when this process has it,
-    False when another does, None when the lock could not be asked for (ENOLCK on a network
-    disk, say), which is not another run's."""
+    False when another does, and the error when the lock could not be asked for (ENOLCK on a
+    network disk, say), which does not say whether another run has it."""
     try:
-        # `sys.platform`, which the type checker narrows on, where `os.name` is the same answer.
+        # `sys.platform`, which the type checker narrows on; `os.name` too, which a test that
+        # stands in for another platform's `sys.platform` does not change.
         if sys.platform == "win32":
+            if os.name != "nt":
+                return OSError(errno.ENOSYS, "no lock for this platform")
             import msvcrt
 
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
+            if os.name == "nt":
+                return OSError(errno.ENOSYS, "no lock for this platform")
             import fcntl
 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
-        return False if exc.errno in _HELD_ELSEWHERE else None
+        return False if exc.errno in _HELD_ELSEWHERE else exc
     return True
 
 
-def hold(root: Path) -> None:
+def hold(root: Path, marker: str = MARKER) -> None:
     """Hold `root` for this process; `FolderInUse` when another process holds it. A lock file
-    that cannot be made (a read-only cache folder), or a lock the disk cannot give, is not a
-    refusal: the run goes on unheld."""
+    that cannot be made (a read-only cache folder) is not a refusal: the run goes on unheld.
+    Nor is a lock the disk cannot give, for a folder with no run's `marker` in it yet; one
+    with a marker is refused, since the run that wrote it may still be writing there."""
     key = _lock_key(root)
     if key in _HELD:
         return
@@ -1203,8 +1209,14 @@ def hold(root: Path) -> None:
     except OSError:
         return
     locked = _try_lock(fd)
-    if locked is None:
+    if isinstance(locked, OSError):
         os.close(fd)
+        if os.path.lexists(Path(root) / marker):
+            raise FolderInUse(
+                f"{root} holds an earlier run's record, and whether that run is still writing "
+                f"there cannot be told: the lock could not be taken ({locked.strerror}). Pass a "
+                "new --output-dir"
+            )
         return
     if not locked:
         os.close(fd)

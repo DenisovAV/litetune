@@ -979,6 +979,9 @@ ORDINARY = [
     "Basic usage: litetune tune --data x",
     "a basic error happened",
     "unexpected token '}' at line 3",
+    '{"eos_token":2,"loss":0.5,"ok":true}',
+    "f(token=None, x=1)",
+    "max_tokens: 4096 next",
 ]
 _X = "s3cr3tVALUE9xyzQ"
 SECRETS = [
@@ -1000,6 +1003,12 @@ SECRETS = [
     ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpw"),
     ("Basic dXNlcjpwYXNzd29yZA", "dXNlcjpw"),
     ("Basic dXNlcjpwYXNz", "dXNlcjpw"),
+    (f"password={_X},token=hf_abcdefgh12345678", _X),
+    (f"password='{_X} Bearer abcdef123456", _X),
+    (f"token={_X};Authorization: x", _X),
+    ("password=123456", "123456"),
+    (f"token=2,password={_X}", _X),
+    ("token=123abc456", "123abc"),
     (f"password='ab {_X}", _X),
     (f"token=b'ab {_X}'", _X),
     (f"token=('ab {_X}')", _X),
@@ -1156,10 +1165,10 @@ def test_a_disk_without_hard_links_still_gives_the_marker_to_one_run(tmp_path, m
 
 @pytest.mark.skipif(sys.platform == "win32", reason="flock: msvcrt's errors are read the same")
 @pytest.mark.parametrize(
-    ("code", "held"),
-    [(errno.EWOULDBLOCK, False), (errno.EACCES, False), (errno.ENOLCK, None), (errno.EIO, None)],
+    ("code", "unknown"),
+    [(errno.EWOULDBLOCK, False), (errno.EACCES, False), (errno.ENOLCK, True), (errno.EIO, True)],
 )
-def test_only_a_lock_another_process_has_refuses_the_folder(tmp_path, monkeypatch, code, held):
+def test_only_a_lock_another_process_has_refuses_the_folder(tmp_path, monkeypatch, code, unknown):
     import fcntl
 
     def refused(fd: int, op: int) -> None:
@@ -1168,7 +1177,9 @@ def test_only_a_lock_another_process_has_refuses_the_folder(tmp_path, monkeypatc
     monkeypatch.setattr(fcntl, "flock", refused)
     fd = os.open(tmp_path / "f", os.O_RDWR | os.O_CREAT)
     try:
-        assert owned._try_lock(fd) is held
+        got = owned._try_lock(fd)
+        # False: another process has it; an error: the lock could not be asked for.
+        assert (isinstance(got, OSError) and got.errno == code) if unknown else got is False
     finally:
         os.close(fd)
 
@@ -1196,3 +1207,57 @@ def test_a_folder_s_lock_is_case_folded_on_macos_only(tmp_path, monkeypatch, pla
     monkeypatch.setattr(sys, "platform", platform)
     key = owned._lock_key(tmp_path / "Run")
     assert key.endswith("run" if folded else "Run")
+
+
+def _no_locks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+
+    def no_locks(fd: int, op: int) -> None:
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+@pytest.mark.parametrize("resume", [False, True], ids=["new", "resume"])
+def test_without_locks_a_second_run_leaves_a_marked_folder_alone(tmp_path, monkeypatch, resume):
+    _no_locks(monkeypatch)
+    out = tmp_path / "t"
+    first, why = owned.claim(out, ["tune.json", "train_config.json"])
+    assert first is not None, why
+    owned.write_marker(out, first)
+    (out / "train_config.json").write_text("first", encoding="utf-8")
+    owned.release_all()  # the first run, still writing, in another process
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    second, why = owned.claim(out, ["tune.json", "train_config.json"], resume=resume)
+    assert second is None
+    assert why is not None and "--output-dir" in why and "No locks available" in why, why
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+def test_without_locks_a_prepare_folder_with_a_record_is_refused(tmp_path, monkeypatch):
+    _no_locks(monkeypatch)
+    out = tmp_path / "p"
+    out.mkdir()
+    (out / "litetune-prepare.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(owned.FolderInUse, match="--output-dir"):
+        owned.OwnedFolder.claim(out, "litetune-prepare.json", files=("split.json",))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock")
+def test_without_locks_an_empty_folder_is_claimed_unheld(tmp_path, monkeypatch):
+    _no_locks(monkeypatch)
+    run_id, why = owned.claim(tmp_path / "t", ["tune.json"])
+    assert run_id is not None, why
+    assert owned._HELD == {}
+
+
+def test_a_resumed_run_s_marker_is_not_rewritten(tmp_path):
+    out = tmp_path / "t"
+    owned.write_marker(out, "first")
+    stamp = (out / owned.MARKER).stat()
+    owned.write_marker(out, "first")
+    after = (out / owned.MARKER).stat()
+    assert (after.st_ino, after.st_mtime_ns) == (stamp.st_ino, stamp.st_mtime_ns)
+    assert [p.name for p in out.iterdir()] == [owned.MARKER]
