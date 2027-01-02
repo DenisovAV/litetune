@@ -3434,6 +3434,7 @@ def main() -> int:
                 "prompt_mode_decision": spec.get("prompt_mode_decision"),
                 "declarations_sha256": spec.get("declarations_sha256"),
                 "structured_output_sha256": spec.get("structured_output_sha256"),
+                "structured_output_spelling": spec.get("structured_output_spelling"),
                 "turn_terminator": terminator,
                 # What the chat template was handed as `enable_thinking`, where the
                 # family's rule set one: `convert` and `verify` render with it
@@ -3577,6 +3578,8 @@ def main() -> int:
                 "declarations_sha256": spec.get("declarations_sha256"),
                 # Which schema a structured-output split's rows gave.
                 "structured_output_sha256": spec.get("structured_output_sha256"),
+                # How their completions were spelled.
+                "structured_output_spelling": spec.get("structured_output_spelling"),
                 # Which decision these rows were rendered with.
                 "decision_sha256": spec.get("decision_sha256"),
                 "n_examples": len(examples),
@@ -4104,6 +4107,7 @@ class TuneRequest:
         declarations: list | None = None,
         trained_decision: Decision | None = None,
         structured_output_sha256: str | None = None,
+        structured_output_spelling: str | None = None,
         lora_container: str | None = None,
         device_probe: Mapping[str, Any] | None = None,
         host: Mapping[str, Any] | None = None,
@@ -4192,6 +4196,9 @@ class TuneRequest:
             # The schema a structured-output split's rows give, by digest; the
             # script writes it beside the checkpoint for `verify` to compare.
             "structured_output_sha256": structured_output_sha256,
+            # How those rows' completions are spelled (`structured.render`), for the
+            # contract to state (`structured.answer_rule`).
+            "structured_output_spelling": structured_output_spelling,
             # `tools`, not `declarations`: the file is the declarations, and
             # this is what the chat template's `tools=` receives. One key per
             # meaning, because the request record already carries the path
@@ -4371,6 +4378,7 @@ class TuneRequest:
         # the top level -- two fields in one record disagreeing about one fact.
         record.pop("declarations_sha256")
         record.pop("structured_output_sha256")
+        record.pop("structured_output_spelling")
         # The decision is the file's content, and the result's to report.
         record.pop("decision")
         record.pop("decision_sha256")
@@ -4785,6 +4793,8 @@ class TuneResult:
     # (`structured.schema_digest`), recorded beside the checkpoint so `verify`
     # can refuse held-out rows that give another. `None` for every other split.
     structured_output_sha256: str | None = None
+    # How that split's completions are spelled: `read_rows` refuses any other spelling.
+    structured_output_spelling: str | None = None
     # The decision this run's rows were rendered with, read and checked before
     # the environment was touched. `None` for every run that is not a decision.
     trained_decision: Decision | None = None
@@ -4895,7 +4905,10 @@ class TuneResult:
             # built from this, and a reader must not have to go looking for it.
             "declarations_sha256": self.declarations_sha256,
             **(
-                {"structured_output_sha256": self.structured_output_sha256}
+                {
+                    "structured_output_sha256": self.structured_output_sha256,
+                    "structured_output_spelling": self.structured_output_spelling,
+                }
                 if self.structured_output_sha256 is not None
                 else {}
             ),
@@ -5890,6 +5903,7 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
         # `read_rows` has refused a split with two schemas, or schema rows beside others.
         contract = structured.one_schema(row.target for row in rows)
         result.structured_output_sha256 = contract.schema_sha256 if contract else None
+        result.structured_output_spelling = structured.COMPACT if contract else None
         schema_note = structured.schema_note(contract.schema) if contract else None
         decision = decide_prompt_mode(
             prompts,
@@ -6755,6 +6769,7 @@ def _train(
         declarations=declarations,
         trained_decision=result.trained_decision,
         structured_output_sha256=result.structured_output_sha256,
+        structured_output_spelling=result.structured_output_spelling,
         lora_container=lora_container,
         device_probe=probe.as_dict(),
         host=result.host,

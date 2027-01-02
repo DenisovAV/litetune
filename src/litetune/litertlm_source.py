@@ -35,6 +35,9 @@ from litetune.storage import hash_file
 logger = logging.getLogger(__name__)
 
 NAME = "source.json"
+# The `source` block's key for how the checkpoint's structured-output completions were spelled
+# (`models.trained_spelling`), null where it records none; absent up to 0.13.3.
+SPELLING = "structured_output_spelling"
 SCHEMA = "litetune.litertlm.source/1"
 ABSENT = "{name} has no " + NAME + " beside it"
 

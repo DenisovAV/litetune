@@ -1329,6 +1329,7 @@ def test_each_artifact_records_what_it_was_converted_from(toolchain, request_for
             "checkpoint_sha256": None,
             "problem": None,
             "base_model": None,
+            "structured_output_spelling": None,
         }
         check = litertlm_source.twin_check(
             export.artifact, export.sha256, "google/functiongemma-270m-it"
@@ -1360,6 +1361,41 @@ def test_a_local_checkpoint_is_recorded_by_the_digest_of_its_files(toolchain, tm
     assert record["source"]["checkpoint_sha256"] == litertlm_source.checkpoint_sha256(
         str(checkpoint)
     )
+
+
+@pytest.mark.parametrize(
+    "trained, recorded",
+    [
+        (
+            {"structured_output_sha256": "sha256:a", "structured_output_spelling": "compact"},
+            "compact",
+        ),
+        # 0.13.3 and earlier recorded the schema's digest alone, and wrote one spelling.
+        ({"structured_output_sha256": "sha256:a"}, "spaced"),
+        ({}, None),
+    ],
+)
+def test_a_structured_checkpoint_s_spelling_is_recorded_beside_the_file(
+    toolchain, tmp_path, trained, recorded
+):
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "litetune.json").write_text(
+        json.dumps({"prompt_mode": "runtime_rendered", **trained}), encoding="utf-8"
+    )
+    request = ExportRequest(
+        model=str(checkpoint),
+        base_model="google/functiongemma-270m-it",
+        output_dir=tmp_path / "out",
+        recipes=("weight_only_wi8_afp32",),
+    )
+
+    (export,) = run_export(request).succeeded
+
+    assert export.artifact is not None
+    record = json.loads((export.artifact.parent / "source.json").read_text(encoding="utf-8"))
+    assert record["source"]["structured_output_spelling"] == recorded
 
 
 @pytest.mark.parametrize("inside", ["litertlm", "."])

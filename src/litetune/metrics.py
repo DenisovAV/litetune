@@ -1550,6 +1550,17 @@ class Difference:
         return shown
 
 
+def exact_mcnemar_p(lost: int, gained: int) -> float:
+    """The two-sided exact McNemar p-value for `lost` pairs one way and `gained` the other.
+
+    Binomial(lost + gained, 1/2). `Difference.resolved` uses the normal width, which calls
+    4 against 0 resolved where this gives 0.125; the first below 0.05 is 6 against 0.
+    """
+    n = lost + gained
+    tail = sum(math.comb(n, k) for k in range(min(lost, gained) + 1))
+    return min(1.0, 2 * tail / 2**n)
+
+
 def _difference_detail(value: float, half: float, n: int) -> str:
     if abs(value) > half:
         return f"difference {value:+.4f} exceeds the interval ±{half:.4f} at n={n}"
@@ -1677,7 +1688,7 @@ def resolved_cost_limitation(
     `cost` is reference minus candidate, so positive is the candidate scoring worse. Only a
     cost whose 95 % interval excludes zero on that side earns one: an unresolved difference
     or a resolved improvement does not. Informational: it changes no status, the
-    --max-conversion-cost gate stays the only one.
+    --max-conversion-cost gate stays the only one on this cost.
     """
     if not cost.resolved or cost.value <= 0:
         return None
