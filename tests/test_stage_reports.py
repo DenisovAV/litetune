@@ -1506,12 +1506,13 @@ def test_an_unheld_prepare_s_record_is_created_only_where_there_is_none(
 
 
 def test_a_resume_refused_for_a_read_only_cache_goes_on_with_a_writable_one(tmp_path, monkeypatch):
-    _unlockable("cache-read-only", tmp_path, monkeypatch)
+    # A run that held its folder, stopped; its resume meets a cache it cannot lock in.
     out = tmp_path / "t"
     first, why = owned.claim(out, ["tune.json"])
     assert first is not None, why
     owned.write_marker(out, first)
     owned.release_all()
+    _unlockable("cache-read-only", tmp_path, monkeypatch)
     refused, why = owned.claim(out, ["tune.json"], resume=True)
     assert refused is None and why is not None and "LITETUNE_CACHE_DIR" in why
     monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
@@ -1896,6 +1897,7 @@ def test_two_prepares_into_one_empty_folder_keep_the_first_record(tmp_path, monk
         "max_new_tokens=448; the clip /data/a.wav is longer",
         "tokens=448. The file /out/x.onnx was kept",
         "num_tokens: 12/30 kept; dropped rows are listed in rows.json",
+        "num_tokens: 12/30. Next batch failed",
         "Token is required (`token=True`), but no token found. You need to be logged in",
         "max_tokens=448.",
         "eos_token: 2: the template ends there",
@@ -1920,3 +1922,68 @@ def test_a_token_count_before_punctuation_keeps_its_line(line):
 def test_a_count_run_into_a_value_is_still_masked(line):
     said = envs._masked_values(line)
     assert "S3cret" not in said, said
+
+
+def test_a_locked_prepare_refuses_a_folder_an_unlocked_one_is_still_writing(tmp_path, monkeypatch):
+    # A, without the lock, installed train.jsonl and goes on; B, with the lock, comes for the
+    # same folder with another split; A then writes heldout.jsonl. B is refused, A's files stay.
+    out = tmp_path / "p"
+    blocker = tmp_path / "cache-file"
+    blocker.write_text("", encoding="utf-8")
+    writable = tmp_path / "cache"
+    names = ("train.jsonl", "heldout.jsonl")
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(blocker / "cache"))
+    a = owned.OwnedFolder.claim(out, "litetune-prepare.json", files=names)
+    (a.stage() / "train.jsonl").write_text("a train", encoding="utf-8")
+    a.install(["train.jsonl"])
+    owned.release_all()  # A runs on in its own process
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(writable))
+    with pytest.raises(owned.UnheldRecord, match="could not lock it.*Pass a new --output-dir"):
+        owned.OwnedFolder.claim(out, "litetune-prepare.json", files=names)
+    (a.stage() / "heldout.jsonl").write_text("a heldout", encoding="utf-8")
+    a.install(["heldout.jsonl"])
+    assert (out / "train.jsonl").read_text(encoding="utf-8") == "a train"
+    assert (out / "heldout.jsonl").read_text(encoding="utf-8") == "a heldout"
+    a.release()  # A ended: its record is accepted as any finished one
+    assert "unheld" not in json.loads((out / "litetune-prepare.json").read_text("utf-8"))
+    owned.OwnedFolder.claim(out, "litetune-prepare.json", files=names).release()
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["new", "resume"])
+def test_a_locked_tune_refuses_a_folder_an_unlocked_one_has_not_ended(
+    tmp_path, monkeypatch, resume
+):
+    out, done = tmp_path / "t", tmp_path / "done"
+    blocker = tmp_path / "cache-file"
+    blocker.write_text("", encoding="utf-8")
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(blocker / "cache"))
+    first, why = owned.claim(out, ["tune.json"])
+    assert first is not None, why
+    owned.write_marker(out, first)
+    ended, why = owned.claim(done, ["tune.json"])
+    assert ended is not None, why
+    owned.write_marker(done, ended)
+    owned.release(done)
+    owned.release_all()  # the first run goes on in its own process
+    before = (out / owned.MARKER).read_bytes()
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    second, why = owned.claim(out, ["tune.json"], resume=resume)
+    assert second is None and why is not None and "Pass a new --output-dir" in why, why
+    assert (out / owned.MARKER).read_bytes() == before
+    again, why = owned.claim(done, ["tune.json"], resume=True)
+    assert again == ended, why
+
+
+def test_a_refused_claim_leaves_the_mark_of_the_run_still_going(tmp_path, monkeypatch):
+    # In the unlocked run's own process, a second claim of its folder is refused; giving that
+    # claim back must not take the mark out while the run goes on.
+    out = tmp_path / "t"
+    blocker = tmp_path / "cache-file"
+    blocker.write_text("", encoding="utf-8")
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(blocker / "cache"))
+    first, why = owned.claim(out, ["tune.json"])
+    assert first is not None, why
+    owned.write_marker(out, first)
+    again, why = owned.claim(out, ["tune.json"])
+    assert again is None, why
+    assert json.loads((out / owned.MARKER).read_text(encoding="utf-8"))["unheld"] is True

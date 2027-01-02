@@ -175,7 +175,7 @@ _VALUE_AFTER_NAME = re.compile(
     # `token=448.S3cret` and `token=12:S3cret` are values, not counts. A quoted one ends at its
     # own closing quote (`pad_token='0'`), so `token="2 words"` is a value too.
     r"""(?:(?P<literal>(?P<quote>["'`])?(?:-?\d+(?:\.\d+)?|true|false|null|None|True|False))"""
-    r"""(?(quote)(?=(?P=quote))|(?=[,;}\])\s`'"]|[.:](?:\s|$)|/\d+(?:\.\d+)?(?:[,;}\])\s`'"]|$)|$))|(?=\S))"""
+    r"""(?(quote)(?=(?P=quote))|(?=[,;}\])\s`'"]|[.:](?:\s|$)|/\d+(?:\.\d+)?(?:[,;}\])\s`'"]|[.:](?:\s|$)|$)|$))|(?=\S))"""
 )
 # An authorization header's value is its scheme and everything after it (`token X`, `Digest
 # username="u", response="X"`): the rest of the line.
