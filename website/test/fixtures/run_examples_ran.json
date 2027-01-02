@@ -1,0 +1,639 @@
+[
+ {
+  "slug": "functiongemma-270m",
+  "format": "litertLm",
+  "language": "python",
+  "install": "pip install litert-lm==0.21.0",
+  "code": "import litert_lm\n\nclass SetAlarm(litert_lm.Tool):\n    def get_tool_description(self):\n        return {\"type\": \"function\", \"function\": {\n          \"name\": \"set_alarm\",\n          \"description\": \"Sets an alarm.\",\n          \"parameters\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"time\": {\"type\": \"string\", \"description\": \"The alarm time, for example \\\"07:30\\\".\"},\n              \"label\": {\"type\": \"string\", \"description\": \"An optional name for the alarm.\"}\n            },\n            \"required\": [\"time\"]\n          }\n        }}\n\n    def execute(self, param):\n        return {\"status\": \"set\"}\n\nwith litert_lm.Engine(\"/path/to/functiongemma-270m-it-litert-lm/int8/model.litertlm\") as engine:\n    with engine.create_conversation(\n            tools=[SetAlarm()], automatic_tool_calling=False) as conversation:\n        reply = conversation.send_message(\"Wake me up at 7:30 tomorrow\")\n        for call in reply.tool_calls:\n            print(call.name, call.arguments)"
+ },
+ {
+  "slug": "functiongemma-270m",
+  "format": "litertLm",
+  "language": "dart",
+  "install": "dependencies:\n  litertlm_dart: ^0.21.0",
+  "code": "import 'package:litertlm_dart/litertlm_dart.dart';\n\nFuture<void> main() async {\n  final engine = await Engine.create(EngineConfig(modelPath: '/path/to/functiongemma-270m-it-litert-lm/int8/model.litertlm'));\n  final conversation = await engine.createConversation(ConversationConfig(tools: [\n    Tool(\n      name: 'set_alarm',\n      description: 'Sets an alarm.',\n      parameters: {\n        'type': 'object',\n        'properties': {\n          'time': {'type': 'string', 'description': 'The alarm time, for example \"07:30\".'},\n          'label': {'type': 'string', 'description': 'An optional name for the alarm.'},\n        },\n        'required': ['time'],\n      },\n    ),\n  ]));\n  final reply = await conversation.sendMessage(Message.user('Wake me up at 7:30 tomorrow'));\n  for (final call in reply.toolCalls) {\n    print('${call.name} ${call.arguments}');\n  }\n  await engine.close();\n}"
+ },
+ {
+  "slug": "functiongemma-270m",
+  "format": "litertLm",
+  "language": "swift",
+  "install": "// In Xcode: File > Add Package Dependencies, or in Package.swift:\n.package(url: \"https://github.com/google-ai-edge/LiteRT-LM.git\", exact: \"0.21.0\")",
+  "code": "import LiteRTLM\n\nstruct SetAlarm: OpenApiTool {\n  func getToolDescriptionJsonString() -> String {\n    #\"\"\"\n    {\n      \"name\": \"set_alarm\",\n      \"description\": \"Sets an alarm.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"time\": {\"type\": \"string\", \"description\": \"The alarm time, for example \\\"07:30\\\".\"},\n          \"label\": {\"type\": \"string\", \"description\": \"An optional name for the alarm.\"}\n        },\n        \"required\": [\"time\"]\n      }\n    }\n    \"\"\"#\n  }\n\n  func execute(paramsJsonString: String) async throws -> String { #\"{\"status\": \"set\"}\"# }\n}\n\nlet engine = try Engine(engineConfig: EngineConfig(\n  modelPath: \"/path/to/functiongemma-270m-it-litert-lm/int8/model.litertlm\"))\ntry await engine.initialize()\n\nlet conversation = try await engine.createConversation(\n  with: ConversationConfig(tools: [SetAlarm()], automaticToolCalling: false))\nlet reply = try await conversation.sendMessage(Message(\"Wake me up at 7:30 tomorrow\"))\nfor call in reply.toolCalls {\n  print(call.name, call.arguments)\n}"
+ },
+ {
+  "slug": "functiongemma-270m",
+  "format": "litertLm",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from google()\nimplementation(\"com.google.ai.edge.litertlm:litertlm-android:0.21.0\")  // Android\nimplementation(\"com.google.ai.edge.litertlm:litertlm-jvm:0.21.0\")  // or a desktop JVM",
+  "code": "import com.google.ai.edge.litertlm.*\n\nclass SetAlarm : OpenApiTool {\n  override fun getToolDescriptionJsonString() = \"\"\"\n    {\n      \"name\": \"set_alarm\",\n      \"description\": \"Sets an alarm.\",\n      \"parameters\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"time\": {\"type\": \"string\", \"description\": \"The alarm time, for example \\\"07:30\\\".\"},\n          \"label\": {\"type\": \"string\", \"description\": \"An optional name for the alarm.\"}\n        },\n        \"required\": [\"time\"]\n      }\n    }\n  \"\"\"\n\n  override fun execute(paramsJsonString: String) = \"\"\"{\"status\": \"set\"}\"\"\"\n}\n\nfun main() {\n  val config = EngineConfig(modelPath = \"/path/to/functiongemma-270m-it-litert-lm/int8/model.litertlm\")\n  Engine(config).use { engine ->\n    engine.initialize()\n    val withTools = ConversationConfig(\n      tools = listOf(tool(SetAlarm())),\n      automaticToolCalling = false,\n    )\n    engine.createConversation(withTools).use { conversation ->\n      val reply = conversation.sendMessage(\"Wake me up at 7:30 tomorrow\")\n      for (call in reply.toolCalls) println(\"${call.name} ${call.arguments}\")\n    }\n  }\n}"
+ },
+ {
+  "slug": "functiongemma-270m",
+  "format": "litertLm",
+  "language": "typescript",
+  "install": "npm install @litert-lm/core@0.21.0\n# model.litertlm goes in the folder your site serves",
+  "code": "import { Engine } from '@litert-lm/core';\n\nconst engine = await Engine.create({ model: '/model.litertlm' });\nconst conversation = await engine.createConversation({\n  tools: [{\n    name: 'set_alarm',\n    description: 'Sets an alarm.',\n    parameters: {\n      type: 'object',\n      properties: {\n        time: {type: 'string', description: 'The alarm time, for example \"07:30\".'},\n        label: {type: 'string', description: 'An optional name for the alarm.'},\n      },\n      required: ['time'],\n    },\n  }],\n  automaticToolCalling: false,\n});\nconst reply = await conversation.sendMessage('Wake me up at 7:30 tomorrow');\nconsole.log(reply.tool_calls);\nawait engine.close();"
+ },
+ {
+  "slug": "functiongemma-270m",
+  "format": "litertLm",
+  "language": "cpp",
+  "install": "# macOS; the zip has Linux, Windows and Android too, each in lib/\ncurl -LO https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/litert_lm_c_api-1.2.0.zip\nunzip litert_lm_c_api-1.2.0.zip -d litert-lm\n# The macOS library names itself liblitert-lm.so.\nln -s liblitert-lm.dylib litert-lm/lib/macos_arm64/liblitert-lm.so\nclang++ -std=c++17 main.cpp -o main -I litert-lm/include \\\n    -L litert-lm/lib/macos_arm64 -llitert-lm -Wl,-rpath,litert-lm/lib/macos_arm64\n./main",
+  "code": "#include <cstdlib>\n#include <iostream>\n\n#include \"conversation.h\"\n#include \"engine.h\"\n\nvoid check(LiteRtLmStatusCode status) {\n  if (status == kLiteRtLmStatusOk) return;\n  std::cerr << litert_lm_get_last_error_message() << std::endl;\n  std::exit(1);\n}\n\nint main() {\n  LiteRtLmEngineSettings* settings;\n  check(litert_lm_engine_settings_create(\n      \"/path/to/functiongemma-270m-it-litert-lm/int8/model.litertlm\", nullptr, nullptr, nullptr, &settings));\n  LiteRtLmEngine* engine;\n  check(litert_lm_engine_create(settings, &engine));\n  LiteRtLmConversationConfig* config;\n  check(litert_lm_conversation_config_create(&config));\n  check(litert_lm_conversation_config_set_tools(config, R\"([{\"type\": \"function\", \"function\": {\n    \"name\": \"set_alarm\",\n    \"description\": \"Sets an alarm.\",\n    \"parameters\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"time\": {\"type\": \"string\", \"description\": \"The alarm time, for example \\\"07:30\\\".\"},\n        \"label\": {\"type\": \"string\", \"description\": \"An optional name for the alarm.\"}\n      },\n      \"required\": [\"time\"]\n    }\n  }}])\"));\n  LiteRtLmConversation* conversation;\n  check(litert_lm_conversation_create(engine, config, &conversation));\n\n  LiteRtLmJsonResponse* reply;\n  check(litert_lm_conversation_send_message(\n      conversation, R\"({\"role\": \"user\", \"content\": \"Wake me up at 7:30 tomorrow\"})\", nullptr, nullptr, &reply));\n  const char* json;\n  check(litert_lm_json_response_get_string(reply, &json));\n  std::cout << json << std::endl;\n\n  litert_lm_json_response_delete(reply);\n  litert_lm_conversation_delete(conversation);\n  litert_lm_conversation_config_delete(config);\n  litert_lm_engine_delete(engine);\n  litert_lm_engine_settings_delete(settings);\n}"
+ },
+ {
+  "slug": "functiongemma-270m",
+  "format": "onnx",
+  "language": "python",
+  "install": "pip install onnxruntime-genai==0.20.0",
+  "code": "import onnxruntime_genai as og\n\nmodel = og.Model(\"/path/to/model-folder\")\ntokenizer = og.Tokenizer(model)\nmessages = '[{\"role\": \"user\", \"content\": \"Wake me up at 7:30 tomorrow\"}]'\ntools = r'''[{\"type\": \"function\", \"function\": {\"name\": \"set_alarm\", \"description\": \"Sets an alarm.\",\n  \"parameters\": {\"type\": \"object\", \"required\": [\"time\"], \"properties\": {\n    \"time\": {\"type\": \"string\", \"description\": \"The alarm time, for example \\\"07:30\\\".\"},\n    \"label\": {\"type\": \"string\", \"description\": \"An optional name for the alarm.\"}}}}}]'''\nprompt = tokenizer.apply_chat_template(messages, tools=tools, add_generation_prompt=True)\n\nparams = og.GeneratorParams(model)\nparams.set_search_options(max_length=1024)\ngenerator = og.Generator(model, params)\ngenerator.append_tokens(tokenizer.encode(prompt))\n\nstream = tokenizer.create_stream()\nwhile not generator.is_done():\n    generator.generate_next_token()\n    print(stream.decode(generator.get_next_tokens()[0]), end=\"\", flush=True)\nprint()"
+ },
+ {
+  "slug": "functiongemma-270m",
+  "format": "onnx",
+  "language": "swift",
+  "install": "# On a Mac with Apple silicon, the program below as main.swift\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nswiftc main.swift -import-objc-header $G/include/ort_genai_c.h \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Xlinker -rpath -Xlinker $G/lib -Xlinker -rpath -Xlinker $O/lib\n./main",
+  "code": "import Foundation\n\nstruct GenAIError: Error { let message: String }\n\nfunc check(_ result: OpaquePointer?) throws {\n  guard let result else { return }\n  defer { OgaDestroyResult(result) }\n  throw GenAIError(message: String(cString: OgaResultGetError(result)))\n}\n\nfunc make<T>(_ create: (inout T?) -> OpaquePointer?) throws -> T {\n  var value: T?\n  try check(create(&value))\n  return value!\n}\n\nfunc run() throws {\n  let model = try make { OgaCreateModel(\"/path/to/model-folder\", &$0) }\n  defer { OgaDestroyModel(model) }\n  let tokenizer = try make { OgaCreateTokenizer(model, &$0) }\n  defer { OgaDestroyTokenizer(tokenizer) }\n  let messages = #\"[{\"role\": \"user\", \"content\": \"Wake me up at 7:30 tomorrow\"}]\"#\n  let tools = #\"\"\"\n  [{\"type\": \"function\", \"function\": {\"name\": \"set_alarm\", \"description\": \"Sets an alarm.\",\n    \"parameters\": {\"type\": \"object\", \"required\": [\"time\"], \"properties\": {\n      \"time\": {\"type\": \"string\", \"description\": \"The alarm time, for example \\\"07:30\\\".\"},\n      \"label\": {\"type\": \"string\", \"description\": \"An optional name for the alarm.\"}}}}}]\n  \"\"\"#\n  let prompt = try make {\n    OgaTokenizerApplyChatTemplate(tokenizer, nil, messages, tools, true, &$0)\n  }\n  defer { OgaDestroyString(prompt) }\n\n  let params = try make { OgaCreateGeneratorParams(model, &$0) }\n  defer { OgaDestroyGeneratorParams(params) }\n  try check(OgaGeneratorParamsSetSearchNumber(params, \"max_length\", 1024))\n  let generator = try make { OgaCreateGenerator(model, params, &$0) }\n  defer { OgaDestroyGenerator(generator) }\n  let tokens = try make { OgaCreateSequences(&$0) }\n  defer { OgaDestroySequences(tokens) }\n  try check(OgaTokenizerEncode(tokenizer, prompt, tokens))\n  try check(OgaGenerator_AppendTokenSequences(generator, tokens))\n\n  let stream = try make { OgaCreateTokenizerStream(tokenizer, &$0) }\n  defer { OgaDestroyTokenizerStream(stream) }\n  while !OgaGenerator_IsDone(generator) {\n    try check(OgaGenerator_GenerateNextToken(generator))\n    var next: UnsafePointer<Int32>?\n    var count = 0\n    try check(OgaGenerator_GetNextTokens(generator, &next, &count))\n    print(String(cString: try make { OgaTokenizerStreamDecode(stream, next![0], &$0) }), terminator: \"\")\n  }\n  print()\n}\n\ntry run()\nOgaShutdown()"
+ },
+ {
+  "slug": "functiongemma-270m",
+  "format": "onnx",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, with the jar from\n// github.com/microsoft/onnxruntime-genai/releases/tag/v0.20.0 in libs/\nimplementation(files(\"libs/onnxruntime-genai-0.20.0.jar\"))\nimplementation(\"com.microsoft.onnxruntime:onnxruntime:1.32.0\")",
+  "code": "import ai.onnxruntime.genai.*\n\nfun main() {\n  Model(\"/path/to/model-folder\").use { model ->\n    Tokenizer(model).use { tokenizer ->\n      // The function and the question, as the model's chat template writes them.\n      val prompt = \"\"\"<bos><start_of_turn>developer\n<start_function_declaration>declaration:set_alarm{description:<escape>Sets an alarm.<escape>,parameters:{properties:{label:{description:<escape>An optional name for the alarm.<escape>,type:<escape>STRING<escape>},time:{description:<escape>The alarm time, for example \"07:30\".<escape>,type:<escape>STRING<escape>}},required:[<escape>time<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration><end_of_turn>\n<start_of_turn>user\nWake me up at 7:30 tomorrow<end_of_turn>\n<start_of_turn>model\n\"\"\"\n      GeneratorParams(model).use { params ->\n        params.setSearchOption(\"max_length\", 1024.0)\n        Generator(model, params).use { generator ->\n          tokenizer.encode(prompt).use { generator.appendTokenSequences(it) }\n          tokenizer.createStream().use { stream ->\n            var count = generator.tokenCount()\n            while (!generator.isDone) {\n              generator.generateNextToken()\n              // The end token is not added to the sequence.\n              if (generator.tokenCount() > count) {\n                print(stream.decode(generator.getLastTokenInSequence(0)))\n              }\n              count = generator.tokenCount()\n            }\n          }\n          println()\n        }\n      }\n    }\n  }\n}"
+ },
+ {
+  "slug": "functiongemma-270m",
+  "format": "onnx",
+  "language": "cpp",
+  "install": "# On a Mac with Apple silicon, the program below as main.cpp\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nclang++ -std=c++20 main.cpp -o main -I $G/include \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Wl,-rpath,$G/lib -Wl,-rpath,$O/lib\n./main",
+  "code": "#include <iostream>\n\n#include \"ort_genai.h\"\n\nint main() {\n  auto model = OgaModel::Create(\"/path/to/model-folder\");\n  auto tokenizer = OgaTokenizer::Create(*model);\n  const char* messages = R\"([{\"role\": \"user\", \"content\": \"Wake me up at 7:30 tomorrow\"}])\";\n  const char* tools = R\"([{\"type\": \"function\", \"function\": {\"name\": \"set_alarm\", \"description\": \"Sets an alarm.\",\n  \"parameters\": {\"type\": \"object\", \"required\": [\"time\"], \"properties\": {\n    \"time\": {\"type\": \"string\", \"description\": \"The alarm time, for example \\\"07:30\\\".\"},\n    \"label\": {\"type\": \"string\", \"description\": \"An optional name for the alarm.\"}}}}}])\";\n  auto prompt = tokenizer->ApplyChatTemplate(nullptr, messages, tools, true);\n\n  auto params = OgaGeneratorParams::Create(*model);\n  params->SetSearchOption(\"max_length\", 1024);\n  auto generator = OgaGenerator::Create(*model, *params);\n  auto tokens = OgaSequences::Create();\n  tokenizer->Encode(prompt, *tokens);\n  generator->AppendTokenSequences(*tokens);\n\n  auto stream = OgaTokenizerStream::Create(*tokenizer);\n  while (!generator->IsDone()) {\n    generator->GenerateNextToken();\n    std::cout << stream->Decode(generator->GetNextTokens()[0]) << std::flush;\n  }\n  std::cout << std::endl;\n}"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "litertLm",
+  "language": "python",
+  "install": "pip install litert-lm==0.21.0",
+  "code": "import litert_lm\n\nwith litert_lm.Engine(\"/path/to/gemma-3-270m-it-litert-lm/fp16/model.litertlm\") as engine:\n    with engine.create_conversation() as conversation:\n        reply = conversation.send_message(\"Write one sentence about the sea.\")\n        print(reply)"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "litertLm",
+  "language": "dart",
+  "install": "dependencies:\n  litertlm_dart: ^0.21.0",
+  "code": "import 'package:litertlm_dart/litertlm_dart.dart';\n\nFuture<void> main() async {\n  final engine = await Engine.create(EngineConfig(modelPath: '/path/to/gemma-3-270m-it-litert-lm/fp16/model.litertlm'));\n  final conversation = await engine.createConversation();\n  final reply = await conversation.sendMessage(Message.user('Write one sentence about the sea.'));\n  print(reply.text);\n  await engine.close();\n}"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "litertLm",
+  "language": "swift",
+  "install": "// In Xcode: File > Add Package Dependencies, or in Package.swift:\n.package(url: \"https://github.com/google-ai-edge/LiteRT-LM.git\", exact: \"0.21.0\")",
+  "code": "import LiteRTLM\n\nlet engine = try Engine(engineConfig: EngineConfig(\n  modelPath: \"/path/to/gemma-3-270m-it-litert-lm/fp16/model.litertlm\"))\ntry await engine.initialize()\n\nlet conversation = try await engine.createConversation()\nlet reply = try await conversation.sendMessage(Message(\"Write one sentence about the sea.\"))\nprint(reply.toString)"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "litertLm",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from google()\nimplementation(\"com.google.ai.edge.litertlm:litertlm-android:0.21.0\")  // Android\nimplementation(\"com.google.ai.edge.litertlm:litertlm-jvm:0.21.0\")  // or a desktop JVM",
+  "code": "import com.google.ai.edge.litertlm.*\n\nfun main() {\n  val config = EngineConfig(modelPath = \"/path/to/gemma-3-270m-it-litert-lm/fp16/model.litertlm\")\n  Engine(config).use { engine ->\n    engine.initialize()\n    engine.createConversation().use { conversation ->\n      println(conversation.sendMessage(\"Write one sentence about the sea.\"))\n    }\n  }\n}"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "litertLm",
+  "language": "typescript",
+  "install": "npm install @litert-lm/core@0.21.0\n# model.litertlm goes in the folder your site serves",
+  "code": "import { Engine } from '@litert-lm/core';\n\nconst engine = await Engine.create({ model: '/model.litertlm' });\nconst conversation = await engine.createConversation();\nconst reply = await conversation.sendMessage('Write one sentence about the sea.');\nconsole.log(reply.content);\nawait engine.close();"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "litertLm",
+  "language": "cpp",
+  "install": "# macOS; the zip has Linux, Windows and Android too, each in lib/\ncurl -LO https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/litert_lm_c_api-1.2.0.zip\nunzip litert_lm_c_api-1.2.0.zip -d litert-lm\n# The macOS library names itself liblitert-lm.so.\nln -s liblitert-lm.dylib litert-lm/lib/macos_arm64/liblitert-lm.so\nclang++ -std=c++17 main.cpp -o main -I litert-lm/include \\\n    -L litert-lm/lib/macos_arm64 -llitert-lm -Wl,-rpath,litert-lm/lib/macos_arm64\n./main",
+  "code": "#include <cstdlib>\n#include <iostream>\n\n#include \"conversation.h\"\n#include \"engine.h\"\n\nvoid check(LiteRtLmStatusCode status) {\n  if (status == kLiteRtLmStatusOk) return;\n  std::cerr << litert_lm_get_last_error_message() << std::endl;\n  std::exit(1);\n}\n\nint main() {\n  LiteRtLmEngineSettings* settings;\n  check(litert_lm_engine_settings_create(\n      \"/path/to/gemma-3-270m-it-litert-lm/fp16/model.litertlm\", nullptr, nullptr, nullptr, &settings));\n  LiteRtLmEngine* engine;\n  check(litert_lm_engine_create(settings, &engine));\n  LiteRtLmConversation* conversation;\n  check(litert_lm_conversation_create(engine, nullptr, &conversation));\n\n  LiteRtLmJsonResponse* reply;\n  check(litert_lm_conversation_send_message(\n      conversation, R\"({\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"})\", nullptr, nullptr, &reply));\n  const char* json;\n  check(litert_lm_json_response_get_string(reply, &json));\n  std::cout << json << std::endl;\n\n  litert_lm_json_response_delete(reply);\n  litert_lm_conversation_delete(conversation);\n  litert_lm_engine_delete(engine);\n  litert_lm_engine_settings_delete(settings);\n}"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "onnx",
+  "language": "python",
+  "install": "pip install onnxruntime-genai==0.20.0",
+  "code": "import onnxruntime_genai as og\n\nmodel = og.Model(\"/path/to/gemma-3-270m-it-onnx-genai/cpu-int8\")\ntokenizer = og.Tokenizer(model)\nmessages = '[{\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"}]'\nprompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True)\n\nparams = og.GeneratorParams(model)\nparams.set_search_options(max_length=1024)\ngenerator = og.Generator(model, params)\ngenerator.append_tokens(tokenizer.encode(prompt))\n\nstream = tokenizer.create_stream()\nwhile not generator.is_done():\n    generator.generate_next_token()\n    print(stream.decode(generator.get_next_tokens()[0]), end=\"\", flush=True)\nprint()"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "onnx",
+  "language": "dart",
+  "install": "dependencies:\n  flutter_edge_ai: ^2.9.6\n  flutter_edge_ai_onnx: ^0.11.2",
+  "code": "import 'package:flutter/widgets.dart';\nimport 'package:flutter_edge_ai/flutter_edge_ai.dart';\nimport 'package:flutter_edge_ai_onnx/flutter_edge_ai_onnx.dart';\n\nFuture<void> main() async {\n  WidgetsFlutterBinding.ensureInitialized();\n  await FlutterEdgeAi.initialize(inferenceEngines: const [OnnxEngine()]);\n  await FlutterEdgeAi.installModel(\n    modelType: ModelType.general,\n    fileType: ModelFileType.onnx,\n  ).fromFile('/path/to/gemma-3-270m-it-onnx-genai/cpu-int8/genai_config.json').install();\n\n  final model = await FlutterEdgeAi.getActiveModel(preferredBackend: PreferredBackend.cpu);\n  final chat = await model.openChat();\n  await chat.addQueryChunk(Message.text(text: 'Write one sentence about the sea.', isUser: true));\n  final reply = await chat.generateChatResponse();\n  if (reply is TextResponse) print(reply.token);\n  await model.close();\n}"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "onnx",
+  "language": "swift",
+  "install": "# On a Mac with Apple silicon, the program below as main.swift\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nswiftc main.swift -import-objc-header $G/include/ort_genai_c.h \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Xlinker -rpath -Xlinker $G/lib -Xlinker -rpath -Xlinker $O/lib\n./main",
+  "code": "import Foundation\n\nstruct GenAIError: Error { let message: String }\n\nfunc check(_ result: OpaquePointer?) throws {\n  guard let result else { return }\n  defer { OgaDestroyResult(result) }\n  throw GenAIError(message: String(cString: OgaResultGetError(result)))\n}\n\nfunc make<T>(_ create: (inout T?) -> OpaquePointer?) throws -> T {\n  var value: T?\n  try check(create(&value))\n  return value!\n}\n\nfunc run() throws {\n  let model = try make { OgaCreateModel(\"/path/to/gemma-3-270m-it-onnx-genai/cpu-int8\", &$0) }\n  defer { OgaDestroyModel(model) }\n  let tokenizer = try make { OgaCreateTokenizer(model, &$0) }\n  defer { OgaDestroyTokenizer(tokenizer) }\n  let messages = #\"[{\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"}]\"#\n  let prompt = try make {\n    OgaTokenizerApplyChatTemplate(tokenizer, nil, messages, nil, true, &$0)\n  }\n  defer { OgaDestroyString(prompt) }\n\n  let params = try make { OgaCreateGeneratorParams(model, &$0) }\n  defer { OgaDestroyGeneratorParams(params) }\n  try check(OgaGeneratorParamsSetSearchNumber(params, \"max_length\", 1024))\n  let generator = try make { OgaCreateGenerator(model, params, &$0) }\n  defer { OgaDestroyGenerator(generator) }\n  let tokens = try make { OgaCreateSequences(&$0) }\n  defer { OgaDestroySequences(tokens) }\n  try check(OgaTokenizerEncode(tokenizer, prompt, tokens))\n  try check(OgaGenerator_AppendTokenSequences(generator, tokens))\n\n  let stream = try make { OgaCreateTokenizerStream(tokenizer, &$0) }\n  defer { OgaDestroyTokenizerStream(stream) }\n  while !OgaGenerator_IsDone(generator) {\n    try check(OgaGenerator_GenerateNextToken(generator))\n    var next: UnsafePointer<Int32>?\n    var count = 0\n    try check(OgaGenerator_GetNextTokens(generator, &next, &count))\n    print(String(cString: try make { OgaTokenizerStreamDecode(stream, next![0], &$0) }), terminator: \"\")\n  }\n  print()\n}\n\ntry run()\nOgaShutdown()"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "onnx",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, with the jar from\n// github.com/microsoft/onnxruntime-genai/releases/tag/v0.20.0 in libs/\nimplementation(files(\"libs/onnxruntime-genai-0.20.0.jar\"))\nimplementation(\"com.microsoft.onnxruntime:onnxruntime:1.32.0\")",
+  "code": "import ai.onnxruntime.genai.*\nimport java.io.File\n\nfun main() {\n  Model(\"/path/to/gemma-3-270m-it-onnx-genai/cpu-int8\").use { model ->\n    Tokenizer(model).use { tokenizer ->\n      val messages = \"\"\"[{\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"}]\"\"\"\n      val template = File(\"/path/to/gemma-3-270m-it-onnx-genai/cpu-int8/chat_template.jinja\").readText()\n      val prompt = tokenizer.applyChatTemplate(template, messages, null, true)\n      GeneratorParams(model).use { params ->\n        params.setSearchOption(\"max_length\", 1024.0)\n        Generator(model, params).use { generator ->\n          tokenizer.encode(prompt).use { generator.appendTokenSequences(it) }\n          tokenizer.createStream().use { stream ->\n            var count = generator.tokenCount()\n            while (!generator.isDone) {\n              generator.generateNextToken()\n              // The end token is not added to the sequence.\n              if (generator.tokenCount() > count) {\n                print(stream.decode(generator.getLastTokenInSequence(0)))\n              }\n              count = generator.tokenCount()\n            }\n          }\n          println()\n        }\n      }\n    }\n  }\n}"
+ },
+ {
+  "slug": "gemma-3-270m",
+  "format": "onnx",
+  "language": "cpp",
+  "install": "# On a Mac with Apple silicon, the program below as main.cpp\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nclang++ -std=c++20 main.cpp -o main -I $G/include \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Wl,-rpath,$G/lib -Wl,-rpath,$O/lib\n./main",
+  "code": "#include <iostream>\n\n#include \"ort_genai.h\"\n\nint main() {\n  auto model = OgaModel::Create(\"/path/to/gemma-3-270m-it-onnx-genai/cpu-int8\");\n  auto tokenizer = OgaTokenizer::Create(*model);\n  const char* messages = R\"([{\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"}])\";\n  auto prompt = tokenizer->ApplyChatTemplate(nullptr, messages, nullptr, true);\n\n  auto params = OgaGeneratorParams::Create(*model);\n  params->SetSearchOption(\"max_length\", 1024);\n  auto generator = OgaGenerator::Create(*model, *params);\n  auto tokens = OgaSequences::Create();\n  tokenizer->Encode(prompt, *tokens);\n  generator->AppendTokenSequences(*tokens);\n\n  auto stream = OgaTokenizerStream::Create(*tokenizer);\n  while (!generator->IsDone()) {\n    generator->GenerateNextToken();\n    std::cout << stream->Decode(generator->GetNextTokens()[0]) << std::flush;\n  }\n  std::cout << std::endl;\n}"
+ },
+ {
+  "slug": "qwen3-0-6b",
+  "format": "litertLm",
+  "language": "python",
+  "install": "pip install litert-lm==0.21.0",
+  "code": "import litert_lm\n\nwith litert_lm.Engine(\"/path/to/qwen3-0.6b-litert-lm/int8/model.litertlm\") as engine:\n    with engine.create_conversation() as conversation:\n        reply = conversation.send_message(\"Write one sentence about the sea.\")\n        print(reply)"
+ },
+ {
+  "slug": "qwen3-0-6b",
+  "format": "litertLm",
+  "language": "dart",
+  "install": "dependencies:\n  litertlm_dart: ^0.21.0",
+  "code": "import 'package:litertlm_dart/litertlm_dart.dart';\n\nFuture<void> main() async {\n  final engine = await Engine.create(EngineConfig(modelPath: '/path/to/qwen3-0.6b-litert-lm/int8/model.litertlm'));\n  final conversation = await engine.createConversation();\n  final reply = await conversation.sendMessage(Message.user('Write one sentence about the sea.'));\n  print(reply.text);\n  await engine.close();\n}"
+ },
+ {
+  "slug": "qwen3-0-6b",
+  "format": "litertLm",
+  "language": "swift",
+  "install": "// In Xcode: File > Add Package Dependencies, or in Package.swift:\n.package(url: \"https://github.com/google-ai-edge/LiteRT-LM.git\", exact: \"0.21.0\")",
+  "code": "import LiteRTLM\n\nlet engine = try Engine(engineConfig: EngineConfig(\n  modelPath: \"/path/to/qwen3-0.6b-litert-lm/int8/model.litertlm\"))\ntry await engine.initialize()\n\nlet conversation = try await engine.createConversation()\nlet reply = try await conversation.sendMessage(Message(\"Write one sentence about the sea.\"))\nprint(reply.toString)"
+ },
+ {
+  "slug": "qwen3-0-6b",
+  "format": "litertLm",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from google()\nimplementation(\"com.google.ai.edge.litertlm:litertlm-android:0.21.0\")  // Android\nimplementation(\"com.google.ai.edge.litertlm:litertlm-jvm:0.21.0\")  // or a desktop JVM",
+  "code": "import com.google.ai.edge.litertlm.*\n\nfun main() {\n  val config = EngineConfig(modelPath = \"/path/to/qwen3-0.6b-litert-lm/int8/model.litertlm\")\n  Engine(config).use { engine ->\n    engine.initialize()\n    engine.createConversation().use { conversation ->\n      println(conversation.sendMessage(\"Write one sentence about the sea.\"))\n    }\n  }\n}"
+ },
+ {
+  "slug": "qwen3-0-6b",
+  "format": "litertLm",
+  "language": "typescript",
+  "install": "npm install @litert-lm/core@0.21.0\n# model.litertlm goes in the folder your site serves",
+  "code": "import { Engine } from '@litert-lm/core';\n\nconst engine = await Engine.create({ model: '/model.litertlm' });\nconst conversation = await engine.createConversation();\nconst reply = await conversation.sendMessage('Write one sentence about the sea.');\nconsole.log(reply.content);\nawait engine.close();"
+ },
+ {
+  "slug": "qwen3-0-6b",
+  "format": "litertLm",
+  "language": "cpp",
+  "install": "# macOS; the zip has Linux, Windows and Android too, each in lib/\ncurl -LO https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/litert_lm_c_api-1.2.0.zip\nunzip litert_lm_c_api-1.2.0.zip -d litert-lm\n# The macOS library names itself liblitert-lm.so.\nln -s liblitert-lm.dylib litert-lm/lib/macos_arm64/liblitert-lm.so\nclang++ -std=c++17 main.cpp -o main -I litert-lm/include \\\n    -L litert-lm/lib/macos_arm64 -llitert-lm -Wl,-rpath,litert-lm/lib/macos_arm64\n./main",
+  "code": "#include <cstdlib>\n#include <iostream>\n\n#include \"conversation.h\"\n#include \"engine.h\"\n\nvoid check(LiteRtLmStatusCode status) {\n  if (status == kLiteRtLmStatusOk) return;\n  std::cerr << litert_lm_get_last_error_message() << std::endl;\n  std::exit(1);\n}\n\nint main() {\n  LiteRtLmEngineSettings* settings;\n  check(litert_lm_engine_settings_create(\n      \"/path/to/qwen3-0.6b-litert-lm/int8/model.litertlm\", nullptr, nullptr, nullptr, &settings));\n  LiteRtLmEngine* engine;\n  check(litert_lm_engine_create(settings, &engine));\n  LiteRtLmConversation* conversation;\n  check(litert_lm_conversation_create(engine, nullptr, &conversation));\n\n  LiteRtLmJsonResponse* reply;\n  check(litert_lm_conversation_send_message(\n      conversation, R\"({\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"})\", nullptr, nullptr, &reply));\n  const char* json;\n  check(litert_lm_json_response_get_string(reply, &json));\n  std::cout << json << std::endl;\n\n  litert_lm_json_response_delete(reply);\n  litert_lm_conversation_delete(conversation);\n  litert_lm_engine_delete(engine);\n  litert_lm_engine_settings_delete(settings);\n}"
+ },
+ {
+  "slug": "qwen2-5-0-5b-instruct",
+  "format": "litertLm",
+  "language": "python",
+  "install": "pip install litert-lm==0.21.0",
+  "code": "import litert_lm\n\nwith litert_lm.Engine(\"/path/to/qwen2.5-0.5b-instruct-litert-lm/int4/model.litertlm\") as engine:\n    with engine.create_conversation() as conversation:\n        reply = conversation.send_message(\"Write one sentence about the sea.\")\n        print(reply)"
+ },
+ {
+  "slug": "qwen2-5-0-5b-instruct",
+  "format": "litertLm",
+  "language": "dart",
+  "install": "dependencies:\n  litertlm_dart: ^0.21.0",
+  "code": "import 'package:litertlm_dart/litertlm_dart.dart';\n\nFuture<void> main() async {\n  final engine = await Engine.create(EngineConfig(modelPath: '/path/to/qwen2.5-0.5b-instruct-litert-lm/int4/model.litertlm'));\n  final conversation = await engine.createConversation();\n  final reply = await conversation.sendMessage(Message.user('Write one sentence about the sea.'));\n  print(reply.text);\n  await engine.close();\n}"
+ },
+ {
+  "slug": "qwen2-5-0-5b-instruct",
+  "format": "litertLm",
+  "language": "swift",
+  "install": "// In Xcode: File > Add Package Dependencies, or in Package.swift:\n.package(url: \"https://github.com/google-ai-edge/LiteRT-LM.git\", exact: \"0.21.0\")",
+  "code": "import LiteRTLM\n\nlet engine = try Engine(engineConfig: EngineConfig(\n  modelPath: \"/path/to/qwen2.5-0.5b-instruct-litert-lm/int4/model.litertlm\"))\ntry await engine.initialize()\n\nlet conversation = try await engine.createConversation()\nlet reply = try await conversation.sendMessage(Message(\"Write one sentence about the sea.\"))\nprint(reply.toString)"
+ },
+ {
+  "slug": "qwen2-5-0-5b-instruct",
+  "format": "litertLm",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from google()\nimplementation(\"com.google.ai.edge.litertlm:litertlm-android:0.21.0\")  // Android\nimplementation(\"com.google.ai.edge.litertlm:litertlm-jvm:0.21.0\")  // or a desktop JVM",
+  "code": "import com.google.ai.edge.litertlm.*\n\nfun main() {\n  val config = EngineConfig(modelPath = \"/path/to/qwen2.5-0.5b-instruct-litert-lm/int4/model.litertlm\")\n  Engine(config).use { engine ->\n    engine.initialize()\n    engine.createConversation().use { conversation ->\n      println(conversation.sendMessage(\"Write one sentence about the sea.\"))\n    }\n  }\n}"
+ },
+ {
+  "slug": "qwen2-5-0-5b-instruct",
+  "format": "litertLm",
+  "language": "typescript",
+  "install": "npm install @litert-lm/core@0.21.0\n# model.litertlm goes in the folder your site serves",
+  "code": "import { Engine } from '@litert-lm/core';\n\nconst engine = await Engine.create({ model: '/model.litertlm' });\nconst conversation = await engine.createConversation();\nconst reply = await conversation.sendMessage('Write one sentence about the sea.');\nconsole.log(reply.content);\nawait engine.close();"
+ },
+ {
+  "slug": "qwen2-5-0-5b-instruct",
+  "format": "litertLm",
+  "language": "cpp",
+  "install": "# macOS; the zip has Linux, Windows and Android too, each in lib/\ncurl -LO https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/litert_lm_c_api-1.2.0.zip\nunzip litert_lm_c_api-1.2.0.zip -d litert-lm\n# The macOS library names itself liblitert-lm.so.\nln -s liblitert-lm.dylib litert-lm/lib/macos_arm64/liblitert-lm.so\nclang++ -std=c++17 main.cpp -o main -I litert-lm/include \\\n    -L litert-lm/lib/macos_arm64 -llitert-lm -Wl,-rpath,litert-lm/lib/macos_arm64\n./main",
+  "code": "#include <cstdlib>\n#include <iostream>\n\n#include \"conversation.h\"\n#include \"engine.h\"\n\nvoid check(LiteRtLmStatusCode status) {\n  if (status == kLiteRtLmStatusOk) return;\n  std::cerr << litert_lm_get_last_error_message() << std::endl;\n  std::exit(1);\n}\n\nint main() {\n  LiteRtLmEngineSettings* settings;\n  check(litert_lm_engine_settings_create(\n      \"/path/to/qwen2.5-0.5b-instruct-litert-lm/int4/model.litertlm\", nullptr, nullptr, nullptr, &settings));\n  LiteRtLmEngine* engine;\n  check(litert_lm_engine_create(settings, &engine));\n  LiteRtLmConversation* conversation;\n  check(litert_lm_conversation_create(engine, nullptr, &conversation));\n\n  LiteRtLmJsonResponse* reply;\n  check(litert_lm_conversation_send_message(\n      conversation, R\"({\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"})\", nullptr, nullptr, &reply));\n  const char* json;\n  check(litert_lm_json_response_get_string(reply, &json));\n  std::cout << json << std::endl;\n\n  litert_lm_json_response_delete(reply);\n  litert_lm_conversation_delete(conversation);\n  litert_lm_engine_delete(engine);\n  litert_lm_engine_settings_delete(settings);\n}"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "litertLm",
+  "language": "python",
+  "install": "pip install litert-lm==0.21.0",
+  "code": "import litert_lm\n\nwith litert_lm.Engine(\"/path/to/lfm2.5-350m-litert-lm/int4/model.litertlm\") as engine:\n    with engine.create_conversation() as conversation:\n        reply = conversation.send_message(\"Write one sentence about the sea.\")\n        print(reply)"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "litertLm",
+  "language": "dart",
+  "install": "dependencies:\n  litertlm_dart: ^0.21.0",
+  "code": "import 'package:litertlm_dart/litertlm_dart.dart';\n\nFuture<void> main() async {\n  final engine = await Engine.create(EngineConfig(modelPath: '/path/to/lfm2.5-350m-litert-lm/int4/model.litertlm'));\n  final conversation = await engine.createConversation();\n  final reply = await conversation.sendMessage(Message.user('Write one sentence about the sea.'));\n  print(reply.text);\n  await engine.close();\n}"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "litertLm",
+  "language": "swift",
+  "install": "// In Xcode: File > Add Package Dependencies, or in Package.swift:\n.package(url: \"https://github.com/google-ai-edge/LiteRT-LM.git\", exact: \"0.21.0\")",
+  "code": "import LiteRTLM\n\nlet engine = try Engine(engineConfig: EngineConfig(\n  modelPath: \"/path/to/lfm2.5-350m-litert-lm/int4/model.litertlm\"))\ntry await engine.initialize()\n\nlet conversation = try await engine.createConversation()\nlet reply = try await conversation.sendMessage(Message(\"Write one sentence about the sea.\"))\nprint(reply.toString)"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "litertLm",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from google()\nimplementation(\"com.google.ai.edge.litertlm:litertlm-android:0.21.0\")  // Android\nimplementation(\"com.google.ai.edge.litertlm:litertlm-jvm:0.21.0\")  // or a desktop JVM",
+  "code": "import com.google.ai.edge.litertlm.*\n\nfun main() {\n  val config = EngineConfig(modelPath = \"/path/to/lfm2.5-350m-litert-lm/int4/model.litertlm\")\n  Engine(config).use { engine ->\n    engine.initialize()\n    engine.createConversation().use { conversation ->\n      println(conversation.sendMessage(\"Write one sentence about the sea.\"))\n    }\n  }\n}"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "litertLm",
+  "language": "typescript",
+  "install": "npm install @litert-lm/core@0.21.0\n# model.litertlm goes in the folder your site serves",
+  "code": "import { Engine } from '@litert-lm/core';\n\nconst engine = await Engine.create({ model: '/model.litertlm' });\nconst conversation = await engine.createConversation();\nconst reply = await conversation.sendMessage('Write one sentence about the sea.');\nconsole.log(reply.content);\nawait engine.close();"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "litertLm",
+  "language": "cpp",
+  "install": "# macOS; the zip has Linux, Windows and Android too, each in lib/\ncurl -LO https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/litert_lm_c_api-1.2.0.zip\nunzip litert_lm_c_api-1.2.0.zip -d litert-lm\n# The macOS library names itself liblitert-lm.so.\nln -s liblitert-lm.dylib litert-lm/lib/macos_arm64/liblitert-lm.so\nclang++ -std=c++17 main.cpp -o main -I litert-lm/include \\\n    -L litert-lm/lib/macos_arm64 -llitert-lm -Wl,-rpath,litert-lm/lib/macos_arm64\n./main",
+  "code": "#include <cstdlib>\n#include <iostream>\n\n#include \"conversation.h\"\n#include \"engine.h\"\n\nvoid check(LiteRtLmStatusCode status) {\n  if (status == kLiteRtLmStatusOk) return;\n  std::cerr << litert_lm_get_last_error_message() << std::endl;\n  std::exit(1);\n}\n\nint main() {\n  LiteRtLmEngineSettings* settings;\n  check(litert_lm_engine_settings_create(\n      \"/path/to/lfm2.5-350m-litert-lm/int4/model.litertlm\", nullptr, nullptr, nullptr, &settings));\n  LiteRtLmEngine* engine;\n  check(litert_lm_engine_create(settings, &engine));\n  LiteRtLmConversation* conversation;\n  check(litert_lm_conversation_create(engine, nullptr, &conversation));\n\n  LiteRtLmJsonResponse* reply;\n  check(litert_lm_conversation_send_message(\n      conversation, R\"({\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"})\", nullptr, nullptr, &reply));\n  const char* json;\n  check(litert_lm_json_response_get_string(reply, &json));\n  std::cout << json << std::endl;\n\n  litert_lm_json_response_delete(reply);\n  litert_lm_conversation_delete(conversation);\n  litert_lm_engine_delete(engine);\n  litert_lm_engine_settings_delete(settings);\n}"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "onnx",
+  "language": "python",
+  "install": "pip install onnxruntime-genai==0.20.0",
+  "code": "import onnxruntime_genai as og\n\nmodel = og.Model(\"/path/to/lfm2.5-350m-onnx-genai/cpu-int4\")\ntokenizer = og.Tokenizer(model)\nmessages = '[{\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"}]'\nprompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True)\n\nparams = og.GeneratorParams(model)\nparams.set_search_options(max_length=1024)\ngenerator = og.Generator(model, params)\ngenerator.append_tokens(tokenizer.encode(prompt))\n\nstream = tokenizer.create_stream()\nwhile not generator.is_done():\n    generator.generate_next_token()\n    print(stream.decode(generator.get_next_tokens()[0]), end=\"\", flush=True)\nprint()"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "onnx",
+  "language": "dart",
+  "install": "dependencies:\n  flutter_edge_ai: ^2.9.6\n  flutter_edge_ai_onnx: ^0.11.2",
+  "code": "import 'package:flutter/widgets.dart';\nimport 'package:flutter_edge_ai/flutter_edge_ai.dart';\nimport 'package:flutter_edge_ai_onnx/flutter_edge_ai_onnx.dart';\n\nFuture<void> main() async {\n  WidgetsFlutterBinding.ensureInitialized();\n  await FlutterEdgeAi.initialize(inferenceEngines: const [OnnxEngine()]);\n  await FlutterEdgeAi.installModel(\n    modelType: ModelType.general,\n    fileType: ModelFileType.onnx,\n  ).fromFile('/path/to/lfm2.5-350m-onnx-genai/cpu-int4/genai_config.json').install();\n\n  final model = await FlutterEdgeAi.getActiveModel(preferredBackend: PreferredBackend.cpu);\n  final chat = await model.openChat();\n  await chat.addQueryChunk(Message.text(text: 'Write one sentence about the sea.', isUser: true));\n  final reply = await chat.generateChatResponse();\n  if (reply is TextResponse) print(reply.token);\n  await model.close();\n}"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "onnx",
+  "language": "swift",
+  "install": "# On a Mac with Apple silicon, the program below as main.swift\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nswiftc main.swift -import-objc-header $G/include/ort_genai_c.h \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Xlinker -rpath -Xlinker $G/lib -Xlinker -rpath -Xlinker $O/lib\n./main",
+  "code": "import Foundation\n\nstruct GenAIError: Error { let message: String }\n\nfunc check(_ result: OpaquePointer?) throws {\n  guard let result else { return }\n  defer { OgaDestroyResult(result) }\n  throw GenAIError(message: String(cString: OgaResultGetError(result)))\n}\n\nfunc make<T>(_ create: (inout T?) -> OpaquePointer?) throws -> T {\n  var value: T?\n  try check(create(&value))\n  return value!\n}\n\nfunc run() throws {\n  let model = try make { OgaCreateModel(\"/path/to/lfm2.5-350m-onnx-genai/cpu-int4\", &$0) }\n  defer { OgaDestroyModel(model) }\n  let tokenizer = try make { OgaCreateTokenizer(model, &$0) }\n  defer { OgaDestroyTokenizer(tokenizer) }\n  let messages = #\"[{\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"}]\"#\n  let prompt = try make {\n    OgaTokenizerApplyChatTemplate(tokenizer, nil, messages, nil, true, &$0)\n  }\n  defer { OgaDestroyString(prompt) }\n\n  let params = try make { OgaCreateGeneratorParams(model, &$0) }\n  defer { OgaDestroyGeneratorParams(params) }\n  try check(OgaGeneratorParamsSetSearchNumber(params, \"max_length\", 1024))\n  let generator = try make { OgaCreateGenerator(model, params, &$0) }\n  defer { OgaDestroyGenerator(generator) }\n  let tokens = try make { OgaCreateSequences(&$0) }\n  defer { OgaDestroySequences(tokens) }\n  try check(OgaTokenizerEncode(tokenizer, prompt, tokens))\n  try check(OgaGenerator_AppendTokenSequences(generator, tokens))\n\n  let stream = try make { OgaCreateTokenizerStream(tokenizer, &$0) }\n  defer { OgaDestroyTokenizerStream(stream) }\n  while !OgaGenerator_IsDone(generator) {\n    try check(OgaGenerator_GenerateNextToken(generator))\n    var next: UnsafePointer<Int32>?\n    var count = 0\n    try check(OgaGenerator_GetNextTokens(generator, &next, &count))\n    print(String(cString: try make { OgaTokenizerStreamDecode(stream, next![0], &$0) }), terminator: \"\")\n  }\n  print()\n}\n\ntry run()\nOgaShutdown()"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "onnx",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, with the jar from\n// github.com/microsoft/onnxruntime-genai/releases/tag/v0.20.0 in libs/\nimplementation(files(\"libs/onnxruntime-genai-0.20.0.jar\"))\nimplementation(\"com.microsoft.onnxruntime:onnxruntime:1.32.0\")",
+  "code": "import ai.onnxruntime.genai.*\nimport java.io.File\n\nfun main() {\n  Model(\"/path/to/lfm2.5-350m-onnx-genai/cpu-int4\").use { model ->\n    Tokenizer(model).use { tokenizer ->\n      val messages = \"\"\"[{\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"}]\"\"\"\n      val template = File(\"/path/to/lfm2.5-350m-onnx-genai/cpu-int4/chat_template.jinja\").readText()\n      val prompt = tokenizer.applyChatTemplate(template, messages, null, true)\n      GeneratorParams(model).use { params ->\n        params.setSearchOption(\"max_length\", 1024.0)\n        Generator(model, params).use { generator ->\n          tokenizer.encode(prompt).use { generator.appendTokenSequences(it) }\n          tokenizer.createStream().use { stream ->\n            var count = generator.tokenCount()\n            while (!generator.isDone) {\n              generator.generateNextToken()\n              // The end token is not added to the sequence.\n              if (generator.tokenCount() > count) {\n                print(stream.decode(generator.getLastTokenInSequence(0)))\n              }\n              count = generator.tokenCount()\n            }\n          }\n          println()\n        }\n      }\n    }\n  }\n}"
+ },
+ {
+  "slug": "lfm2-5-350m",
+  "format": "onnx",
+  "language": "cpp",
+  "install": "# On a Mac with Apple silicon, the program below as main.cpp\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nclang++ -std=c++20 main.cpp -o main -I $G/include \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Wl,-rpath,$G/lib -Wl,-rpath,$O/lib\n./main",
+  "code": "#include <iostream>\n\n#include \"ort_genai.h\"\n\nint main() {\n  auto model = OgaModel::Create(\"/path/to/lfm2.5-350m-onnx-genai/cpu-int4\");\n  auto tokenizer = OgaTokenizer::Create(*model);\n  const char* messages = R\"([{\"role\": \"user\", \"content\": \"Write one sentence about the sea.\"}])\";\n  auto prompt = tokenizer->ApplyChatTemplate(nullptr, messages, nullptr, true);\n\n  auto params = OgaGeneratorParams::Create(*model);\n  params->SetSearchOption(\"max_length\", 1024);\n  auto generator = OgaGenerator::Create(*model, *params);\n  auto tokens = OgaSequences::Create();\n  tokenizer->Encode(prompt, *tokens);\n  generator->AppendTokenSequences(*tokens);\n\n  auto stream = OgaTokenizerStream::Create(*tokenizer);\n  while (!generator->IsDone()) {\n    generator->GenerateNextToken();\n    std::cout << stream->Decode(generator->GetNextTokens()[0]) << std::flush;\n  }\n  std::cout << std::endl;\n}"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "litertLm",
+  "language": "python",
+  "install": "pip install litert-lm==0.21.0",
+  "code": "import base64\nimport litert_lm\n\nwith open(\"/path/to/photo.jpg\", \"rb\") as f:\n    photo = base64.b64encode(f.read()).decode(\"ascii\")\n\nmodel = \"/path/to/smolvlm2-500m-video-instruct-litert-lm/int4/model.litertlm\"\nwith litert_lm.Engine(model, vision_backend=litert_lm.Backend.CPU()) as engine:\n    with engine.create_conversation() as conversation:\n        reply = conversation.send_message({\"role\": \"user\", \"content\": [\n            {\"type\": \"image\", \"blob\": photo},\n            {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"},\n        ]})\n        print(reply)"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "litertLm",
+  "language": "dart",
+  "install": "dependencies:\n  litertlm_dart: ^0.21.0",
+  "code": "import 'package:litertlm_dart/litertlm_dart.dart';\n\nFuture<void> main() async {\n  final engine = await Engine.create(EngineConfig(\n    modelPath: '/path/to/smolvlm2-500m-video-instruct-litert-lm/int4/model.litertlm',\n    visionBackend: const Backend.cpu(),\n  ));\n  final conversation = await engine.createConversation();\n  final reply = await conversation.sendMessage(Message(role: Role.user, contents: [\n    Content.imageFile('/path/to/photo.jpg'),\n    Content.text('What is in this photo? Answer in a few words.'),\n  ]));\n  print(reply.text);\n  await engine.close();\n}"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "litertLm",
+  "language": "swift",
+  "install": "// In Xcode: File > Add Package Dependencies, or in Package.swift:\n.package(url: \"https://github.com/google-ai-edge/LiteRT-LM.git\", exact: \"0.21.0\")",
+  "code": "import LiteRTLM\n\nlet engine = try Engine(engineConfig: EngineConfig(\n  modelPath: \"/path/to/smolvlm2-500m-video-instruct-litert-lm/int4/model.litertlm\",\n  visionBackend: .cpu()))\ntry await engine.initialize()\n\nlet conversation = try await engine.createConversation()\nlet reply = try await conversation.sendMessage(Message(of:\n  .imageFile(\"/path/to/photo.jpg\"),\n  .text(\"What is in this photo? Answer in a few words.\")))\nprint(reply.toString)"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "litertLm",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from google()\nimplementation(\"com.google.ai.edge.litertlm:litertlm-android:0.21.0\")  // Android\nimplementation(\"com.google.ai.edge.litertlm:litertlm-jvm:0.21.0\")  // or a desktop JVM",
+  "code": "import com.google.ai.edge.litertlm.*\n\nfun main() {\n  val config = EngineConfig(\n    modelPath = \"/path/to/smolvlm2-500m-video-instruct-litert-lm/int4/model.litertlm\",\n    visionBackend = Backend.CPU(),\n  )\n  Engine(config).use { engine ->\n    engine.initialize()\n    engine.createConversation().use { conversation ->\n      val reply = conversation.sendMessage(Contents.of(\n        Content.ImageFile(\"/path/to/photo.jpg\"),\n        Content.Text(\"What is in this photo? Answer in a few words.\"),\n      ))\n      println(reply)\n    }\n  }\n}"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "litertLm",
+  "language": "typescript",
+  "install": "npm install @litert-lm/core@0.21.0\n# model.litertlm goes in the folder your site serves",
+  "code": "import { Backend, Engine } from '@litert-lm/core';\n\nconst engine = await Engine.create({\n  model: '/model.litertlm',\n  visionBackend: Backend.GPU,\n});\nconst conversation = await engine.createConversation();\nconst photo = await (await fetch('/photo.jpg')).blob();\nconst reply = await conversation.sendMessage({\n  role: 'user',\n  content: [\n    { type: 'image', data: photo },\n    { type: 'text', text: 'What is in this photo? Answer in a few words.' },\n  ],\n});\nconsole.log(reply.content);\nawait engine.close();"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "litertLm",
+  "language": "cpp",
+  "install": "# macOS; the zip has Linux, Windows and Android too, each in lib/\ncurl -LO https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/litert_lm_c_api-1.2.0.zip\nunzip litert_lm_c_api-1.2.0.zip -d litert-lm\n# The macOS library names itself liblitert-lm.so.\nln -s liblitert-lm.dylib litert-lm/lib/macos_arm64/liblitert-lm.so\nclang++ -std=c++17 main.cpp -o main -I litert-lm/include \\\n    -L litert-lm/lib/macos_arm64 -llitert-lm -Wl,-rpath,litert-lm/lib/macos_arm64\n./main",
+  "code": "#include <cstdlib>\n#include <iostream>\n\n#include \"conversation.h\"\n#include \"engine.h\"\n\nvoid check(LiteRtLmStatusCode status) {\n  if (status == kLiteRtLmStatusOk) return;\n  std::cerr << litert_lm_get_last_error_message() << std::endl;\n  std::exit(1);\n}\n\nint main() {\n  LiteRtLmEngineSettings* settings;\n  check(litert_lm_engine_settings_create(\n      \"/path/to/smolvlm2-500m-video-instruct-litert-lm/int4/model.litertlm\", nullptr, \"cpu\", nullptr, &settings));\n  LiteRtLmEngine* engine;\n  check(litert_lm_engine_create(settings, &engine));\n  LiteRtLmConversationConfig* config;\n  check(litert_lm_conversation_config_create(&config));\n  LiteRtLmConversation* conversation;\n  check(litert_lm_conversation_create(engine, config, &conversation));\n\n  LiteRtLmJsonResponse* reply;\n  check(litert_lm_conversation_send_message(\n      conversation, R\"({\"role\": \"user\", \"content\": [\n    {\"type\": \"image\", \"path\": \"/path/to/photo.jpg\"},\n    {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}\n  ]})\", nullptr, nullptr, &reply));\n  const char* json;\n  check(litert_lm_json_response_get_string(reply, &json));\n  std::cout << json << std::endl;\n\n  litert_lm_json_response_delete(reply);\n  litert_lm_conversation_delete(conversation);\n  litert_lm_conversation_config_delete(config);\n  litert_lm_engine_delete(engine);\n  litert_lm_engine_settings_delete(settings);\n}"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "onnx",
+  "language": "python",
+  "install": "pip install onnxruntime-genai==0.20.0",
+  "code": "import onnxruntime_genai as og\n\nmodel = og.Model(\"/path/to/smolvlm2-500m-video-instruct-onnx-genai/cpu-int4\")\ntokenizer = og.Tokenizer(model)\nmessages = '[{\"role\": \"user\", \"content\": [{\"type\": \"image\"}, {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}]}]'\nprompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True)\n\nparams = og.GeneratorParams(model)\nparams.set_search_options(max_length=4096)\ngenerator = og.Generator(model, params)\nimages = og.Images.open(\"/path/to/photo.jpg\")\ngenerator.set_inputs(model.create_multimodal_processor()(prompt, images=images))\n\nstream = tokenizer.create_stream()\nwhile not generator.is_done():\n    generator.generate_next_token()\n    print(stream.decode(generator.get_next_tokens()[0]), end=\"\", flush=True)\nprint()"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "onnx",
+  "language": "swift",
+  "install": "# On a Mac with Apple silicon, the program below as main.swift\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nswiftc main.swift -import-objc-header $G/include/ort_genai_c.h \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Xlinker -rpath -Xlinker $G/lib -Xlinker -rpath -Xlinker $O/lib\n./main",
+  "code": "import Foundation\n\nstruct GenAIError: Error { let message: String }\n\nfunc check(_ result: OpaquePointer?) throws {\n  guard let result else { return }\n  defer { OgaDestroyResult(result) }\n  throw GenAIError(message: String(cString: OgaResultGetError(result)))\n}\n\nfunc make<T>(_ create: (inout T?) -> OpaquePointer?) throws -> T {\n  var value: T?\n  try check(create(&value))\n  return value!\n}\n\nfunc run() throws {\n  let model = try make { OgaCreateModel(\"/path/to/smolvlm2-500m-video-instruct-onnx-genai/cpu-int4\", &$0) }\n  defer { OgaDestroyModel(model) }\n  let tokenizer = try make { OgaCreateTokenizer(model, &$0) }\n  defer { OgaDestroyTokenizer(tokenizer) }\n  let messages = #\"[{\"role\": \"user\", \"content\": [{\"type\": \"image\"}, {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}]}]\"#\n  let prompt = try make {\n    OgaTokenizerApplyChatTemplate(tokenizer, nil, messages, nil, true, &$0)\n  }\n  defer { OgaDestroyString(prompt) }\n\n  let params = try make { OgaCreateGeneratorParams(model, &$0) }\n  defer { OgaDestroyGeneratorParams(params) }\n  try check(OgaGeneratorParamsSetSearchNumber(params, \"max_length\", 4096))\n  let generator = try make { OgaCreateGenerator(model, params, &$0) }\n  defer { OgaDestroyGenerator(generator) }\n  let processor = try make { OgaCreateMultiModalProcessor(model, &$0) }\n  defer { OgaDestroyMultiModalProcessor(processor) }\n  let images = try make { OgaLoadImage(\"/path/to/photo.jpg\", &$0) }\n  defer { OgaDestroyImages(images) }\n  let inputs = try make { OgaProcessorProcessImages(processor, prompt, images, &$0) }\n  defer { OgaDestroyNamedTensors(inputs) }\n  try check(OgaGenerator_SetInputs(generator, inputs))\n\n  let stream = try make { OgaCreateTokenizerStream(tokenizer, &$0) }\n  defer { OgaDestroyTokenizerStream(stream) }\n  while !OgaGenerator_IsDone(generator) {\n    try check(OgaGenerator_GenerateNextToken(generator))\n    var next: UnsafePointer<Int32>?\n    var count = 0\n    try check(OgaGenerator_GetNextTokens(generator, &next, &count))\n    print(String(cString: try make { OgaTokenizerStreamDecode(stream, next![0], &$0) }), terminator: \"\")\n  }\n  print()\n}\n\ntry run()\nOgaShutdown()"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "onnx",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, with the jar from\n// github.com/microsoft/onnxruntime-genai/releases/tag/v0.20.0 in libs/\nimplementation(files(\"libs/onnxruntime-genai-0.20.0.jar\"))\nimplementation(\"com.microsoft.onnxruntime:onnxruntime:1.32.0\")",
+  "code": "import ai.onnxruntime.genai.*\nimport java.io.File\n\nfun main() {\n  Model(\"/path/to/smolvlm2-500m-video-instruct-onnx-genai/cpu-int4\").use { model ->\n    Tokenizer(model).use { tokenizer ->\n      val messages = \"\"\"[{\"role\": \"user\", \"content\": [{\"type\": \"image\"}, {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}]}]\"\"\"\n      val template = File(\"/path/to/smolvlm2-500m-video-instruct-onnx-genai/cpu-int4/chat_template.jinja\").readText()\n      val prompt = tokenizer.applyChatTemplate(template, messages, null, true)\n      GeneratorParams(model).use { params ->\n        params.setSearchOption(\"max_length\", 4096.0)\n        Generator(model, params).use { generator ->\n          MultiModalProcessor(model).use { processor ->\n            Images(\"/path/to/photo.jpg\").use { images ->\n              processor.processImages(prompt, images).use { generator.setInputs(it) }\n            }\n          }\n          tokenizer.createStream().use { stream ->\n            var count = generator.tokenCount()\n            while (!generator.isDone) {\n              generator.generateNextToken()\n              // The end token is not added to the sequence.\n              if (generator.tokenCount() > count) {\n                print(stream.decode(generator.getLastTokenInSequence(0)))\n              }\n              count = generator.tokenCount()\n            }\n          }\n          println()\n        }\n      }\n    }\n  }\n}"
+ },
+ {
+  "slug": "smolvlm2-500m",
+  "format": "onnx",
+  "language": "cpp",
+  "install": "# On a Mac with Apple silicon, the program below as main.cpp\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nclang++ -std=c++20 main.cpp -o main -I $G/include \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Wl,-rpath,$G/lib -Wl,-rpath,$O/lib\n./main",
+  "code": "#include <iostream>\n\n#include \"ort_genai.h\"\n\nint main() {\n  auto model = OgaModel::Create(\"/path/to/smolvlm2-500m-video-instruct-onnx-genai/cpu-int4\");\n  auto tokenizer = OgaTokenizer::Create(*model);\n  const char* messages = R\"([{\"role\": \"user\", \"content\": [{\"type\": \"image\"}, {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}]}])\";\n  auto prompt = tokenizer->ApplyChatTemplate(nullptr, messages, nullptr, true);\n\n  auto params = OgaGeneratorParams::Create(*model);\n  params->SetSearchOption(\"max_length\", 4096);\n  auto generator = OgaGenerator::Create(*model, *params);\n  auto processor = OgaMultiModalProcessor::Create(*model);\n  auto images = OgaImages::Load({\"/path/to/photo.jpg\"});\n  auto inputs = processor->ProcessImages(prompt, images.get());\n  generator->SetInputs(*inputs);\n\n  auto stream = OgaTokenizerStream::Create(*tokenizer);\n  while (!generator->IsDone()) {\n    generator->GenerateNextToken();\n    std::cout << stream->Decode(generator->GetNextTokens()[0]) << std::flush;\n  }\n  std::cout << std::endl;\n}"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "litertLm",
+  "language": "python",
+  "install": "pip install litert-lm==0.21.0",
+  "code": "import base64\nimport litert_lm\n\nwith open(\"/path/to/photo.jpg\", \"rb\") as f:\n    photo = base64.b64encode(f.read()).decode(\"ascii\")\n\nmodel = \"/path/to/internvl3-1b-litert-lm/int8/model.litertlm\"\nwith litert_lm.Engine(model, vision_backend=litert_lm.Backend.CPU()) as engine:\n    with engine.create_conversation() as conversation:\n        reply = conversation.send_message({\"role\": \"user\", \"content\": [\n            {\"type\": \"image\", \"blob\": photo},\n            {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"},\n        ]})\n        print(reply)"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "litertLm",
+  "language": "dart",
+  "install": "dependencies:\n  litertlm_dart: ^0.21.0",
+  "code": "import 'package:litertlm_dart/litertlm_dart.dart';\n\nFuture<void> main() async {\n  final engine = await Engine.create(EngineConfig(\n    modelPath: '/path/to/internvl3-1b-litert-lm/int8/model.litertlm',\n    visionBackend: const Backend.cpu(),\n  ));\n  final conversation = await engine.createConversation();\n  final reply = await conversation.sendMessage(Message(role: Role.user, contents: [\n    Content.imageFile('/path/to/photo.jpg'),\n    Content.text('What is in this photo? Answer in a few words.'),\n  ]));\n  print(reply.text);\n  await engine.close();\n}"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "litertLm",
+  "language": "swift",
+  "install": "// In Xcode: File > Add Package Dependencies, or in Package.swift:\n.package(url: \"https://github.com/google-ai-edge/LiteRT-LM.git\", exact: \"0.21.0\")",
+  "code": "import LiteRTLM\n\nlet engine = try Engine(engineConfig: EngineConfig(\n  modelPath: \"/path/to/internvl3-1b-litert-lm/int8/model.litertlm\",\n  visionBackend: .cpu()))\ntry await engine.initialize()\n\nlet conversation = try await engine.createConversation()\nlet reply = try await conversation.sendMessage(Message(of:\n  .imageFile(\"/path/to/photo.jpg\"),\n  .text(\"What is in this photo? Answer in a few words.\")))\nprint(reply.toString)"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "litertLm",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from google()\nimplementation(\"com.google.ai.edge.litertlm:litertlm-android:0.21.0\")  // Android\nimplementation(\"com.google.ai.edge.litertlm:litertlm-jvm:0.21.0\")  // or a desktop JVM",
+  "code": "import com.google.ai.edge.litertlm.*\n\nfun main() {\n  val config = EngineConfig(\n    modelPath = \"/path/to/internvl3-1b-litert-lm/int8/model.litertlm\",\n    visionBackend = Backend.CPU(),\n  )\n  Engine(config).use { engine ->\n    engine.initialize()\n    engine.createConversation().use { conversation ->\n      val reply = conversation.sendMessage(Contents.of(\n        Content.ImageFile(\"/path/to/photo.jpg\"),\n        Content.Text(\"What is in this photo? Answer in a few words.\"),\n      ))\n      println(reply)\n    }\n  }\n}"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "litertLm",
+  "language": "typescript",
+  "install": "npm install @litert-lm/core@0.21.0\n# model.litertlm goes in the folder your site serves",
+  "code": "import { Backend, Engine } from '@litert-lm/core';\n\nconst engine = await Engine.create({\n  model: '/model.litertlm',\n  visionBackend: Backend.GPU,\n});\nconst conversation = await engine.createConversation();\nconst photo = await (await fetch('/photo.jpg')).blob();\nconst reply = await conversation.sendMessage({\n  role: 'user',\n  content: [\n    { type: 'image', data: photo },\n    { type: 'text', text: 'What is in this photo? Answer in a few words.' },\n  ],\n});\nconsole.log(reply.content);\nawait engine.close();"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "litertLm",
+  "language": "cpp",
+  "install": "# macOS; the zip has Linux, Windows and Android too, each in lib/\ncurl -LO https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/litert_lm_c_api-1.2.0.zip\nunzip litert_lm_c_api-1.2.0.zip -d litert-lm\n# The macOS library names itself liblitert-lm.so.\nln -s liblitert-lm.dylib litert-lm/lib/macos_arm64/liblitert-lm.so\nclang++ -std=c++17 main.cpp -o main -I litert-lm/include \\\n    -L litert-lm/lib/macos_arm64 -llitert-lm -Wl,-rpath,litert-lm/lib/macos_arm64\n./main",
+  "code": "#include <cstdlib>\n#include <iostream>\n\n#include \"conversation.h\"\n#include \"engine.h\"\n\nvoid check(LiteRtLmStatusCode status) {\n  if (status == kLiteRtLmStatusOk) return;\n  std::cerr << litert_lm_get_last_error_message() << std::endl;\n  std::exit(1);\n}\n\nint main() {\n  LiteRtLmEngineSettings* settings;\n  check(litert_lm_engine_settings_create(\n      \"/path/to/internvl3-1b-litert-lm/int8/model.litertlm\", nullptr, \"cpu\", nullptr, &settings));\n  LiteRtLmEngine* engine;\n  check(litert_lm_engine_create(settings, &engine));\n  LiteRtLmConversationConfig* config;\n  check(litert_lm_conversation_config_create(&config));\n  LiteRtLmConversation* conversation;\n  check(litert_lm_conversation_create(engine, config, &conversation));\n\n  LiteRtLmJsonResponse* reply;\n  check(litert_lm_conversation_send_message(\n      conversation, R\"({\"role\": \"user\", \"content\": [\n    {\"type\": \"image\", \"path\": \"/path/to/photo.jpg\"},\n    {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}\n  ]})\", nullptr, nullptr, &reply));\n  const char* json;\n  check(litert_lm_json_response_get_string(reply, &json));\n  std::cout << json << std::endl;\n\n  litert_lm_json_response_delete(reply);\n  litert_lm_conversation_delete(conversation);\n  litert_lm_conversation_config_delete(config);\n  litert_lm_engine_delete(engine);\n  litert_lm_engine_settings_delete(settings);\n}"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "onnx",
+  "language": "python",
+  "install": "pip install onnxruntime-genai==0.20.0",
+  "code": "import onnxruntime_genai as og\n\nmodel = og.Model(\"/path/to/internvl3-1b-onnx-genai/cpu-int8\")\ntokenizer = og.Tokenizer(model)\nmessages = '[{\"role\": \"user\", \"content\": [{\"type\": \"image\"}, {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}]}]'\nprompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True)\n\nparams = og.GeneratorParams(model)\nparams.set_search_options(max_length=4096)\ngenerator = og.Generator(model, params)\nimages = og.Images.open(\"/path/to/photo.jpg\")\ngenerator.set_inputs(model.create_multimodal_processor()(prompt, images=images))\n\nstream = tokenizer.create_stream()\nwhile not generator.is_done():\n    generator.generate_next_token()\n    print(stream.decode(generator.get_next_tokens()[0]), end=\"\", flush=True)\nprint()"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "onnx",
+  "language": "swift",
+  "install": "# On a Mac with Apple silicon, the program below as main.swift\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nswiftc main.swift -import-objc-header $G/include/ort_genai_c.h \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Xlinker -rpath -Xlinker $G/lib -Xlinker -rpath -Xlinker $O/lib\n./main",
+  "code": "import Foundation\n\nstruct GenAIError: Error { let message: String }\n\nfunc check(_ result: OpaquePointer?) throws {\n  guard let result else { return }\n  defer { OgaDestroyResult(result) }\n  throw GenAIError(message: String(cString: OgaResultGetError(result)))\n}\n\nfunc make<T>(_ create: (inout T?) -> OpaquePointer?) throws -> T {\n  var value: T?\n  try check(create(&value))\n  return value!\n}\n\nfunc run() throws {\n  let model = try make { OgaCreateModel(\"/path/to/internvl3-1b-onnx-genai/cpu-int8\", &$0) }\n  defer { OgaDestroyModel(model) }\n  let tokenizer = try make { OgaCreateTokenizer(model, &$0) }\n  defer { OgaDestroyTokenizer(tokenizer) }\n  let messages = #\"[{\"role\": \"user\", \"content\": [{\"type\": \"image\"}, {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}]}]\"#\n  let prompt = try make {\n    OgaTokenizerApplyChatTemplate(tokenizer, nil, messages, nil, true, &$0)\n  }\n  defer { OgaDestroyString(prompt) }\n\n  let params = try make { OgaCreateGeneratorParams(model, &$0) }\n  defer { OgaDestroyGeneratorParams(params) }\n  try check(OgaGeneratorParamsSetSearchNumber(params, \"max_length\", 4096))\n  let generator = try make { OgaCreateGenerator(model, params, &$0) }\n  defer { OgaDestroyGenerator(generator) }\n  let processor = try make { OgaCreateMultiModalProcessor(model, &$0) }\n  defer { OgaDestroyMultiModalProcessor(processor) }\n  let images = try make { OgaLoadImage(\"/path/to/photo.jpg\", &$0) }\n  defer { OgaDestroyImages(images) }\n  let inputs = try make { OgaProcessorProcessImages(processor, prompt, images, &$0) }\n  defer { OgaDestroyNamedTensors(inputs) }\n  try check(OgaGenerator_SetInputs(generator, inputs))\n\n  let stream = try make { OgaCreateTokenizerStream(tokenizer, &$0) }\n  defer { OgaDestroyTokenizerStream(stream) }\n  while !OgaGenerator_IsDone(generator) {\n    try check(OgaGenerator_GenerateNextToken(generator))\n    var next: UnsafePointer<Int32>?\n    var count = 0\n    try check(OgaGenerator_GetNextTokens(generator, &next, &count))\n    print(String(cString: try make { OgaTokenizerStreamDecode(stream, next![0], &$0) }), terminator: \"\")\n  }\n  print()\n}\n\ntry run()\nOgaShutdown()"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "onnx",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, with the jar from\n// github.com/microsoft/onnxruntime-genai/releases/tag/v0.20.0 in libs/\nimplementation(files(\"libs/onnxruntime-genai-0.20.0.jar\"))\nimplementation(\"com.microsoft.onnxruntime:onnxruntime:1.32.0\")",
+  "code": "import ai.onnxruntime.genai.*\nimport java.io.File\n\nfun main() {\n  Model(\"/path/to/internvl3-1b-onnx-genai/cpu-int8\").use { model ->\n    Tokenizer(model).use { tokenizer ->\n      val messages = \"\"\"[{\"role\": \"user\", \"content\": [{\"type\": \"image\"}, {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}]}]\"\"\"\n      val template = File(\"/path/to/internvl3-1b-onnx-genai/cpu-int8/chat_template.jinja\").readText()\n      val prompt = tokenizer.applyChatTemplate(template, messages, null, true)\n      GeneratorParams(model).use { params ->\n        params.setSearchOption(\"max_length\", 4096.0)\n        Generator(model, params).use { generator ->\n          MultiModalProcessor(model).use { processor ->\n            Images(\"/path/to/photo.jpg\").use { images ->\n              processor.processImages(prompt, images).use { generator.setInputs(it) }\n            }\n          }\n          tokenizer.createStream().use { stream ->\n            var count = generator.tokenCount()\n            while (!generator.isDone) {\n              generator.generateNextToken()\n              // The end token is not added to the sequence.\n              if (generator.tokenCount() > count) {\n                print(stream.decode(generator.getLastTokenInSequence(0)))\n              }\n              count = generator.tokenCount()\n            }\n          }\n          println()\n        }\n      }\n    }\n  }\n}"
+ },
+ {
+  "slug": "internvl3-1b",
+  "format": "onnx",
+  "language": "cpp",
+  "install": "# On a Mac with Apple silicon, the program below as main.cpp\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nclang++ -std=c++20 main.cpp -o main -I $G/include \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Wl,-rpath,$G/lib -Wl,-rpath,$O/lib\n./main",
+  "code": "#include <iostream>\n\n#include \"ort_genai.h\"\n\nint main() {\n  auto model = OgaModel::Create(\"/path/to/internvl3-1b-onnx-genai/cpu-int8\");\n  auto tokenizer = OgaTokenizer::Create(*model);\n  const char* messages = R\"([{\"role\": \"user\", \"content\": [{\"type\": \"image\"}, {\"type\": \"text\", \"text\": \"What is in this photo? Answer in a few words.\"}]}])\";\n  auto prompt = tokenizer->ApplyChatTemplate(nullptr, messages, nullptr, true);\n\n  auto params = OgaGeneratorParams::Create(*model);\n  params->SetSearchOption(\"max_length\", 4096);\n  auto generator = OgaGenerator::Create(*model, *params);\n  auto processor = OgaMultiModalProcessor::Create(*model);\n  auto images = OgaImages::Load({\"/path/to/photo.jpg\"});\n  auto inputs = processor->ProcessImages(prompt, images.get());\n  generator->SetInputs(*inputs);\n\n  auto stream = OgaTokenizerStream::Create(*tokenizer);\n  while (!generator->IsDone()) {\n    generator->GenerateNextToken();\n    std::cout << stream->Decode(generator->GetNextTokens()[0]) << std::flush;\n  }\n  std::cout << std::endl;\n}"
+ },
+ {
+  "slug": "embeddinggemma-2",
+  "format": "litertLm",
+  "language": "python",
+  "install": "pip install litert-lm==0.21.0",
+  "code": "import litert_lm\n\nwith litert_lm.EmbeddingEngine(\"/path/to/model.litertlm\") as engine:\n    vector = engine.compute_embedding(\"The library opens at nine.\").embedding\n    print(len(vector), vector[:3])"
+ },
+ {
+  "slug": "embeddinggemma-2",
+  "format": "litertLm",
+  "language": "dart",
+  "install": "dependencies:\n  litertlm_dart: ^0.21.0",
+  "code": "import 'dart:io';\n\nimport 'package:litertlm_dart/litertlm_dart.dart';\n\nFuture<void> main() async {\n  final engine = await EmbeddingEngine.create(EmbeddingEngineConfig(\n    modelPath: '/path/to/model.litertlm',\n    cacheDir: Directory.systemTemp.path,\n  ));\n  final vector = await engine.computeEmbedding([Content.text('The library opens at nine.')]);\n  print('${vector.length} ${vector.take(3)}');\n  await engine.close();\n}"
+ },
+ {
+  "slug": "embeddinggemma-2",
+  "format": "litertLm",
+  "language": "swift",
+  "install": "// In Xcode: File > Add Package Dependencies, or in Package.swift:\n.package(url: \"https://github.com/google-ai-edge/LiteRT-LM.git\", exact: \"0.21.0\")",
+  "code": "import LiteRTLM\n\nlet engine = EmbeddingEngine(config: EmbeddingEngineConfig(\n  modelPath: \"/path/to/model.litertlm\"))\ntry await engine.initialize()\n\nlet vector = try await engine.computeEmbedding(contents: [.text(\"The library opens at nine.\")]).embedding\nprint(vector.count, vector.prefix(3))"
+ },
+ {
+  "slug": "embeddinggemma-2",
+  "format": "litertLm",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from google()\nimplementation(\"com.google.ai.edge.litertlm:litertlm-android:0.21.0\")  // Android\nimplementation(\"com.google.ai.edge.litertlm:litertlm-jvm:0.21.0\")  // or a desktop JVM",
+  "code": "import com.google.ai.edge.litertlm.*\n\nfun main() {\n  val config = EmbeddingEngineConfig(modelPath = \"/path/to/model.litertlm\")\n  EmbeddingEngine(config).use { engine ->\n    engine.initialize()\n    val vector = engine.computeEmbedding(listOf(InputData.Text(\"The library opens at nine.\"))).embedding\n    println(\"${vector.size} ${vector.take(3)}\")\n  }\n}"
+ },
+ {
+  "slug": "embeddinggemma-2",
+  "format": "litertLm",
+  "language": "typescript",
+  "install": "npm install @litert-lm/core@0.21.0\n# model.litertlm goes in the folder your site serves",
+  "code": "import { EmbeddingEngine } from '@litert-lm/core';\n\nconst engine = await EmbeddingEngine.create({ model: '/model.litertlm' });\nconst { embedding } = await engine.computeEmbedding('The library opens at nine.');\nconsole.log(embedding.length, embedding.slice(0, 3));\nawait engine.close();"
+ },
+ {
+  "slug": "embeddinggemma-2",
+  "format": "litertLm",
+  "language": "cpp",
+  "install": "# macOS; the zip has Linux, Windows and Android too, each in lib/\ncurl -LO https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/litert_lm_c_api-1.2.0.zip\nunzip litert_lm_c_api-1.2.0.zip -d litert-lm\n# The macOS library names itself liblitert-lm.so.\nln -s liblitert-lm.dylib litert-lm/lib/macos_arm64/liblitert-lm.so\nclang++ -std=c++17 main.cpp -o main -I litert-lm/include \\\n    -L litert-lm/lib/macos_arm64 -llitert-lm -Wl,-rpath,litert-lm/lib/macos_arm64\n./main",
+  "code": "#include <cstdlib>\n#include <iostream>\n#include <string>\n\n#include \"embedding_engine.h\"\n\nvoid check(LiteRtLmStatusCode status) {\n  if (status == kLiteRtLmStatusOk) return;\n  std::cerr << litert_lm_get_last_error_message() << std::endl;\n  std::exit(1);\n}\n\nint main() {\n  LiteRtLmEmbeddingEngineSettings* settings;\n  check(litert_lm_embedding_engine_settings_create(\n      \"/path/to/model.litertlm\", nullptr, nullptr, nullptr, &settings));\n  LiteRtLmEmbeddingEngine* engine;\n  check(litert_lm_embedding_engine_create(settings, &engine));\n\n  const std::string text = \"The library opens at nine.\";\n  LiteRtLmInputData* input;\n  check(litert_lm_input_data_create(\n      kLiteRtLmInputDataTypeText, text.data(), text.size(), &input));\n  LiteRtLmEmbeddingResponse* response;\n  check(litert_lm_embedding_engine_compute_embedding(engine, &input, 1, nullptr, &response));\n\n  size_t size;\n  const float* vector;\n  check(litert_lm_embedding_response_get_size(response, &size));\n  check(litert_lm_embedding_response_get_values(response, &vector));\n  std::cout << size << \" \" << vector[0] << \" \" << vector[1] << \" \" << vector[2] << std::endl;\n\n  litert_lm_embedding_response_delete(response);\n  litert_lm_input_data_delete(input);\n  litert_lm_embedding_engine_delete(engine);\n  litert_lm_embedding_engine_settings_delete(settings);\n}"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "litertLm",
+  "language": "python",
+  "install": "pip install litert-lm==0.21.0",
+  "code": "import litert_lm\n\nwith litert_lm.EmbeddingEngine(\"/path/to/model.litertlm\") as engine:\n    vector = engine.compute_embedding(\"The library opens at nine.\").embedding\n    print(len(vector), vector[:3])"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "litertLm",
+  "language": "dart",
+  "install": "dependencies:\n  litertlm_dart: ^0.21.0",
+  "code": "import 'dart:io';\n\nimport 'package:litertlm_dart/litertlm_dart.dart';\n\nFuture<void> main() async {\n  final engine = await EmbeddingEngine.create(EmbeddingEngineConfig(\n    modelPath: '/path/to/model.litertlm',\n    cacheDir: Directory.systemTemp.path,\n  ));\n  final vector = await engine.computeEmbedding([Content.text('The library opens at nine.')]);\n  print('${vector.length} ${vector.take(3)}');\n  await engine.close();\n}"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "litertLm",
+  "language": "swift",
+  "install": "// In Xcode: File > Add Package Dependencies, or in Package.swift:\n.package(url: \"https://github.com/google-ai-edge/LiteRT-LM.git\", exact: \"0.21.0\")",
+  "code": "import LiteRTLM\n\nlet engine = EmbeddingEngine(config: EmbeddingEngineConfig(\n  modelPath: \"/path/to/model.litertlm\"))\ntry await engine.initialize()\n\nlet vector = try await engine.computeEmbedding(contents: [.text(\"The library opens at nine.\")]).embedding\nprint(vector.count, vector.prefix(3))"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "litertLm",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from google()\nimplementation(\"com.google.ai.edge.litertlm:litertlm-android:0.21.0\")  // Android\nimplementation(\"com.google.ai.edge.litertlm:litertlm-jvm:0.21.0\")  // or a desktop JVM",
+  "code": "import com.google.ai.edge.litertlm.*\n\nfun main() {\n  val config = EmbeddingEngineConfig(modelPath = \"/path/to/model.litertlm\")\n  EmbeddingEngine(config).use { engine ->\n    engine.initialize()\n    val vector = engine.computeEmbedding(listOf(InputData.Text(\"The library opens at nine.\"))).embedding\n    println(\"${vector.size} ${vector.take(3)}\")\n  }\n}"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "litertLm",
+  "language": "typescript",
+  "install": "npm install @litert-lm/core@0.21.0\n# model.litertlm goes in the folder your site serves",
+  "code": "import { Backend, EmbeddingEngine } from '@litert-lm/core';\n\nconst engine = await EmbeddingEngine.create({\n  model: '/model.litertlm',\n  backend: Backend.CPU,\n  maxInputLength: 512,\n});\nconst { embedding } = await engine.computeEmbedding('The library opens at nine.');\nconsole.log(embedding.length, embedding.slice(0, 3));\nawait engine.close();"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "litertLm",
+  "language": "cpp",
+  "install": "# macOS; the zip has Linux, Windows and Android too, each in lib/\ncurl -LO https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/litert_lm_c_api-1.2.0.zip\nunzip litert_lm_c_api-1.2.0.zip -d litert-lm\n# The macOS library names itself liblitert-lm.so.\nln -s liblitert-lm.dylib litert-lm/lib/macos_arm64/liblitert-lm.so\nclang++ -std=c++17 main.cpp -o main -I litert-lm/include \\\n    -L litert-lm/lib/macos_arm64 -llitert-lm -Wl,-rpath,litert-lm/lib/macos_arm64\n./main",
+  "code": "#include <cstdlib>\n#include <iostream>\n#include <string>\n\n#include \"embedding_engine.h\"\n\nvoid check(LiteRtLmStatusCode status) {\n  if (status == kLiteRtLmStatusOk) return;\n  std::cerr << litert_lm_get_last_error_message() << std::endl;\n  std::exit(1);\n}\n\nint main() {\n  LiteRtLmEmbeddingEngineSettings* settings;\n  check(litert_lm_embedding_engine_settings_create(\n      \"/path/to/model.litertlm\", nullptr, nullptr, nullptr, &settings));\n  LiteRtLmEmbeddingEngine* engine;\n  check(litert_lm_embedding_engine_create(settings, &engine));\n\n  const std::string text = \"The library opens at nine.\";\n  LiteRtLmInputData* input;\n  check(litert_lm_input_data_create(\n      kLiteRtLmInputDataTypeText, text.data(), text.size(), &input));\n  LiteRtLmEmbeddingResponse* response;\n  check(litert_lm_embedding_engine_compute_embedding(engine, &input, 1, nullptr, &response));\n\n  size_t size;\n  const float* vector;\n  check(litert_lm_embedding_response_get_size(response, &size));\n  check(litert_lm_embedding_response_get_values(response, &vector));\n  std::cout << size << \" \" << vector[0] << \" \" << vector[1] << \" \" << vector[2] << std::endl;\n\n  litert_lm_embedding_response_delete(response);\n  litert_lm_input_data_delete(input);\n  litert_lm_embedding_engine_delete(engine);\n  litert_lm_embedding_engine_settings_delete(settings);\n}"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "onnx",
+  "language": "python",
+  "install": "pip install onnxruntime==1.32.0 tokenizers",
+  "code": "import numpy as np\nimport onnxruntime as ort\nfrom tokenizers import Tokenizer\n\nsession = ort.InferenceSession(\"/path/to/model.onnx\")\ntokenizer = Tokenizer.from_file(\"/path/to/tokenizer.json\")\n\ntokens = tokenizer.encode(\"The library opens at nine.\")\nfeeds = {\n    \"input_ids\": np.array([tokens.ids], np.int64),\n    \"attention_mask\": np.array([tokens.attention_mask], np.int64),\n}\nvector = session.run([\"sentence_embedding\"], feeds)[0][0]\nprint(len(vector), vector[:3])"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "onnx",
+  "language": "dart",
+  "install": "dependencies:\n  flutter_edge_ai: ^2.9.6\n  flutter_edge_ai_embeddings: ^2.3.3\n  flutter_edge_ai_onnx: ^0.11.2",
+  "code": "import 'package:flutter/widgets.dart';\nimport 'package:flutter_edge_ai/flutter_edge_ai.dart';\nimport 'package:flutter_edge_ai_embeddings/flutter_edge_ai_embeddings.dart';\nimport 'package:flutter_edge_ai_onnx/flutter_edge_ai_onnx.dart';\n\nFuture<void> main() async {\n  WidgetsFlutterBinding.ensureInitialized();\n  await FlutterEdgeAi.initialize(\n    embeddingBackends: [OnnxEmbeddingBackend()],\n    embeddingTokenizers: [GemmaEmbeddingTokenizers()],\n  );\n  await FlutterEdgeAi.installEmbedder()\n      .modelFromFile('/path/to/model.onnx')\n      .tokenizerFromFile('/path/to/tokenizer.json')\n      .install();\n\n  final embedder = await FlutterEdgeAi.getActiveEmbedder();\n  final vector = await embedder.embed(\n    EmbeddingInput.text('The library opens at nine.'),\n    taskType: TaskType.none,\n  );\n  print('${vector.length} ${vector.take(3).toList()}');\n  await embedder.close();\n}"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "onnx",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, from mavenCentral()\nimplementation(\"com.microsoft.onnxruntime:onnxruntime:1.32.0\")\nimplementation(\"ai.djl.huggingface:tokenizers:0.42.0\")",
+  "code": "import ai.djl.huggingface.tokenizers.HuggingFaceTokenizer\nimport ai.onnxruntime.OnnxTensor\nimport ai.onnxruntime.OrtEnvironment\nimport java.nio.file.Path\n\nfun main() {\n  val env = OrtEnvironment.getEnvironment()\n  val session = env.createSession(\"/path/to/model.onnx\")\n  val tokenizer = HuggingFaceTokenizer.newInstance(Path.of(\"/path/to/tokenizer.json\"))\n\n  val tokens = tokenizer.encode(\"The library opens at nine.\")\n  val feeds = mapOf(\n    \"input_ids\" to OnnxTensor.createTensor(env, arrayOf(tokens.ids)),\n    \"attention_mask\" to OnnxTensor.createTensor(env, arrayOf(tokens.attentionMask)),\n  )\n  val vector = (session.run(feeds)[\"sentence_embedding\"].get().value as Array<FloatArray>)[0]\n  println(\"${vector.size} ${vector.take(3)}\")\n}"
+ },
+ {
+  "slug": "bge-small-en-v1-5",
+  "format": "onnx",
+  "language": "typescript",
+  "install": "npm install onnxruntime-web@1.31.1 @huggingface/transformers@4.4.0\n# model.onnx goes in the folder your site serves",
+  "code": "import { AutoTokenizer } from '@huggingface/transformers';\nimport * as ort from 'onnxruntime-web';\n\nconst session = await ort.InferenceSession.create('/model.onnx');\nconst tokenizer = await AutoTokenizer.from_pretrained('BAAI/bge-small-en-v1.5');\n\nconst { input_ids, attention_mask } = tokenizer('The library opens at nine.');\nconst { sentence_embedding } = await session.run({\n  input_ids: new ort.Tensor('int64', input_ids.data as BigInt64Array, input_ids.dims),\n  attention_mask: new ort.Tensor('int64', attention_mask.data as BigInt64Array, attention_mask.dims),\n});\nconst vector = sentence_embedding.data as Float32Array;\nconsole.log(vector.length, vector.slice(0, 3));"
+ },
+ {
+  "slug": "smolvla",
+  "format": "litert",
+  "language": "python",
+  "install": "pip install ai-edge-litert==2.5.1 transformers safetensors av pyarrow huggingface_hub",
+  "code": "import av\nimport numpy as np\nimport pyarrow.parquet as pq\nfrom ai_edge_litert.compiled_model import CompiledModel\nfrom huggingface_hub import hf_hub_download\nfrom safetensors.numpy import load_file\nfrom transformers import AutoTokenizer\n\nfolder = \"/path/to/smolvla-libero-litert/int8\"\nmodel = CompiledModel.from_file(f\"{folder}/model.tflite\")\n\n\n# One observation: the first frame of the first episode of lerobot/libero.\n# On a robot these are its two camera frames ([height, width, 3] uint8 RGB),\n# its 8-value state and your instruction.\ndef libero(path):\n    return hf_hub_download(\"lerobot/libero\", path, repo_type=\"dataset\")\n\n\ndef first_frame(camera):\n    with av.open(libero(f\"videos/observation.images.{camera}/chunk-000/file-000.mp4\")) as video:\n        return next(video.decode(video=0)).to_ndarray(format=\"rgb24\")\n\n\nrow = pq.read_table(libero(\"data/chunk-000/file-000.parquet\")).slice(0, 1).to_pylist()[0]\ntasks = pq.read_table(libero(\"meta/tasks.parquet\")).to_pylist()\ntask = next(t[\"__index_level_0__\"] for t in tasks if t[\"task_index\"] == row[\"task_index\"])\nframes = [first_frame(\"image\"), first_frame(\"image2\")]\nstate = np.asarray(row[\"observation.state\"], np.float32)\n\n\ndef resize(x, height, width):  # bilinear, as torch's F.interpolate(align_corners=False)\n    def taps(n, m):\n        p = np.clip((np.arange(m) + 0.5) * n / m - 0.5, 0, n - 1)\n        i = p.astype(int)\n        return i, np.minimum(i + 1, n - 1), (p - i).astype(np.float32)\n\n    (i, i1, a), (j, j1, b) = taps(x.shape[0], height), taps(x.shape[1], width)\n    a, b = a[:, None, None], b[None, :, None]\n    top = x[i][:, j] * (1 - b) + x[i][:, j1] * b\n    bottom = x[i1][:, j] * (1 - b) + x[i1][:, j1] * b\n    return top * (1 - a) + bottom * a\n\n\ndef camera(frame, size=512):  # -> [1, 3, 512, 512] float32 in [-1, 1], padded on the left and top\n    x = np.asarray(frame, np.float32) / 255\n    ratio = max(x.shape[0], x.shape[1]) / size\n    x = resize(x, int(x.shape[0] / ratio), int(x.shape[1] / ratio))\n    out = np.zeros((size, size, 3), np.float32)\n    out[size - x.shape[0]:, size - x.shape[1]:] = x\n    return (out * 2 - 1).transpose(2, 0, 1)[None]\n\n\npre = load_file(f\"{folder}/policy_preprocessor_step_5_normalizer_processor.safetensors\")\npost = load_file(f\"{folder}/policy_postprocessor_step_0_unnormalizer_processor.safetensors\")\ntokenizer = AutoTokenizer.from_pretrained(\"HuggingFaceTB/SmolVLM2-500M-Video-Instruct\")\ntokens = tokenizer(task + \"\\n\", max_length=48, padding=\"max_length\", truncation=True,\n                   return_tensors=\"np\")\nnormalised = (state - pre[\"observation.state.mean\"]) / (pre[\"observation.state.std\"] + 1e-8)\nnoise = np.random.default_rng(0).standard_normal((1, 50, 32), dtype=np.float32)\n\nfeeds = [camera(frames[0]), camera(frames[1]), np.ones((1, 2), bool),\n         tokens[\"input_ids\"].astype(np.int32), tokens[\"attention_mask\"].astype(bool),\n         np.pad(normalised, (0, 24))[None].astype(np.float32), noise]\n\nS = \"serving_default\"\ninputs = {f\"args_{i}\": model.create_input_buffer_by_name(S, f\"args_{i}\") for i in range(7)}\noutputs = {\"output_0\": model.create_output_buffer_by_name(S, \"output_0\")}\nfor i, value in enumerate(feeds):\n    inputs[f\"args_{i}\"].write(np.ascontiguousarray(value))\nmodel.run_by_name(S, inputs, outputs)\nout = outputs[\"output_0\"].read(50 * 32, np.float32).reshape(50, 32)\nactions = out[:, :7] * post[\"action.std\"] + post[\"action.mean\"]\n\nprint(task)\nprint(actions.shape)  # (50, 7): the next 50 actions, 7 values each\nprint(actions[0])"
+ },
+ {
+  "slug": "smolvla",
+  "format": "onnx",
+  "language": "python",
+  "install": "pip install onnxruntime==1.32.0 transformers safetensors av pyarrow huggingface_hub",
+  "code": "import av\nimport numpy as np\nimport onnxruntime as ort\nimport pyarrow.parquet as pq\nfrom huggingface_hub import hf_hub_download\nfrom safetensors.numpy import load_file\nfrom transformers import AutoTokenizer\n\nfolder = \"/path/to/smolvla-libero-onnx/int4\"\nsession = ort.InferenceSession(f\"{folder}/model.onnx\", providers=[\"CPUExecutionProvider\"])\n\n\n# One observation: the first frame of the first episode of lerobot/libero.\n# On a robot these are its two camera frames ([height, width, 3] uint8 RGB),\n# its 8-value state and your instruction.\ndef libero(path):\n    return hf_hub_download(\"lerobot/libero\", path, repo_type=\"dataset\")\n\n\ndef first_frame(camera):\n    with av.open(libero(f\"videos/observation.images.{camera}/chunk-000/file-000.mp4\")) as video:\n        return next(video.decode(video=0)).to_ndarray(format=\"rgb24\")\n\n\nrow = pq.read_table(libero(\"data/chunk-000/file-000.parquet\")).slice(0, 1).to_pylist()[0]\ntasks = pq.read_table(libero(\"meta/tasks.parquet\")).to_pylist()\ntask = next(t[\"__index_level_0__\"] for t in tasks if t[\"task_index\"] == row[\"task_index\"])\nframes = [first_frame(\"image\"), first_frame(\"image2\")]\nstate = np.asarray(row[\"observation.state\"], np.float32)\n\n\ndef resize(x, height, width):  # bilinear, as torch's F.interpolate(align_corners=False)\n    def taps(n, m):\n        p = np.clip((np.arange(m) + 0.5) * n / m - 0.5, 0, n - 1)\n        i = p.astype(int)\n        return i, np.minimum(i + 1, n - 1), (p - i).astype(np.float32)\n\n    (i, i1, a), (j, j1, b) = taps(x.shape[0], height), taps(x.shape[1], width)\n    a, b = a[:, None, None], b[None, :, None]\n    top = x[i][:, j] * (1 - b) + x[i][:, j1] * b\n    bottom = x[i1][:, j] * (1 - b) + x[i1][:, j1] * b\n    return top * (1 - a) + bottom * a\n\n\ndef camera(frame, size=512):  # -> [1, 3, 512, 512] float32 in [-1, 1], padded on the left and top\n    x = np.asarray(frame, np.float32) / 255\n    ratio = max(x.shape[0], x.shape[1]) / size\n    x = resize(x, int(x.shape[0] / ratio), int(x.shape[1] / ratio))\n    out = np.zeros((size, size, 3), np.float32)\n    out[size - x.shape[0]:, size - x.shape[1]:] = x\n    return (out * 2 - 1).transpose(2, 0, 1)[None]\n\n\npre = load_file(f\"{folder}/policy_preprocessor_step_5_normalizer_processor.safetensors\")\npost = load_file(f\"{folder}/policy_postprocessor_step_0_unnormalizer_processor.safetensors\")\ntokenizer = AutoTokenizer.from_pretrained(\"HuggingFaceTB/SmolVLM2-500M-Video-Instruct\")\ntokens = tokenizer(task + \"\\n\", max_length=48, padding=\"max_length\", truncation=True,\n                   return_tensors=\"np\")\nnormalised = (state - pre[\"observation.state.mean\"]) / (pre[\"observation.state.std\"] + 1e-8)\nnoise = np.random.default_rng(0).standard_normal((1, 50, 32), dtype=np.float32)\n\nfeeds = {\"image0\": camera(frames[0]), \"image1\": camera(frames[1]),\n         \"image_mask\": np.ones((1, 2), bool),\n         \"lang_tokens\": tokens[\"input_ids\"].astype(np.int64),\n         \"lang_mask\": tokens[\"attention_mask\"].astype(bool),\n         \"state\": np.pad(normalised, (0, 24))[None].astype(np.float32), \"noise\": noise}\n(out,) = session.run(None, feeds)\nactions = out[0, :, :7] * post[\"action.std\"] + post[\"action.mean\"]\n\nprint(task)\nprint(actions.shape)  # (50, 7): the next 50 actions, 7 values each\nprint(actions[0])"
+ },
+ {
+  "slug": "pi05",
+  "format": "litert",
+  "language": "python",
+  "install": "pip install ai-edge-litert==2.5.1 transformers safetensors av pyarrow huggingface_hub\n# Accept the terms at https://huggingface.co/google/paligemma-3b-pt-224, then:\nhf auth login",
+  "code": "import av\nimport numpy as np\nimport pyarrow.parquet as pq\nfrom ai_edge_litert.compiled_model import CompiledModel\nfrom huggingface_hub import hf_hub_download\nfrom safetensors.numpy import load_file\nfrom transformers import AutoTokenizer\n\nfolder = \"/path/to/pi05-libero-litert/int8\"\n\ndef load(name):\n    return CompiledModel.from_file(f\"{folder}/{name}.tflite\")\n\n\ndef run(model, *values):  # inputs args_0, args_1, ... in order; returns the outputs in order\n    S = \"serving_default\"\n    inputs = {f\"args_{i}\": model.create_input_buffer_by_name(S, f\"args_{i}\")\n              for i in range(len(values))}\n    for i, value in enumerate(values):\n        inputs[f\"args_{i}\"].write(np.ascontiguousarray(value))\n    details = model.get_output_tensor_details(S)\n    outputs = {name: model.create_output_buffer_by_name(S, name) for name in details}\n    model.run_by_name(S, inputs, outputs)\n    return [outputs[name].read(int(np.prod(details[name][\"shape\"])), np.float32)\n            .reshape(details[name][\"shape\"]) for name in sorted(details)]\n\n\n# One observation: the first frame of the first episode of lerobot/libero.\n# On a robot these are its two camera frames ([height, width, 3] uint8 RGB),\n# its 8-value state and your instruction.\ndef libero(path):\n    return hf_hub_download(\"lerobot/libero\", path, repo_type=\"dataset\")\n\n\ndef first_frame(camera):\n    with av.open(libero(f\"videos/observation.images.{camera}/chunk-000/file-000.mp4\")) as video:\n        return next(video.decode(video=0)).to_ndarray(format=\"rgb24\")\n\n\nrow = pq.read_table(libero(\"data/chunk-000/file-000.parquet\")).slice(0, 1).to_pylist()[0]\ntasks = pq.read_table(libero(\"meta/tasks.parquet\")).to_pylist()\ntask = next(t[\"__index_level_0__\"] for t in tasks if t[\"task_index\"] == row[\"task_index\"])\nframes = [first_frame(\"image\"), first_frame(\"image2\")]\nstate = np.asarray(row[\"observation.state\"], np.float32)\n\n\ndef resize(x, height, width):  # bilinear, as torch's F.interpolate(align_corners=False)\n    def taps(n, m):\n        p = np.clip((np.arange(m) + 0.5) * n / m - 0.5, 0, n - 1)\n        i = p.astype(int)\n        return i, np.minimum(i + 1, n - 1), (p - i).astype(np.float32)\n\n    (i, i1, a), (j, j1, b) = taps(x.shape[0], height), taps(x.shape[1], width)\n    a, b = a[:, None, None], b[None, :, None]\n    top = x[i][:, j] * (1 - b) + x[i][:, j1] * b\n    bottom = x[i1][:, j] * (1 - b) + x[i1][:, j1] * b\n    return top * (1 - a) + bottom * a\n\n\ndef camera(frame, size=224):  # -> [1, 3, 224, 224] float32 in [-1, 1], padded evenly on both sides\n    x = np.asarray(frame, np.float32) / 255\n    ratio = max(x.shape[0], x.shape[1]) / size\n    x = resize(x, int(x.shape[0] / ratio), int(x.shape[1] / ratio))\n    top, left = (size - x.shape[0]) // 2, (size - x.shape[1]) // 2\n    out = np.zeros((size, size, 3), np.float32)\n    out[top:top + x.shape[0], left:left + x.shape[1]] = x\n    return (out * 2 - 1).transpose(2, 0, 1)[None]\n\n\npre = load_file(f\"{folder}/policy_preprocessor_step_2_normalizer_processor.safetensors\")\npost = load_file(f\"{folder}/policy_postprocessor_step_0_unnormalizer_processor.safetensors\")\nnormalised = (state - pre[\"observation.state.mean\"]) / (pre[\"observation.state.std\"] + 1e-8)\nbins = np.digitize(normalised, np.linspace(-1, 1, 257)[:-1]) - 1  # the state as 256 bins\ntext = task.strip().replace(\"_\", \" \").replace(\"\\n\", \" \")\nprompt = f\"Task: {text}, State: {' '.join(map(str, bins))};\\nAction: \"\ntokenizer = AutoTokenizer.from_pretrained(\"google/paligemma-3b-pt-224\", padding_side=\"right\")\ntokens = tokenizer(prompt, max_length=200, padding=\"max_length\", truncation=True,\n                   return_tensors=\"np\")\nprompt_mask = tokens[\"attention_mask\"].astype(np.float32)\nnoise = np.random.default_rng(0).standard_normal((1, 50, 32), dtype=np.float32)\n\nembed, vision, prefix, head = (load(name) for name in (\"embed\", \"vision\", \"prefix\", \"head\"))\nimage_embs = [run(vision, camera(frame))[0] for frame in frames]\n(lang,) = run(embed, tokens[\"input_ids\"].astype(np.int32))\n\n# Two cameras' 256 image tokens each, the empty third camera's zeros, then the 200 prompt tokens.\nembs = np.concatenate(image_embs + [np.zeros((1, 256, 2048), np.float32), lang], axis=1)\npad = np.concatenate([np.ones((1, 512)), np.zeros((1, 256)), prompt_mask], axis=1).astype(np.float32)\npositions = (np.cumsum(pad, axis=1) - 1).astype(np.float32)\noffset = np.array([pad.sum()], np.float32)\n\nkeys, values = run(prefix, embs, pad, positions)\n(out,) = run(head, keys, values, pad, offset, noise)\nactions = out[0, :, :7] * post[\"action.std\"] + post[\"action.mean\"]\n\nprint(task)\nprint(actions.shape)  # (50, 7): the next 50 actions, 7 values each\nprint(actions[0])"
+ },
+ {
+  "slug": "pi05",
+  "format": "onnx",
+  "language": "python",
+  "install": "pip install onnxruntime==1.32.0 transformers safetensors av pyarrow huggingface_hub\n# Accept the terms at https://huggingface.co/google/paligemma-3b-pt-224, then:\nhf auth login",
+  "code": "import av\nimport numpy as np\nimport onnxruntime as ort\nimport pyarrow.parquet as pq\nfrom huggingface_hub import hf_hub_download\nfrom safetensors.numpy import load_file\nfrom transformers import AutoTokenizer\n\nfolder = \"/path/to/pi05-libero-onnx/int8\"\n\ndef load(name):\n    return ort.InferenceSession(f\"{folder}/{name}.onnx\", providers=[\"CPUExecutionProvider\"])\n\n\n# One observation: the first frame of the first episode of lerobot/libero.\n# On a robot these are its two camera frames ([height, width, 3] uint8 RGB),\n# its 8-value state and your instruction.\ndef libero(path):\n    return hf_hub_download(\"lerobot/libero\", path, repo_type=\"dataset\")\n\n\ndef first_frame(camera):\n    with av.open(libero(f\"videos/observation.images.{camera}/chunk-000/file-000.mp4\")) as video:\n        return next(video.decode(video=0)).to_ndarray(format=\"rgb24\")\n\n\nrow = pq.read_table(libero(\"data/chunk-000/file-000.parquet\")).slice(0, 1).to_pylist()[0]\ntasks = pq.read_table(libero(\"meta/tasks.parquet\")).to_pylist()\ntask = next(t[\"__index_level_0__\"] for t in tasks if t[\"task_index\"] == row[\"task_index\"])\nframes = [first_frame(\"image\"), first_frame(\"image2\")]\nstate = np.asarray(row[\"observation.state\"], np.float32)\n\n\ndef resize(x, height, width):  # bilinear, as torch's F.interpolate(align_corners=False)\n    def taps(n, m):\n        p = np.clip((np.arange(m) + 0.5) * n / m - 0.5, 0, n - 1)\n        i = p.astype(int)\n        return i, np.minimum(i + 1, n - 1), (p - i).astype(np.float32)\n\n    (i, i1, a), (j, j1, b) = taps(x.shape[0], height), taps(x.shape[1], width)\n    a, b = a[:, None, None], b[None, :, None]\n    top = x[i][:, j] * (1 - b) + x[i][:, j1] * b\n    bottom = x[i1][:, j] * (1 - b) + x[i1][:, j1] * b\n    return top * (1 - a) + bottom * a\n\n\ndef camera(frame, size=224):  # -> [1, 3, 224, 224] float32 in [-1, 1], padded evenly on both sides\n    x = np.asarray(frame, np.float32) / 255\n    ratio = max(x.shape[0], x.shape[1]) / size\n    x = resize(x, int(x.shape[0] / ratio), int(x.shape[1] / ratio))\n    top, left = (size - x.shape[0]) // 2, (size - x.shape[1]) // 2\n    out = np.zeros((size, size, 3), np.float32)\n    out[top:top + x.shape[0], left:left + x.shape[1]] = x\n    return (out * 2 - 1).transpose(2, 0, 1)[None]\n\n\npre = load_file(f\"{folder}/policy_preprocessor_step_2_normalizer_processor.safetensors\")\npost = load_file(f\"{folder}/policy_postprocessor_step_0_unnormalizer_processor.safetensors\")\nnormalised = (state - pre[\"observation.state.mean\"]) / (pre[\"observation.state.std\"] + 1e-8)\nbins = np.digitize(normalised, np.linspace(-1, 1, 257)[:-1]) - 1  # the state as 256 bins\ntext = task.strip().replace(\"_\", \" \").replace(\"\\n\", \" \")\nprompt = f\"Task: {text}, State: {' '.join(map(str, bins))};\\nAction: \"\ntokenizer = AutoTokenizer.from_pretrained(\"google/paligemma-3b-pt-224\", padding_side=\"right\")\ntokens = tokenizer(prompt, max_length=200, padding=\"max_length\", truncation=True,\n                   return_tensors=\"np\")\nprompt_mask = tokens[\"attention_mask\"].astype(np.float32)\nnoise = np.random.default_rng(0).standard_normal((1, 50, 32), dtype=np.float32)\n\nembed, vision, prefix, step = (load(name) for name in (\"embed\", \"vision\", \"prefix\", \"step\"))\nimage_embs = [vision.run(None, {\"image\": camera(frame)})[0] for frame in frames]\n(lang,) = embed.run(None, {\"input_ids\": tokens[\"input_ids\"].astype(np.int64)})\n\n# Two cameras' 256 image tokens each, the empty third camera's zeros, then the 200 prompt tokens.\nembs = np.concatenate(image_embs + [np.zeros((1, 256, 2048), np.float32), lang], axis=1)\npad = np.concatenate([np.ones((1, 512)), np.zeros((1, 256)), prompt_mask], axis=1).astype(np.float32)\npositions = (np.cumsum(pad, axis=1) - 1).astype(np.float32)\noffset = np.array([pad.sum()], np.float32)\n\nkeys, values = prefix.run(None, {\"prefix_embs\": embs, \"pad_mask\": pad, \"position_ids\": positions})\nx, steps = noise, 10\ndt = -1.0 / steps\nfor k in range(steps):  # flow matching from t = 1 to 0, Euler steps\n    time = np.array([1.0 + k * dt], np.float32)\n    (v,) = step.run(None, {\"x\": x, \"time\": time, \"keys\": keys, \"values\": values,\n                           \"pad_mask\": pad, \"offset\": offset})\n    x = (x + np.float32(dt) * v).astype(np.float32)\nactions = x[0, :, :7] * post[\"action.std\"] + post[\"action.mean\"]\n\nprint(task)\nprint(actions.shape)  # (50, 7): the next 50 actions, 7 values each\nprint(actions[0])"
+ },
+ {
+  "slug": "whisper-tiny",
+  "format": "litert",
+  "language": "python",
+  "install": "pip install ai-edge-litert==2.5.1 transformers soundfile",
+  "code": "import numpy as np\nimport soundfile as sf\nfrom ai_edge_litert.compiled_model import CompiledModel\nfrom transformers import WhisperFeatureExtractor, WhisperTokenizer\n\nfolder = \"/path/to/whisper-tiny-litert-lm/fp16\"\nmodel = CompiledModel.from_file(f\"{folder}/model.tflite\")\nfeatures = WhisperFeatureExtractor.from_pretrained(folder)\ntokenizer = WhisperTokenizer.from_pretrained(folder)\n\n\ndef run(signature, feeds):\n    inputs = {}\n    for name, value in feeds.items():\n        inputs[name] = model.create_input_buffer_by_name(signature, name)\n        inputs[name].write(np.ascontiguousarray(value))\n    output = model.create_output_buffer_by_name(signature, \"output_0\")\n    model.run_by_name(signature, inputs, {\"output_0\": output})\n    shape = [int(n) for n in model.get_output_tensor_details(signature)[\"output_0\"][\"shape\"]]\n    return output.read(int(np.prod(shape)), np.float32).reshape(shape)\n\n\naudio, rate = sf.read(\"/path/to/clip.wav\", dtype=\"float32\")  # mono, 16 kHz, up to 30 seconds\nmel = features(audio, sampling_rate=rate, return_tensors=\"np\").input_features.astype(np.float32)\nhidden = run(\"encode\", {\"args_0\": mel})\n\nprompt = tokenizer.convert_tokens_to_ids(\n    [\"<|startoftranscript|>\", \"<|en|>\", \"<|transcribe|>\", \"<|notimestamps|>\"])\nend = tokenizer.convert_tokens_to_ids(\"<|endoftext|>\")\ntokens = list(prompt)\nwhile len(tokens) < 128:\n    n = len(tokens)\n    ids = np.zeros((1, 128), np.int32)\n    ids[0, :n] = tokens\n    mask = np.triu(np.full((128, 128), -1e9, np.float32), 1)\n    mask[:, n:] = -1e9\n    logits = run(\"decode\", {\"args_0\": hidden, \"args_1\": ids, \"args_2\": mask[None, None]})[0, n - 1]\n    token = int(np.argmax(logits[: end + 1]))  # words and the end, no timestamps\n    if token == end:\n        break\n    tokens.append(token)\nprint(tokenizer.decode(tokens[len(prompt):]))"
+ },
+ {
+  "slug": "whisper-tiny",
+  "format": "litert",
+  "language": "dart",
+  "install": "dependencies:\n  flutter_edge_ai: ^2.9.6\n  flutter_edge_ai_speech: ^0.8.1",
+  "code": "import 'dart:io';\nimport 'dart:typed_data';\n\nimport 'package:flutter/widgets.dart';\nimport 'package:flutter_edge_ai/flutter_edge_ai.dart';\nimport 'package:flutter_edge_ai_speech/flutter_edge_ai_speech.dart';\n\nFuture<void> main() async {\n  WidgetsFlutterBinding.ensureInitialized();\n  await FlutterEdgeAi.initialize(sttBackends: [LiteRtSttBackend()]);\n  await FlutterEdgeAi.installStt()\n      .modelFromFile('/path/to/whisper-tiny-litert-lm/fp16/model.tflite')\n      .tokenizerFromFile('/path/to/whisper-tiny-litert-lm/fp16/tokenizer.json')\n      .ofType(SttModelType.whisper)\n      .install();\n\n  final recognizer = await FlutterEdgeAi.getActiveStt(\n    preferredBackend: PreferredBackend.cpu,\n    language: 'en',\n  );\n  final wav = await File('/path/to/clip.wav').readAsBytes(); // mono, 16 kHz, 16 bit, up to 30 seconds\n  // The samples are the \"data\" chunk; each chunk is a name, a size and its bytes.\n  final sizes = ByteData.sublistView(wav);\n  var at = 12;\n  while (String.fromCharCodes(wav, at, at + 4) != 'data') {\n    at += 8 + (sizes.getUint32(at + 4, Endian.little) + 1) ~/ 2 * 2;\n  }\n  final size = sizes.getUint32(at + 4, Endian.little);\n  var end = at + 8 + size;\n  // A recording written to a pipe has 0 or 0xFFFFFFFF for its size.\n  if (size == 0 || end > wav.length) end = wav.length;\n  final samples = wav.sublist(at + 8, end);\n  print(await recognizer.transcribe(samples));\n  await recognizer.close();\n}"
+ },
+ {
+  "slug": "whisper-tiny",
+  "format": "litert",
+  "language": "typescript",
+  "install": "npm install @litertjs/core@2.6.0 @huggingface/transformers@4.4.0\n# model.tflite goes in the folder your site serves",
+  "code": "import { AutoFeatureExtractor, AutoTokenizer, read_audio } from '@huggingface/transformers';\nimport { loadAndCompile, loadLiteRt, Tensor } from '@litertjs/core';\n\nawait loadLiteRt('https://cdn.jsdelivr.net/npm/@litertjs/core@2.6.0/wasm/');\nconst model = await loadAndCompile('/model.tflite', { accelerator: 'wasm' });\nconst features = await AutoFeatureExtractor.from_pretrained('openai/whisper-tiny');\nconst tokenizer = await AutoTokenizer.from_pretrained('openai/whisper-tiny');\n\nconst audio = await read_audio('/clip.wav', 16000); // up to 30 seconds\nconst { input_features } = await features(audio);\nconst mel = new Tensor(input_features.data as Float32Array, input_features.dims);\nconst [hidden] = await model.run('encode', [mel]);\n\nconst prompt = tokenizer.encode('<|startoftranscript|><|en|><|transcribe|><|notimestamps|>', {\n  add_special_tokens: false,\n});\nconst [end] = tokenizer.encode('<|endoftext|>', { add_special_tokens: false });\nconst tokens = [...prompt];\nwhile (tokens.length < 128) {\n  const n = tokens.length;\n  const ids = new Int32Array(128);\n  ids.set(tokens);\n  const mask = new Float32Array(128 * 128).map((_, i) => {\n    const column = i % 128;\n    return column > Math.floor(i / 128) || column >= n ? -1e9 : 0;\n  });\n  const [output] = await model.run('decode', [\n    hidden, new Tensor(ids, [1, 128]), new Tensor(mask, [1, 1, 128, 128]),\n  ]);\n  const vocabulary = output.shape[2];\n  const logits = ((await output.data()) as Float32Array)\n    .subarray((n - 1) * vocabulary, (n - 1) * vocabulary + end + 1); // words and the end, no timestamps\n  const token = logits.indexOf(logits.reduce((a, b) => Math.max(a, b)));\n  output.delete();\n  if (token === end) break;\n  tokens.push(token);\n}\nconsole.log(tokenizer.decode(tokens.slice(prompt.length)));"
+ },
+ {
+  "slug": "whisper-tiny",
+  "format": "onnx",
+  "language": "python",
+  "install": "pip install onnxruntime-genai==0.20.0",
+  "code": "import onnxruntime_genai as og\n\nmodel = og.Model(\"/path/to/whisper-tiny-onnx-genai/cpu-int8\")\ntokenizer = og.Tokenizer(model)\nprompt = \"<|startoftranscript|><|en|><|transcribe|><|notimestamps|>\"\n\nparams = og.GeneratorParams(model)\nparams.set_search_options(max_length=128)\ngenerator = og.Generator(model, params)\naudios = og.Audios.open(\"/path/to/clip.wav\")  # up to 30 seconds\ngenerator.set_inputs(model.create_multimodal_processor()(prompt, audios=audios))\n\nstream = tokenizer.create_stream()\nwhile not generator.is_done():\n    generator.generate_next_token()\n    print(stream.decode(generator.get_next_tokens()[0]), end=\"\", flush=True)\nprint()"
+ },
+ {
+  "slug": "whisper-tiny",
+  "format": "onnx",
+  "language": "swift",
+  "install": "# On a Mac with Apple silicon, the program below as main.swift\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nswiftc main.swift -import-objc-header $G/include/ort_genai_c.h \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Xlinker -rpath -Xlinker $G/lib -Xlinker -rpath -Xlinker $O/lib\n./main",
+  "code": "import Foundation\n\nstruct GenAIError: Error { let message: String }\n\nfunc check(_ result: OpaquePointer?) throws {\n  guard let result else { return }\n  defer { OgaDestroyResult(result) }\n  throw GenAIError(message: String(cString: OgaResultGetError(result)))\n}\n\nfunc make<T>(_ create: (inout T?) -> OpaquePointer?) throws -> T {\n  var value: T?\n  try check(create(&value))\n  return value!\n}\n\nfunc run() throws {\n  let model = try make { OgaCreateModel(\"/path/to/whisper-tiny-onnx-genai/cpu-int8\", &$0) }\n  defer { OgaDestroyModel(model) }\n  let tokenizer = try make { OgaCreateTokenizer(model, &$0) }\n  defer { OgaDestroyTokenizer(tokenizer) }\n  let prompt = \"<|startoftranscript|><|en|><|transcribe|><|notimestamps|>\"\n\n  let params = try make { OgaCreateGeneratorParams(model, &$0) }\n  defer { OgaDestroyGeneratorParams(params) }\n  try check(OgaGeneratorParamsSetSearchNumber(params, \"max_length\", 128))\n  let generator = try make { OgaCreateGenerator(model, params, &$0) }\n  defer { OgaDestroyGenerator(generator) }\n  let processor = try make { OgaCreateMultiModalProcessor(model, &$0) }\n  defer { OgaDestroyMultiModalProcessor(processor) }\n  let audios = try make { OgaLoadAudio(\"/path/to/clip.wav\", &$0) }  // up to 30 seconds\n  defer { OgaDestroyAudios(audios) }\n  let inputs = try make { OgaProcessorProcessAudios(processor, prompt, audios, &$0) }\n  defer { OgaDestroyNamedTensors(inputs) }\n  try check(OgaGenerator_SetInputs(generator, inputs))\n\n  let stream = try make { OgaCreateTokenizerStream(tokenizer, &$0) }\n  defer { OgaDestroyTokenizerStream(stream) }\n  while !OgaGenerator_IsDone(generator) {\n    try check(OgaGenerator_GenerateNextToken(generator))\n    var next: UnsafePointer<Int32>?\n    var count = 0\n    try check(OgaGenerator_GetNextTokens(generator, &next, &count))\n    print(String(cString: try make { OgaTokenizerStreamDecode(stream, next![0], &$0) }), terminator: \"\")\n  }\n  print()\n}\n\ntry run()\nOgaShutdown()"
+ },
+ {
+  "slug": "whisper-tiny",
+  "format": "onnx",
+  "language": "kotlin",
+  "install": "// build.gradle.kts, with the jar from\n// github.com/microsoft/onnxruntime-genai/releases/tag/v0.20.0 in libs/\nimplementation(files(\"libs/onnxruntime-genai-0.20.0.jar\"))\nimplementation(\"com.microsoft.onnxruntime:onnxruntime:1.32.0\")",
+  "code": "import ai.onnxruntime.genai.*\n\nfun main() {\n  Model(\"/path/to/whisper-tiny-onnx-genai/cpu-int8\").use { model ->\n    Tokenizer(model).use { tokenizer ->\n      val prompt = \"<|startoftranscript|><|en|><|transcribe|><|notimestamps|>\"\n      GeneratorParams(model).use { params ->\n        params.setSearchOption(\"max_length\", 128.0)\n        Generator(model, params).use { generator ->\n          MultiModalProcessor(model).use { processor ->\n            Audios(\"/path/to/clip.wav\").use { audios ->  // up to 30 seconds\n              processor.processAudios(prompt, audios).use { generator.setInputs(it) }\n            }\n          }\n          tokenizer.createStream().use { stream ->\n            var count = generator.tokenCount()\n            while (!generator.isDone) {\n              generator.generateNextToken()\n              // The end token is not added to the sequence.\n              if (generator.tokenCount() > count) {\n                print(stream.decode(generator.getLastTokenInSequence(0)))\n              }\n              count = generator.tokenCount()\n            }\n          }\n          println()\n        }\n      }\n    }\n  }\n}"
+ },
+ {
+  "slug": "whisper-tiny",
+  "format": "onnx",
+  "language": "cpp",
+  "install": "# On a Mac with Apple silicon, the program below as main.cpp\nG=onnxruntime-genai-0.20.0-osx-arm64 O=onnxruntime-osx-arm64-1.32.0\ncurl -L https://github.com/microsoft/onnxruntime-genai/releases/download/v0.20.0/$G.tar.gz | tar xz\ncurl -L https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$O.tgz | tar xz\nclang++ -std=c++20 main.cpp -o main -I $G/include \\\n    -L $G/lib -lonnxruntime-genai -L $O/lib -lonnxruntime \\\n    -Wl,-rpath,$G/lib -Wl,-rpath,$O/lib\n./main",
+  "code": "#include <iostream>\n\n#include \"ort_genai.h\"\n\nint main() {\n  auto model = OgaModel::Create(\"/path/to/whisper-tiny-onnx-genai/cpu-int8\");\n  auto tokenizer = OgaTokenizer::Create(*model);\n  const char* prompt = \"<|startoftranscript|><|en|><|transcribe|><|notimestamps|>\";\n\n  auto params = OgaGeneratorParams::Create(*model);\n  params->SetSearchOption(\"max_length\", 128);\n  auto generator = OgaGenerator::Create(*model, *params);\n  auto processor = OgaMultiModalProcessor::Create(*model);\n  auto audios = OgaAudios::Load({\"/path/to/clip.wav\"});  // up to 30 seconds\n  auto inputs = processor->ProcessAudios(prompt, audios.get());\n  generator->SetInputs(*inputs);\n\n  auto stream = OgaTokenizerStream::Create(*tokenizer);\n  while (!generator->IsDone()) {\n    generator->GenerateNextToken();\n    std::cout << stream->Decode(generator->GetNextTokens()[0]) << std::flush;\n  }\n  std::cout << std::endl;\n}"
+ }
+]

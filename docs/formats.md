@@ -535,7 +535,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   `model.onnx.data`, the tokenizer files and the chat template (and, for a picture model,
   `vision.onnx`, `embeddings.onnx` and the processor's config), plus a `convert.json` with
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
-  flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
+  flutter_edge_ai's ONNX package runs ([Load it in your app](apps.md#load-it-in-your-app)). A folder
   that already exists is not written over.
 - **A `webgpu-fp16` or `webgpu-int8` folder adds up in float32.** Its `genai_config.json`
   sets the WebGPU provider's `enableMatmulFp32Accumulation` to `"1"` in every session, which

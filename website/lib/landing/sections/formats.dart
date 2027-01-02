@@ -236,9 +236,11 @@ class Formats extends StatelessComponent {
           Component.text('Android, iOS, macOS, Linux and Windows natively'),
           span(classes: 'qualifier', [
             Component.text(
-              ' — in flutter_edge_ai, web runs a .litertlm as a preview and '
-              "applies no LoRA file there; Google's JavaScript API is a "
-              'separate early preview, and litetune has run neither',
+              " — in a browser, Google's JavaScript API, an early preview, runs "
+              'a .litertlm: a prompt, a picture, a tool call or a sentence to a '
+              'vector; flutter_edge_ai runs one on the web as a preview. A LoRA '
+              "file is applied natively, by litertlm_dart and Google's Python "
+              'package',
             ),
           ]),
         ]),

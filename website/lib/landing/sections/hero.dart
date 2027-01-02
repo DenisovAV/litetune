@@ -25,8 +25,8 @@ import 'runtimes.dart';
 /// takes, the NPU for a file `convert litertlm --npu` compiled.
 ///
 /// The browser is deliberately not in the list. In flutter_edge_ai web is a
-/// preview that applies no LoRA file to a .litertlm, Google's JavaScript API
-/// is an early preview, and litetune has run a file in neither. Naming it up here
+/// preview that applies no LoRA file to a .litertlm, and Google's JavaScript API
+/// is an early preview. Naming it up here
 /// beside four that work would be the overclaim the qualifier below exists to
 /// prevent. It moves up when it works.
 class Hero extends StatelessComponent {

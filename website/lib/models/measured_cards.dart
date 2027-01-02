@@ -29,8 +29,9 @@ import 'model_logos.dart';
 /// jaspr_cli 0.23.1 `build_command.dart:320-325`). `formats` is what the
 /// page's title says litetune converts the checkpoint to ([ModelFormat]);
 /// `inputs` is what the model takes ([ModelInput]), in [ModelInput] order,
-/// and `output` what it gives ([ModelOutput]); the two give its badge
-/// ([ModelType.of]). They describe the model, not what litetune trains it on.
+/// and `output` what it gives ([ModelOutput]); the card and its page show the
+/// two ([ModelType.takesAndGives]). They describe the model, not what litetune
+/// trains it on.
 typedef MeasuredRun = ({
   String name,
   String slug,
@@ -65,8 +66,8 @@ enum ModelFormat {
   final String label;
 }
 
-/// What the model itself takes in, as its card's kind badge and its page's
-/// "Takes → gives" line say -- the checkpoint, not what litetune trains it on
+/// What the model itself takes in, as its card and its page's
+/// "takes → gives" line say -- the checkpoint, not what litetune trains it on
 /// today.
 ///
 /// For a language model and an embedding model, read from the checkpoint's
@@ -113,31 +114,22 @@ enum ModelOutput {
   final String label;
 }
 
-/// The one badge a card and a page carry: what kind of model it is, read
-/// off what it takes and gives ([of]), never written on a card, so a card
-/// cannot carry a kind its inputs and output contradict.
+/// The kinds of model a card can be, read off what it takes and gives
+/// ([of]). No page shows a kind: a card and a page say what the model takes and
+/// gives ([takesAndGives]), and a card whose inputs and output no kind has is
+/// refused there.
 ///
-/// [tts] and [embedding] are kinds no card is yet: a text-to-speech model,
-/// an embedding model of text alone. [stt] is a Whisper's
-/// (`SpeechModels`).
+/// [tts] is a kind no card is yet: a text-to-speech model. [stt] is a
+/// Whisper's (`SpeechModels`).
 enum ModelType {
-  llm('LLM', 'Large language model'),
-  multimodal('Multimodal', 'Multimodal model'),
-  vlm('VLM', 'Vision-language model'),
-  vla('VLA', 'Vision-language-action model'),
-  embedding('Embedding', 'Embedding model'),
-  multimodalEmbedding('Multimodal Embedding', 'Multimodal embedding model'),
-  stt('STT', 'Speech-to-text model'),
-  tts('TTS', 'Text-to-speech model');
-
-  const ModelType(this.label, this.spoken);
-
-  /// The badge's text.
-  final String label;
-
-  /// What a screen reader is told in place of [label]: the abbreviation
-  /// written out.
-  final String spoken;
+  llm,
+  multimodal,
+  vlm,
+  vla,
+  embedding,
+  multimodalEmbedding,
+  stt,
+  tts;
 
   /// The kind a model that takes [inputs] and gives [output] is, exactly as
   /// the switch below reads it:
@@ -155,8 +147,8 @@ enum ModelType {
   ///   (ACT, Diffusion Policy) is not called a VLA;
   /// - speech: [tts] from text alone.
   ///
-  /// Refused for a pairing no kind names, so a new card cannot go out with a
-  /// badge that says something its inputs do not.
+  /// Refused for a pairing no kind names, so a new card cannot go out with an
+  /// input or an output left out.
   static ModelType of(List<ModelInput> inputs, ModelOutput output) {
     final takes = inputs.toSet();
     final text = takes.contains(ModelInput.text);
@@ -189,60 +181,32 @@ enum ModelType {
   /// [run]'s kind.
   static ModelType ofRun(MeasuredRun run) => of(run.inputs, run.output);
 
-  /// "Text, Images → Text": what [run] takes and gives, for its page.
-  static String takesAndGives(MeasuredRun run) =>
-      '${[for (final input in run.inputs) input.label].join(', ')} '
-      '→ ${run.output.label}';
+  /// What [run] takes, and what it gives, as a card and its page word them:
+  /// the inputs as one list with a capital, "Text, images", and "text".
+  /// Refused where [of] refuses them.
+  static (String, String) _words(MeasuredRun run) {
+    ofRun(run);
+    final inputs = [
+      for (final input in run.inputs) input.label,
+    ].join(', ').toLowerCase();
+    return (
+      inputs.replaceRange(0, 1, inputs[0].toUpperCase()),
+      run.output.label.toLowerCase(),
+    );
+  }
 
-  /// The id of the popover a model page's badge opens ([badge]); one badge a
-  /// page. A card's badge opens one of its own ([cardPopoverId]).
-  static const popoverId = 'kind-name';
+  /// "Text, images → text": what [run] takes and gives, as text.
+  static String takesAndGives(MeasuredRun run) {
+    final (inputs, output) = _words(run);
+    return '$inputs → $output';
+  }
 
-  /// The CSS anchor name the badge whose popover is [id] gives itself: [id]
-  /// with every character a dashed ident does not take (the `.` a Hub id
-  /// can carry) made a hyphen.
-  static String anchorOf(String id) =>
-      '--${id.replaceAll(RegExp('[^A-Za-z0-9_-]'), '-')}';
-
-  /// The badge, its abbreviation the only thing shown: a button that opens
-  /// the written-out name ([spoken]) in the popover [id] (the HTML `popover`
-  /// attribute, no script). A screen reader is told that name as the
-  /// button's. On a card it sits outside the card's link, as a button inside
-  /// a link is not valid HTML, and above the link's overlay ([MeasuredCards]).
-  Component badge({String id = popoverId}) => span(classes: 'kind-wrap', [
-    button(
-      type: ButtonType.button,
-      classes: 'kind',
-      attributes: {
-        'popovertarget': id,
-        'style': 'anchor-name: ${anchorOf(id)}',
-      },
-      [
-        span(
-          attributes: const {'aria-hidden': 'true'},
-          [Component.text(label)],
-        ),
-        span(classes: 'visually-hidden', [Component.text(spoken)]),
-      ],
-    ),
-    span(
-      classes: 'kind-name',
-      attributes: {
-        'id': id,
-        'popover': '',
-        'style': 'position-anchor: ${anchorOf(id)}',
-      },
-      [Component.text(spoken)],
-    ),
-  ]);
-
-  /// [takesAndGives] as the page shows it: the arrow drawn and hidden from a
-  /// screen reader, which is told "to" in its place.
-  static List<Component> takesAndGivesComponents(MeasuredRun run) => [
-    Component.text([for (final input in run.inputs) input.label].join(', ')),
-    ...arrow('to'),
-    Component.text(run.output.label),
-  ];
+  /// [takesAndGives] as a card and a page show it: the arrow drawn and hidden
+  /// from a screen reader, which is told "to" in its place.
+  static List<Component> takesAndGivesComponents(MeasuredRun run) {
+    final (inputs, output) = _words(run);
+    return [Component.text(inputs), ...arrow('to'), Component.text(output)];
+  }
 
   /// An arrow between two words, drawn and hidden from a screen reader, which
   /// is told [said] in its place, as the page's back link hides its ←.
@@ -251,47 +215,9 @@ enum ModelType {
     span(classes: 'visually-hidden', [Component.text(' $said ')]),
   ];
 
-  /// The badge's rules besides the pill it shares with the family label
-  /// ([ModelFamily.styles]): the muted ink rather than a family's hue, so it
-  /// does not read as a second family.
+  /// The rule for the words [arrow] says.
   static List<StyleRule> get styles => [
-    css('.kind').styles(color: Brand.muted),
-    // A page's badge is a button, drawn as the pill a card's span is.
-    css('button.kind').styles(
-      raw: const {'background': 'none', 'cursor': 'pointer', 'margin': '0'},
-    ),
-    css('button.kind:focus-visible').styles(
-      raw: const {'outline': '2px solid currentColor', 'outline-offset': '2px'},
-    ),
-    // Under its badge where the browser anchors one element to another;
-    // elsewhere the popover keeps the browser's default, centred on the
-    // screen. Each badge names its own anchor in its `style`.
-    StyleRule.supports(
-      condition: '(anchor-name: --a)',
-      styles: [
-        css('.kind-name').styles(
-          raw: const {
-            'inset': 'auto',
-            'top': 'anchor(bottom)',
-            'left': 'anchor(left)',
-            'margin': '0.3rem 0 0',
-            'position-try-fallbacks': 'flip-block, flip-inline',
-          },
-        ),
-      ],
-    ),
-    // The written-out name, shown only once the badge is pressed.
-    css('.kind-name').styles(
-      raw: const {
-        'padding': '0.35rem 0.6rem',
-        'border': '1px solid var(--lt-line)',
-        'border-radius': '6px',
-        'background': 'var(--lt-surface)',
-        'color': 'var(--lt-body)',
-        'font-size': '0.85rem',
-      },
-    ),
-    // Read by a screen reader, not shown: the card's badge in words.
+    // Read by a screen reader, not shown.
     css('.visually-hidden').styles(
       raw: const {
         'position': 'absolute',
@@ -305,25 +231,8 @@ enum ModelType {
         'border': '0',
       },
     ),
-    css('.model-tags').styles(
-      display: Display.flex,
-      flexWrap: FlexWrap.wrap,
-      alignItems: AlignItems.center,
-      gap: Gap.all(0.35.rem),
-    ),
   ];
 }
-
-/// A card's or a page's family label and its kind ([ModelType]), on one line.
-/// [popover] is the id the kind badge's popover takes.
-Component modelTags(
-  MeasuredRun run, {
-  bool hidden = false,
-  String popover = ModelType.popoverId,
-}) => div(classes: 'model-tags', [
-  ModelFamily.of(run).tag(hidden: hidden),
-  ModelType.ofRun(run).badge(id: popover),
-]);
 
 /// The family a card's label names, read off the card's name.
 ///
@@ -392,9 +301,7 @@ enum ModelFamily {
   /// The label's rules, one hue per family ([Brand.familyColors]). Shared by
   /// the cards and the model pages.
   static List<StyleRule> get styles => [
-    // The pill, shared with the kind badge ([ModelType.styles]), which
-    // takes the muted ink where a label takes its family's hue.
-    css('.family, .kind').styles(
+    css('.family').styles(
       fontFamily: Brand.fontMono,
       fontSize: 0.72.rem,
       letterSpacing: 0.04.em,
@@ -600,18 +507,12 @@ class MeasuredCards extends StatelessComponent {
   static String slugFor(MeasuredRun model) =>
       'measured-${model.hubId.split('/').last.toLowerCase()}';
 
-  /// The id the popover of [model]'s card badge takes: unique on the page,
-  /// as each card is.
-  static String cardPopoverId(MeasuredRun model) => '${slugFor(model)}-kind';
-
-  /// A card: its labels, then the link to its page, which a `::after`
+  /// A card: its family label, then the link to its page, which a `::after`
   /// stretches over the whole card so a click anywhere on it follows the
-  /// link. The kind badge is a button and so cannot sit inside the link; it
-  /// sits before it, above the overlay, and opens its own popover. The link's
-  /// name is what it was when the whole card was the link: the model, its
-  /// kind written out, what was measured, and what opening it gets you.
+  /// link. The link's name is the model, what it takes and gives, what was
+  /// measured, and what opening it gets you.
   Component _card(MeasuredRun model) => article(classes: 'measured-card', [
-    modelTags(model, hidden: true, popover: cardPopoverId(model)),
+    ModelFamily.of(model).tag(hidden: true),
     a(classes: 'measured-card-link', href: pagePath(page, model), [
       // The family's logo, or its maker's ([ModelLogo]), beside the name.
       // A wordmark is as wide as a name, so it goes above the name, which
@@ -625,10 +526,11 @@ class MeasuredCards extends StatelessComponent {
           span(classes: 'measured-card-model', [Component.text(model.name)]),
         ],
       ),
-      // The badge is outside the link; this says the kind in its name.
-      span(classes: 'visually-hidden', [
-        Component.text(', ${ModelType.ofRun(model).spoken}'),
-      ]),
+      span(classes: 'visually-hidden', [Component.text(', ')]),
+      span(
+        classes: 'measured-card-takes',
+        ModelType.takesAndGivesComponents(model),
+      ),
       span(classes: 'measured-card-how', [Component.text(model.how)]),
       // What opening it gets you. It used to read `checkpoint`, which named
       // one row of the panel rather than the reason to open it.
@@ -783,11 +685,8 @@ class MeasuredCards extends StatelessComponent {
         'outline-offset': '2px',
       },
     ),
-    // The kind badge above the link's overlay, so a press opens the name
-    // rather than the page.
-    css(
-      '.measured-card .kind',
-    ).styles(raw: const {'position': 'relative', 'z-index': '1'}),
+    // What the model takes and gives, on a row of its own under the name.
+    css('.measured-card-takes').styles(color: Brand.body, fontSize: 0.875.rem),
     // The affordance, as a line of the card rather than a generated
     // `::after`: the old one hung off `summary` and its text was read out on
     // top of the platform's own expanded/collapsed announcement. A link needs

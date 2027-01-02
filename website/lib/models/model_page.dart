@@ -17,6 +17,8 @@ import 'model_intros.dart';
 import 'model_logos.dart';
 import 'models_page.dart';
 import 'robot_models.dart';
+import 'run_examples.dart';
+import 'run_it.dart';
 import 'speech_models.dart';
 
 /// One card of `/models` as a page of its own, under its tab:
@@ -172,7 +174,12 @@ class ModelPage extends StatelessComponent {
 
   /// The ids of the page's own headings, which no section of
   /// `MEASUREMENTS.md` may take.
-  static const ownIds = ['about-the-model', 'with-litetune', 'measured'];
+  static const ownIds = [
+    'about-the-model',
+    'with-litetune',
+    'run-it',
+    'measured',
+  ];
 
   /// The card's scorer and sample, for a page alone: a card's "the same 600
   /// held-out rows" means the rows the cards share, which a page does not
@@ -252,8 +259,10 @@ class ModelPage extends StatelessComponent {
           if (!shown.contains(homes.section(row.source)))
             homes.section(row.source),
     };
+    final hasExamples = !kNoRunExample.contains(run.slug);
     final toc = <PageHeading>[
       (level: 2, id: 'with-litetune', text: 'What litetune does with it'),
+      if (hasExamples) (level: 2, id: 'run-it', text: RunIt.title),
       (level: 2, id: 'measured', text: 'What litetune measured'),
       // The sections only: each is folded, and what is inside it shows
       // when it is opened.
@@ -273,7 +282,7 @@ class ModelPage extends StatelessComponent {
               Component.text('Models: ${entry.tab.label}'),
             ]),
           ]),
-          modelTags(run),
+          ModelFamily.of(run).tag(),
           h1(classes: 'model-page-title', [Component.text(heading)]),
           // On a wide screen the logo and the facts are a column beside the
           // description, as Hugging Face's sidebar is; on a phone they come
@@ -294,18 +303,18 @@ class ModelPage extends StatelessComponent {
                   ),
               ]),
               dl(classes: 'model-page-facts', [
-                dt([Component.text('Checkpoint')]),
-                dd(classes: 'model-page-id', [Component.text(run.hubId)]),
-                if (run.revision case final revision?) ...[
-                  dt([Component.text('Revision')]),
-                  dd(classes: 'model-page-id', [Component.text(revision)]),
-                ],
                 dt([
                   Component.text('The model takes'),
                   ...ModelType.arrow('and'),
                   Component.text('gives'),
                 ]),
                 dd(ModelType.takesAndGivesComponents(run)),
+                dt([Component.text('Checkpoint')]),
+                dd(classes: 'model-page-id', [Component.text(run.hubId)]),
+                if (run.revision case final revision?) ...[
+                  dt([Component.text('Revision')]),
+                  dd(classes: 'model-page-id', [Component.text(revision)]),
+                ],
                 dt([Component.text('litetune converts it to')]),
                 dd([
                   Component.text(
@@ -365,6 +374,13 @@ class ModelPage extends StatelessComponent {
               code([Component.text(capabilities.commands)]),
             ]),
           ]),
+          // `/models/<slug>#run-it` is the address other sites link.
+          if (hasExamples) ...[
+            h2(id: 'run-it', classes: 'model-page-heading', [
+              Component.text(RunIt.title),
+            ]),
+            RunIt(run: run),
+          ],
           h2(id: 'measured', classes: 'model-page-heading', [
             Component.text('What litetune measured'),
           ]),

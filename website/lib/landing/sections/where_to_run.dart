@@ -19,11 +19,11 @@ import '../../theme/brand.dart';
 ///   two signatures of a Whisper's LiteRT graph;
 /// - the Python package: Google's Python guide (`litert-lm-api`, the four
 ///   operating systems) and `envs.RUNTIME`, the wheel verify runs;
-/// - the C API: the v0.20.1 release's `litert_lm_c_api-1.1.0.zip` (libraries
+/// - the C API: the v0.21.0 release's `litert_lm_c_api-1.2.0.zip` (libraries
 ///   for Android, Linux, macOS and Windows, and the headers, `engine.h` among
-///   them) and MEASUREMENTS.md, *Through the C API in LiteRT-LM's release*.
-///   The link is the v0.20.1 tag: v0.20.2 carries no C API archive, and its
-///   notes say the archives remain on v0.20.1;
+///   them), which the model pages' C++ programs ran on. The card says
+///   nothing of a LoRA file: the run with one (MEASUREMENTS.md, *Through the C
+///   API in LiteRT-LM's release*) was the v0.20.1 release's library;
 /// - C++, Kotlin, Swift and the web: Google's guides, and the status each has
 ///   in the "Supported Language APIs" table of LiteRT-LM's README (v0.20.1)
 ///   and in the LiteRT-LM overview: C++ and Kotlin stable, Swift and
@@ -58,8 +58,9 @@ class WhereToRun extends StatelessComponent {
   /// The places, grouped by how a reader reaches them: Flutter and Dart,
   /// a language API, or no code at all. A card names every runtime it covers
   /// and links each, LiteRT-LM first. ONNX Runtime GenAI's APIs are its
-  /// README's table: Python, C#, C/C++ and Java ("requires build from
-  /// source") on Linux, Windows, Mac and Android, Objective-C on iOS.
+  /// README's table: Python, C#, C/C++ and Java on Linux, Windows, Mac and
+  /// Android, Objective-C on iOS. The libraries, the headers and the Java
+  /// jar are in its v0.20.0 release, which the model pages' programs ran on.
   static const groups = <({String heading, List<Place> places})>[
     (
       heading: 'Flutter and Dart',
@@ -110,13 +111,13 @@ class WhereToRun extends StatelessComponent {
         (
           name: 'C and C++',
           note:
-              "LiteRT-LM's C API, prebuilt in its v0.20.1 release, where it "
-              "applied a LoRA file on a Mac, and its C++ API; ONNX Runtime "
-              "GenAI's C/C++ API.",
+              "LiteRT-LM's C API, prebuilt in its v0.21.0 release, and its "
+              "C++ API; ONNX Runtime GenAI's C/C++ API, prebuilt in its "
+              'v0.20.0 release.',
           links: [
             (
               'LiteRT-LM C',
-              'https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1',
+              'https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.21.0',
             ),
             (
               'LiteRT-LM C++',
@@ -129,7 +130,7 @@ class WhereToRun extends StatelessComponent {
           name: 'Kotlin and Java',
           note:
               "LiteRT-LM's Kotlin API on Maven for Android and the JVM; ONNX "
-              "Runtime GenAI's Java API, built from source.",
+              "Runtime GenAI's Java API, a jar in its v0.20.0 release.",
           links: [
             (
               'LiteRT-LM',

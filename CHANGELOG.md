@@ -51,6 +51,8 @@ Newest first. Full notes for each release are on
 - `tune` takes `--epochs`, `--learning-rate`, `--batch-size`, `--seed` and `--max-seq-length` for an embedding model, and `--lora-dropout` for a Whisper, where it refused them; without them a run trains exactly as before (#259).
 - `tune` takes `--micro-batch-size` for a VLA policy and a Whisper, `--dtype` for GR00T and π0.5 (and `--dtype float32` for a Whisper), where it refused them, and says why it refuses `--max-seq-length` and `--lora-dropout` on a VLA split and `--max-seq-length` on a speech split (#259).
 - `tune` on an embedding model, a VLA split or a speech split refuses a flag it does not read when it is given as 0, such as `--lora-rank 0`, where it took the run without it (#259).
+- Model pages have *Run it in your app*: a short program for the model's file in Python, Dart, Swift, Kotlin, TypeScript and C++, by format, and the docs page *Load it in your app* lists them (#267).
+- Model cards and pages on the site say what a model takes and gives, such as `Text, images → text`, in place of a type badge (#267).
 - A structured-output contract, and a LoRA file's `generation`, gives `app_schema`, the form of its schema flutter_edge_ai's `ResponseFormat.jsonSchema` takes, where that differs (#271).
 - `bundle` prints a decision's Dart call as flutter_edge_ai 2.9.6 takes it, and for one scored on an Engine per option a call that has the model write the option's id; `contract.json` holds it as `decision.dart`, with `create_decider` only where the call is `createDecider` (#270).
 - A decision whose question, option id, description or `none_option` starts or ends with U+FEFF is refused, as Dart trims it off (#270).
