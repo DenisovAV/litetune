@@ -171,11 +171,11 @@ _VALUE_AFTER_NAME = re.compile(
     rf"|(?<![\w-])[\w-]{{0,40}}(?:password|secret|api[_-]?key|authorization)[\"']?"
     r"[^\S\r\n]+)"
     # A count or constant ends at a separator, a closing bracket or quote, whitespace or the end;
-    # at "." or ":" only before whitespace or the end, and at "/" only before another count, so
+    # at "." or ":" only before whitespace or the end, at "/" only before another whole count, so
     # `token=448.S3cret` and `token=12:S3cret` are values, not counts. A quoted one ends at its
     # own closing quote (`pad_token='0'`), so `token="2 words"` is a value too.
     r"""(?:(?P<literal>(?P<quote>["'`])?(?:-?\d+(?:\.\d+)?|true|false|null|None|True|False))"""
-    r"""(?(quote)(?=(?P=quote))|(?=[,;}\])\s`'"]|[.:](?:\s|$)|/\d|$))|(?=\S))"""
+    r"""(?(quote)(?=(?P=quote))|(?=[,;}\])\s`'"]|[.:](?:\s|$)|/\d+(?:\.\d+)?(?:[,;}\])\s`'"]|$)|$))|(?=\S))"""
 )
 # An authorization header's value is its scheme and everything after it (`token X`, `Digest
 # username="u", response="X"`): the rest of the line.

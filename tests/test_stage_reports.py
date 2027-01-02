@@ -1912,6 +1912,7 @@ def test_a_token_count_before_punctuation_keeps_its_line(line):
         "token=448.S3cretValue9xQ",
         "token=12:S3cretValue9xQ",
         "token=12/S3cretValue9xQ",
+        "token=12/9S3cretValue9xQ",
         'token="2 S3cretValue9xQ"',
         'token="2\'S3cretValue9xQ"',
     ],
