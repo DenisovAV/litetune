@@ -452,8 +452,8 @@ class OwnedRecord:
         self.dirs: list[str] = []
         self.run_id: str | None = None
         self.written_by: str | None = None
-        # Set for a folder claimed without its lock (`hold`): the first write creates the
-        # record only where there is none, so a second such run into the same folder fails.
+        # Set for a folder claimed with no record in it: the first write creates the record
+        # only where there is none, so a second run into the same folder fails, lock or not.
         self.create_only = False
 
     @property
@@ -594,7 +594,7 @@ class OwnedRecord:
 
     def write(self) -> None:
         """The record, through `write_owned`: a new file renamed over the old one; or, the first
-        time for a folder claimed without its lock (`create_only`), created where there is none."""
+        time for a folder claimed with no record (`create_only`), created where there is none."""
         data = json.dumps(self.as_dict(), indent=1).encode("utf-8")
         if self.create_only:
             make_owned_dir(self.root, self.root)
@@ -727,8 +727,9 @@ class OwnedFolder:
         if root.is_symlink() or (os.path.lexists(root) and not real_folder(root)):
             raise RecordRefused(f"{root} exists and is not a folder; name a new or empty folder")
         empty = cls(record=OwnedRecord(root, marker, accepts), files=files, folders=folders)
-        # Without the lock, only a record this run creates makes the folder its own.
-        empty.record.create_only = unheld is not None
+        # A folder with no record yet is this run's only by a record it creates itself, lock or
+        # not: a run that holds the lock may still meet one that could not take it.
+        empty.record.create_only = True
         if not real_folder(root):
             return empty
         held = sorted(entry.name for entry in root.iterdir())

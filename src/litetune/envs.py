@@ -170,7 +170,12 @@ _VALUE_AFTER_NAME = re.compile(
     # which ML text uses before words and counts (`_BARE_TOKEN` reads those).
     rf"|(?<![\w-])[\w-]{{0,40}}(?:password|secret|api[_-]?key|authorization)[\"']?"
     r"[^\S\r\n]+)"
-    r"""(?:(?P<literal>-?\d+(?:\.\d+)?|true|false|null|None|True|False)(?=[,}\])\s]|$)|(?=\S))"""
+    # A count or constant ends at a separator, a closing bracket or quote, whitespace or the end;
+    # at "." or ":" only before whitespace or the end, and at "/" only before another count, so
+    # `token=448.S3cret` and `token=12:S3cret` are values, not counts. A quoted one ends at its
+    # own closing quote (`pad_token='0'`), so `token="2 words"` is a value too.
+    r"""(?:(?P<literal>(?P<quote>["'`])?(?:-?\d+(?:\.\d+)?|true|false|null|None|True|False))"""
+    r"""(?(quote)(?=(?P=quote))|(?=[,;}\])\s`'"]|[.:](?:\s|$)|/\d|$))|(?=\S))"""
 )
 # An authorization header's value is its scheme and everything after it (`token X`, `Digest
 # username="u", response="X"`): the rest of the line.
@@ -210,7 +215,7 @@ def _masked_values(text: str) -> str:
 # A token's name and a space (`token X`, `HF_TOKEN X`, `"token" X`): masked, with the rest of the
 # line, when X looks like a value, so "token id 262144 is out of range", "12 tokens of 30 s" and
 # "end_of_image_token without a token_str" are quoted as they are.
-_BARE_TOKEN = re.compile(r"""(?im)(?<![\w-])(["']?[\w-]{0,40}tokens?["']?[^\S\r\n]+)(\S+)""")
+_BARE_TOKEN = re.compile(r"""(?im)(?<![\w-])(["']?[\w-]{0,40}tokens?["']?[^\S\r\n]+)([^\s:=]\S*)""")
 
 
 def _bare_tokens_masked(text: str) -> str:
@@ -312,8 +317,10 @@ def _masked_report(report: dict[str, Any], depth: int) -> dict[str, Any]:
 
 
 # A dict key that names a credential (`password`, `api_key`, `hf_token`, `Authorization`):
-# its value is hidden whole, whatever its type, unless it is a count or a constant.
+# its value is hidden whole, whatever its type; only a token's key (`max_tokens`) keeps a count
+# or a constant, as `_TOKEN_NAME` does in text. A password may be all digits.
 _SECRET_KEY = re.compile(rf"(?i)[\w.-]{{0,40}}{_CREDENTIAL_WORD}s?")
+_TOKEN_KEY = re.compile(r"(?i)[\w.-]{0,40}tokens?")
 _CONSTANT = re.compile(r"-?\d+(?:\.\d+)?|true|false|null|None|True|False")
 
 
@@ -328,7 +335,8 @@ def _masked_dict(value: dict[Any, Any], depth: int) -> dict[Any, Any]:
     out: dict[Any, Any] = {}
     for key, item in value.items():
         secret = isinstance(key, str) and _SECRET_KEY.fullmatch(key) is not None
-        said = "***" if secret and not _counted_or_constant(item) else _masked_words(item, depth)
+        kept = isinstance(key, str) and _TOKEN_KEY.fullmatch(key) and _counted_or_constant(item)
+        said = "***" if secret and not kept else _masked_words(item, depth)
         shown = _masked_words(key, depth)
         name, n = shown, 2
         while name in out:

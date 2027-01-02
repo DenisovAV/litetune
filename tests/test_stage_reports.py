@@ -1839,3 +1839,83 @@ def test_a_tower_types_report_too_deep_for_json_reads_in_one_line(tmp_path):
     artifact.write_bytes(b"x")
     said = tower_types.read(Deep(), artifact, "fp32", {})
     assert not said.passed and said.detail.startswith("the weight types could not be read")
+
+
+@pytest.mark.parametrize(
+    ("report", "shown"),
+    [
+        ({"password": 123456}, {"password": "***"}),
+        ({"api_key": True}, {"api_key": "***"}),
+        ({"secret": "2024"}, {"secret": "***"}),
+        ({"max_tokens": 512, "pad_tokens": None}, {"max_tokens": 512, "pad_tokens": None}),
+    ],
+)
+def test_only_a_token_key_keeps_a_count_or_a_constant(report, shown):
+    assert envs.masked_messages({"refused": report})["refused"] == shown
+    assert envs._masked_values("password=123456") == "password=***"
+
+
+def test_a_token_count_after_a_spaced_equals_sign_is_kept():
+    assert envs._masked_values("x token =1,details") == "x token =1,details"
+
+
+@pytest.mark.parametrize("first", ["unheld", "held"])
+def test_two_prepares_into_one_empty_folder_keep_the_first_record(tmp_path, monkeypatch, first):
+    # One prepare without the lock (a read-only cache), one with it: whichever installs first
+    # creates the record, and the other installs nothing.
+    out = tmp_path / "p"
+    blocker = tmp_path / "cache-file"
+    blocker.write_text("", encoding="utf-8")
+    writable = tmp_path / "cache"
+
+    def claim(held: bool) -> owned.OwnedFolder:
+        cache = writable if held else blocker / "cache"
+        monkeypatch.setenv("LITETUNE_CACHE_DIR", str(cache))
+        folder = owned.OwnedFolder.claim(
+            out, "litetune-prepare.json", files=("split.json", "rows.json")
+        )
+        owned.release_all()  # the other process does not share this one's hold
+        return folder
+
+    unheld, held = claim(False), claim(True)
+    a, b = (unheld, held) if first == "unheld" else (held, unheld)
+    (a.stage() / "split.json").write_text("a", encoding="utf-8")
+    a.install(["split.json"])
+    record = (out / "litetune-prepare.json").read_bytes()
+    # B writes a file A did not, so only the record stands between them.
+    (b.stage() / "rows.json").write_text("b", encoding="utf-8")
+    with pytest.raises(owned.InstallError, match="another litetune run claimed"):
+        b.install(["rows.json"])
+    assert (out / "litetune-prepare.json").read_bytes() == record
+    assert not (out / "rows.json").exists()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "max_new_tokens=448; the clip /data/a.wav is longer",
+        "tokens=448. The file /out/x.onnx was kept",
+        "num_tokens: 12/30 kept; dropped rows are listed in rows.json",
+        "Token is required (`token=True`), but no token found. You need to be logged in",
+        "max_tokens=448.",
+        "eos_token: 2: the template ends there",
+        "pad_token='0' kept",
+    ],
+)
+def test_a_token_count_before_punctuation_keeps_its_line(line):
+    assert envs._masked_values(line) == line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "token=448.S3cretValue9xQ",
+        "token=12:S3cretValue9xQ",
+        "token=12/S3cretValue9xQ",
+        'token="2 S3cretValue9xQ"',
+        'token="2\'S3cretValue9xQ"',
+    ],
+)
+def test_a_count_run_into_a_value_is_still_masked(line):
+    said = envs._masked_values(line)
+    assert "S3cret" not in said, said
