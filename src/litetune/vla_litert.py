@@ -283,9 +283,14 @@ def off_grid_rule() -> dict[str, Any]:
 FROM_FLAG: Final = int4_gptq.FROM_FLAG
 FROM_TUNE: Final = int4_gptq.FROM_TUNE
 GPTQ_FLOAT_DIR: Final = "_float_gptq"
-# The key a multi-graph script's answer carries while int4 by GPTQ is still running: the recipes
-# not answered yet (`recipes_then_int4`). The host reads such an answer after a timeout.
+# The keys a multi-graph script's answer carries while it is still building (`recipes_then_int4`):
+# the int4 recipes by GPTQ not answered yet, and the other recipes not answered yet; the ONNX
+# scripts' `recipes_in_turn` writes the second alone. The host reads such an answer after a timeout
+# or a kill (`answer_before_gptq`).
 PENDING_INT4: Final = "pending_int4"
+PENDING_RECIPES: Final = "pending_recipes"
+# The phase of a recipe the script ended before it answered: not the policy's.
+NOT_BUILT_PHASE: Final = "ended"
 
 
 def resolve(recipe: str) -> str:
@@ -1047,41 +1052,56 @@ def unbuilt_int4(
     return int4_record(got, calibration)
 
 
-def answer_before_gptq(path: Path, why: str, recipes: Sequence[str]) -> dict[str, Any] | None:
+def answer_before_gptq(path: Path, said: str, recipes: Sequence[str]) -> dict[str, Any] | None:
     """The answer a multi-graph script left when it did not end normally (a timeout, a crash, a
-    kill), so that what it built is still checked and published as usual. Either the answer it
-    wrote before GPTQ (`recipes_then_int4`): the recipes it built, and each int4 recipe it had
-    not reached answered as GPTQ unfinished for `why`. Or its final answer, renamed into place
-    before the end: taken as it is when it answers every recipe in `recipes`, the
-    names in the script's spec. None otherwise, so the run is as unanswered as before."""
+    kill; `said` is how it ended), so that what it built is still checked and published as usual.
+    Either an answer it wrote while building (`recipes_then_int4`): the recipes it answered, each
+    other recipe it had not answered (`PENDING_RECIPES`) answered as not built, and each int4
+    recipe by GPTQ (`PENDING_INT4`) as GPTQ unfinished. Or its final answer, renamed into place
+    before the end, taken as it is. Either only when it then answers every recipe in `recipes`,
+    the names in the script's spec; None otherwise, so the run is as unanswered as before."""
     try:
         answer = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(answer, dict) or not isinstance(answer.get("recipes"), dict):
         return None
-    if PENDING_INT4 not in answer:
-        built = answer["recipes"]
-        whole = bool(recipes) and all(isinstance(built.get(name), dict) for name in recipes)
-        return answer if whole else None
-    pending = answer.pop(PENDING_INT4)
-    if not isinstance(pending, list) or not pending:
-        return None
-    for name in pending:
-        answer["recipes"][str(name)] = {
+    pending: dict[str, list[str]] = {}
+    for key in (PENDING_RECIPES, PENDING_INT4):
+        if key in answer:
+            names = answer.pop(key)
+            if not isinstance(names, list):
+                return None
+            pending[key] = [str(name) for name in names]
+    built = answer["recipes"]
+    unbuilt = pending.get(PENDING_RECIPES, [])
+    for name in unbuilt:
+        built[name] = {"ok": False, "phase": NOT_BUILT_PHASE, "reason": not_built(said)}
+    # GPTQ runs after every other recipe: with one still unanswered, it had not started.
+    why = not_built(said, before_gptq=True) if unbuilt else gptq_did_not_end(said)
+    for name in pending.get(PENDING_INT4, []):
+        built[name] = {
             "ok": False,
             "phase": "gptq",
             "reason": why,
             "int4_weights": {"method": int4_gptq.GPTQ_UNFINISHED, "reason": why},
         }
-    return answer
+    whole = bool(recipes) and all(isinstance(built.get(name), dict) for name in recipes)
+    return answer if whole else None
+
+
+def not_built(said: str, before_gptq: bool = False) -> str:
+    """Why a recipe is not written when the script ended before it answered it
+    (`answer_before_gptq`)."""
+    return f"not built: the script ended{' before GPTQ started' if before_gptq else ''} ({said})"
 
 
 def gptq_did_not_end(said: str) -> str:
-    """Why int4 is not written when the script ended during GPTQ (`answer_before_gptq`)."""
+    """Why int4 is not written when the script ended during GPTQ or during int4's build after it
+    (its quantization and check), every other recipe answered (`answer_before_gptq`)."""
     return (
-        f"GPTQ did not end: {said}. The other recipes were built before GPTQ started and are "
-        "written as usual"
+        f"GPTQ or the int4 build did not end: {said}. The other recipes were built before GPTQ "
+        "started and are checked as usual"
     )
 
 
@@ -2338,6 +2358,7 @@ __all__ = [
     "unbuilt_int4",
     "answer_before_gptq",
     "gptq_did_not_end",
+    "not_built",
 ]
 
 
@@ -2585,22 +2606,38 @@ def from_constants(model, sub):
     made_by = {}
     for o in range(sub.OperatorsLength()):
         op = sub.Operators(o)
-        made_by[op.Outputs(0)] = [op.Inputs(i) for i in range(op.InputsLength())]
+        for k in range(op.OutputsLength()):
+            made_by[op.Outputs(k)] = [op.Inputs(i) for i in range(op.InputsLength())]
     known = {}
 
-    def constant(index, seen=()):
-        if index in known:
-            return known[index]
+    def holds_data(index):
         tensor = sub.Tensors(index)
         data = model.Buffers(tensor.Buffer()) if tensor.Buffer() > 0 else None
-        if data is not None and (data.DataLength() > 0 or data.Offset() > 1):
-            got = True
-        elif index not in made_by or index in seen:
-            got = False
-        else:
-            got = all(constant(i, (*seen, index)) for i in made_by[index] if i >= 0)
-        known[index] = got
-        return got
+        return data is not None and (data.DataLength() > 0 or data.Offset() > 1)
+
+    def constant(index):
+        # Depth first on an explicit stack, a graph's chain of ops being as deep as it is long:
+        # each tensor is first opened (its inputs pushed), then, when they are known, decided.
+        # One reached again while still open is on a cycle, which no constant closes: decided
+        # then, from inputs not yet known taken as not constant.
+        stack, opened = [index], set()
+        while stack:
+            at = stack[-1]
+            if at in known:
+                stack.pop()
+                continue
+            inputs = [i for i in made_by.get(at, ()) if i >= 0]
+            if at not in opened:
+                opened.add(at)
+                if holds_data(at):
+                    known[at] = True
+                elif at not in made_by:
+                    known[at] = False
+                else:
+                    stack.extend(i for i in inputs if i not in known)
+                continue
+            known[at] = all(known.get(i, False) for i in inputs)
+        return known[index]
 
     return constant
 
@@ -4258,7 +4295,7 @@ def int4_from_gptq(spec, entry, np, gptq, graphs_answer, out_dir, vanishing_of):
             block["generated"] = build_graph(entry, src, dst, entry["gptq"]["readback"], g,
                                              vanishing_of, block,
                                              (off, entry["gptq"]["off_grid_rule"]))
-            files.append((str(dst), off["ops"], multiples_of(off)))
+            files.append((str(dst), off["rounded"], multiples_of(off)))
     except Stopped as exc:
         if exc.phase != "quantize":
             raise
@@ -4446,9 +4483,10 @@ def graphs_gptq_record(started, frames, account, report, grid, extra=None):
             "seconds": time.time() - started, **report, **(extra or {})}
 
 
-# The key of an answer written before GPTQ, the int4 recipes still to come (the host's
-# vla_litert.PENDING_INT4).
+# The keys of an answer written while the recipes are built: the int4 recipes by GPTQ and the
+# other recipes still to come (the host's vla_litert.PENDING_INT4 and PENDING_RECIPES).
 PENDING_INT4 = "pending_int4"
+PENDING_RECIPES = "pending_recipes"
 
 
 def write_answer(spec, answer):
@@ -4469,10 +4507,35 @@ def gptq_will_run(spec):
     return bool(spec.get("calibration")) and any(e.get("gptq") for e in spec["recipes"])
 
 
+def recipes_in_turn(spec, answer, one):
+    """Every recipe of the spec in its order, the answer written after each with the recipes
+    still to come under `PENDING_RECIPES`: a run that ends during one leaves those before it
+    answered for the host to publish. For the ONNX scripts, whose GPTQ runs before every recipe.
+    `one(entry)` builds one recipe."""
+    import gc
+
+    names = [e["name"] for e in spec["recipes"]]
+    for i, entry in enumerate(spec["recipes"]):
+        try:
+            answer["recipes"][entry["name"]] = one(entry)
+        except Stopped as exc:
+            answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
+                                                "reason": str(exc)}
+        gc.collect()
+        rest = names[i + 1:]
+        if rest:
+            answer[PENDING_RECIPES] = rest
+        else:
+            answer.pop(PENDING_RECIPES, None)
+        write_answer(spec, answer)
+    return answer
+
+
 def recipes_then_int4(spec, answer, one, make_gptq):
-    """Every recipe but int4 by GPTQ first, then the answer written with int4's names under
-    `PENDING_INT4`, then GPTQ and int4. A run that ends during GPTQ leaves the other recipes
-    answered for the host to publish. `one(entry, gptq)` builds one recipe;
+    """Every recipe but int4 by GPTQ first, the answer written after each with the recipes still
+    to come under `PENDING_RECIPES` and int4's names under `PENDING_INT4`, then GPTQ and int4. A
+    run that ends during a recipe, during GPTQ or during int4's build after it leaves the recipes
+    answered before it for the host to publish. `one(entry, gptq)` builds one recipe;
     `make_gptq()` runs GPTQ. No file is made for an int4 GPTQ did not finish."""
     import gc
 
@@ -4487,12 +4550,19 @@ def recipes_then_int4(spec, answer, one, make_gptq):
             gc.collect()
 
     later = [e for e in spec["recipes"] if e.get("gptq")]
-    for entry in spec["recipes"]:
-        if not entry.get("gptq"):
-            answer["recipes"][entry["name"]] = run(entry, None)
+    first = [e for e in spec["recipes"] if not e.get("gptq")]
+    if later:
+        answer[PENDING_INT4] = [e["name"] for e in later]
+    for i, entry in enumerate(first):
+        answer["recipes"][entry["name"]] = run(entry, None)
+        rest = [e["name"] for e in first[i + 1:]]
+        if rest:
+            answer[PENDING_RECIPES] = rest
+        else:
+            answer.pop(PENDING_RECIPES, None)
+        write_answer(spec, answer)
     if not later:
         return answer
-    answer[PENDING_INT4] = [e["name"] for e in later]
     write_answer(spec, answer)
     gptq = None
     if gptq_will_run(spec):
@@ -4960,13 +5030,14 @@ def off_grid_fully_connected(np, core, path, grid, block):
         return hashlib.sha256(np.ascontiguousarray(array, np.float32).tobytes()).digest()
 
     weights, present, multiples = {}, set(), []
-    named = {}
+    named, op_names = {}, collections.Counter()
     for g in range(model.SubgraphsLength()):
         sub = model.Subgraphs(g)
         for o in range(sub.OperatorsLength()):
             op = sub.Operators(o)
             if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
                 continue
+            op_names[(g, sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace"))] += 1
             if op.InputsLength() < 2 or op.Inputs(1) < 0:
                 continue
             tensor = sub.Tensors(op.Inputs(1))
@@ -4993,7 +5064,7 @@ def off_grid_fully_connected(np, core, path, grid, block):
                 "tensor": tensor.Name().decode("utf-8", "replace"), "shape": shape, "ops": [],
                 "values": np.frombuffer(np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(),
                                         dtype=np.float32).reshape(shape)})
-            entry["ops"].append(sub.Tensors(op.Outputs(0)).Name().decode())
+            entry["ops"].append((g, sub.Tensors(op.Outputs(0)).Name().decode()))
     present.update(digest(e["values"]) for e in weights.values())
     on_grid = {digest(v) for v in grid.values()}
     off = []
@@ -5016,7 +5087,10 @@ def off_grid_fully_connected(np, core, path, grid, block):
                 closest = {"closest": name, "scale": scale, "residual": residual}
         off.append({"tensor": entry["tensor"], "shape": entry["shape"], "ops": entry["ops"],
                     **(closest or {"closest": None})})
-    ops = sorted({s for e in off for s in e["ops"]})
+    # The int4 rule selects the ops by name, in every graph (`regex`); the check counts as
+    # rounded only those of the graph the float file has them in (`rounded`).
+    rounded = sorted({at for e in off for at in e["ops"]})
+    ops = sorted({name for _, name in rounded})
     shapes = collections.Counter("x".join(map(str, e["shape"])) for e in off)
     regex = ("^(?:" + "|".join(re.escape(n) for n in ops) + ");$") if ops else None
     # A weight no multiple of a GPTQ weight (relative residual over 1e-3, `absent_explained`'s
@@ -5026,8 +5100,13 @@ def off_grid_fully_connected(np, core, path, grid, block):
     # A name two weights of one graph carry binds no constant to either (`multiples_of`).
     ambiguous = [{"subgraph": g, "tensor": n} for (g, n), held in sorted(named.items())
                  if len(held) > 1]
+    # An op is known across files by its output's name (`multiples`' "op", `ops`): a name two
+    # fully connected ops of one graph carry says of neither which weight it read.
+    ops_not_unique = [{"subgraph": g, "op": n} for (g, n), k in sorted(op_names.items())
+                      if k > 1]
     return {"select": "off_grid", "block": block, "ops": ops, "weights": len(off),
             "not_multiple": not_multiple, "multiples": multiples, "ambiguous": ambiguous,
+            "ops_not_unique": ops_not_unique, "rounded": [list(at) for at in rounded],
             "weight_shapes": dict(sorted(shapes.items())), "regex": regex,
             "tensors": [{k: v for k, v in e.items() if k != "ops"} | {"ops": len(e["ops"])}
                         for e in off],
@@ -5062,7 +5141,10 @@ def multiples_of(off):
     "not_bound", [(subgraph, tensor)]: a fold no one weight can be held to, which refuses the
     file. Each op that read a folded weight (a multiple's "op", its output's name) is listed under
     "consumers", {(subgraph, op): {"tensor", "factors": {weight: [factors]}}}: in the int4 file
-    that op must read a weight matched at one of those factors (`_file_readings`)."""
+    that op must read a weight matched at one of those factors (`_file_readings`). The ops whose
+    name two fully connected ops of a graph carry ("ops_not_unique") are listed under
+    "ops_not_unique", [(subgraph, op)]: such a name that the check would hold to anything refuses
+    the file (`_file_readings`), as no one op can be told by it."""
     out = {}
     consumers = {}
     for m in (off or {}).get("multiples") or ():
@@ -5082,6 +5164,10 @@ def multiples_of(off):
         out[key] = None
     if unbound:
         out["not_bound"] = sorted(unbound)
+    repeated = sorted({(int(a.get("subgraph", 0)), str(a.get("op")))
+                       for a in (off or {}).get("ops_not_unique") or ()})
+    if repeated:
+        out["ops_not_unique"] = repeated
     return out
 
 
@@ -5131,7 +5217,8 @@ def grid_check_files(np, core, files, grid, block):
     one graph holds is not absent for being missing from another (`core.match_exact`). In each
     file, those in blocks of `block` are compared as they are, the channelwise ones by their
     integers (`channelwise_reading`, under "channelwise"). Weights another rule wrote (int8)
-    are counted, not compared, and so are those of `rounded_ops`, the off-grid ones the int4
+    are counted, not compared, and so are those of `rounded_ops`, (subgraph, op name) pairs
+    (`rounded_at`), the off-grid ones the int4
     rule rounded (`off_grid_fully_connected`); an int4 weight in blocks of another size, or
     with scales that are not float16 one per row and block, or a channelwise one whose scales
     are not one a row, or not finite and positive, is listed under `not_int4_block32`; an op
@@ -5147,7 +5234,11 @@ def grid_check_files(np, core, files, grid, block):
     listed under `not_int4_block32` ("fold_not_found", "fold_not_bound"); so is each op that
     read a folded weight in the float file and here reads none matched at its constant
     ("fold_not_read": a second copy of a shared weight left unfolded reads GPTQ's values at 1,
-    no duplicate of the folded one)."""
+    no duplicate of the folded one), and each op that read the weight as GPTQ wrote it in the
+    float file and here reads it matched at a folded constant ("fold_read_unfolded"). An op is
+    known across the files by its output's name, so a name two fully connected ops of a graph
+    carry, in either file, that any of these holds to a fold or to the int4 rule's rounding is
+    listed there too ("op_name_not_unique"), not matched to one of the ops."""
     from ai_edge_litert import schema_py_generated as schema
 
     shipped, other = [], []
@@ -5157,7 +5248,7 @@ def grid_check_files(np, core, files, grid, block):
     by_other_rules = collections.Counter()
     rounded = 0
     for path, rounded_ops, *factors in files:
-        got = _file_readings(np, core, schema, path, grid, block, set(rounded_ops), taken,
+        got = _file_readings(np, core, schema, path, grid, block, rounded_at(rounded_ops), taken,
                              rows_report, (factors or [None])[0] or {})
         shipped += got["shipped"]
         other += [o for o in got["other"] if o not in other]
@@ -5172,6 +5263,18 @@ def grid_check_files(np, core, files, grid, block):
     report["channelwise"] = rows_report
     report.pop("pairs", None)
     return report
+
+
+def rounded_at(rounded_ops):
+    """`grid_check_files`' rounded ops as a set of (subgraph, op name): an op is known by its
+    output's name within its graph only (`off_grid_fully_connected`'s "rounded"). A bare name,
+    which would count an op of that name in any graph as rounded, is refused."""
+    out = set()
+    for at in rounded_ops or ():
+        if isinstance(at, str) or len(at) != 2:
+            raise TypeError(f"a rounded op is (subgraph, name), not {at!r}")
+        out.add((int(at[0]), str(at[1])))
+    return out
 
 
 def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows_report,
@@ -5190,6 +5293,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
     # channelwise int4 weight was matched at.
     held_folds = set()
     op_reads, read_as_fold, fold_of_buffer = {}, {}, {}
+    op_names = collections.Counter()
     first_reading, differ = {}, []
     by_other_rules = collections.Counter()
     rounded = 0
@@ -5211,6 +5315,8 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
                 continue
             if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
                 continue
+            op_name = sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace")
+            op_names[(g, op_name)] += 1
             if op.InputsLength() < 2 or op.Inputs(1) < 0:
                 continue
             moved = []
@@ -5218,8 +5324,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             if index is None:
                 continue
             tensor = sub.Tensors(index)
-            op_reads[(g, sub.Tensors(op.Outputs(0)).Name().decode("utf-8", "replace"))] = (
-                g, index)
+            op_reads.setdefault((g, op_name), []).append((g, index))
             if moved and tensor.Type() == schema.TensorType.INT4:
                 # An int4 constant read through a TRANSPOSE or RESHAPE: the audit counts it a
                 # linear weight, and its values as the op reads them are not compared here.
@@ -5242,7 +5347,7 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             seen.add((g, tensor.Buffer()))
             # The int4 rule's own: int4 in blocks of `block` read like any other, its values the
             # quantizer's, so not compared with GPTQ's.
-            by_rule = sub.Tensors(op.Outputs(0)).Name().decode() in rounded_ops
+            by_rule = (g, op_name) in rounded_ops
             if by_rule and details is None:
                 bad = {"tensor": name, "rounded_by_rule": True, "block": None,
                        "type": int(tensor.Type())}
@@ -5338,15 +5443,41 @@ def _file_readings(np, core, schema, path, grid, block, rounded_ops, taken, rows
             other.append({"tensor": key[1], "subgraph": key[0], "fold_not_found": True})
     for g, name in (factors or {}).get("not_bound") or ():
         other.append({"tensor": name, "subgraph": g, "fold_not_bound": True})
+    # An op is known across the two files by its output's name only: a name two fully connected
+    # ops of a graph carry, in either file, that the check holds to a fold (a consumer, or an op
+    # here reading a folded weight) or to the int4 rule's rounding, is refused, not matched to
+    # one of the ops.
+    consumers = (factors or {}).get("consumers") or {}
+
+    def folded(at):
+        factor = read_as_fold.get(at, (None, None))[1]
+        return factor is not None and abs(factor - 1.0) > 1e-4
+
+    repeated = {k for k, n in op_names.items() if n > 1} | {
+        tuple(k) for k in (factors or {}).get("ops_not_unique") or ()}
+    held_to = set(consumers) | {k for k, ats in op_reads.items() if any(map(folded, ats))}
+    ambiguous = sorted(k for k in repeated if k in held_to or k in rounded_ops)
+    for g, op_name in ambiguous:
+        other.append({"subgraph": g, "op": op_name, "op_name_not_unique": True})
     # Every op that read a folded weight in the float file reads, here, a weight matched at one
     # of its constants: a second copy of the weight left unfolded (GPTQ's values at 1) is no
     # duplicate of the folded one.
-    for (g, op_name), reader in sorted(((factors or {}).get("consumers") or {}).items()):
-        weight, factor = read_as_fold.get(op_reads.get((g, op_name)), (None, None))
+    for (g, op_name), reader in sorted(consumers.items()):
+        if (g, op_name) in ambiguous:
+            continue
+        weight, factor = read_as_fold.get((op_reads.get((g, op_name)) or [None])[0],
+                                          (None, None))
         if factor is None or not any(abs(factor / c - 1.0) <= 1e-4
                                      for c in reader["factors"].get(weight, ())):
             other.append({"tensor": reader["tensor"], "subgraph": g, "op": op_name,
                           "fold_not_read": True})
+    # And the other way: an op that read the weight as GPTQ wrote it in the float file reads no
+    # folded copy here, or it computes what the float file did not.
+    for (g, op_name), ats in sorted(op_reads.items()):
+        at = ats[0]
+        if (g, op_name) not in ambiguous and folded(at) and (g, op_name) not in consumers:
+            other.append({"tensor": model.Subgraphs(at[0]).Tensors(at[1]).Name().decode(
+                "utf-8", "replace"), "subgraph": g, "op": op_name, "fold_read_unfolded": True})
     return {"shipped": shipped, "other": other, "differ": differ,
             "by_other_rules": by_other_rules, "rounded": rounded}
 
@@ -5472,7 +5603,7 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
                           f"{str(exc)[:600]}"})
         else:
             held = phase("audit", lambda: grid_check(
-                np, core, out, gptq["grid"], entry["weight_block"], off["ops"],
+                np, core, out, gptq["grid"], entry["weight_block"], off["rounded"],
                 multiples_of(off)))
             # A weight the converter scaled is in the grid under its scaled name as well
             # (`rescale_off_grid`), and `grid_check` looks for that one too.
@@ -5716,6 +5847,7 @@ GPTQ_FILE_SOURCE: Final = script_functions(
         "absent_explained",
         "grid_check",
         "grid_check_files",
+        "rounded_at",
         "_file_readings",
         "channelwise_reading",
     ),

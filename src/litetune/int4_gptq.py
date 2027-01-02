@@ -1687,6 +1687,16 @@ class BundleCheck:
     observed: dict[str, Any] = field(default_factory=dict)
 
 
+def _first_named(entry: Mapping[str, Any]) -> str:
+    """What a `not_int4_block32` entry is about: its tensor, or the op an entry about an op
+    (an output name two ops share, "op_name_not_unique") names instead."""
+    if entry.get("tensor") is not None:
+        return str(entry["tensor"])
+    if entry.get("op") is not None:
+        return f"op {entry['op']} (graph {entry.get('subgraph', 0)})"
+    return "an entry that names no tensor"
+
+
 def head_int8_expected(weights: Int4Weights) -> dict[str, Any] | None:
     """The output projection the bundle is to store at int8 per channel, from the GPTQ step's
     report (`HEAD_INT8_METHOD`): its name, the module the exporter names its weight by, and its
@@ -1739,7 +1749,7 @@ def judge(report: dict[str, Any], writer: str = "the GPTQ step") -> BundleCheck:
         return BundleCheck(
             False,
             f"{len(other)} fully connected weights in the bundle are not int4 in blocks of 32 "
-            f"(first: {other[0].get('tensor')}), where GPTQ put every one on that grid",
+            f"(first: {_first_named(other[0])}), where GPTQ put every one on that grid",
             summary,
         )
     if unmatched:

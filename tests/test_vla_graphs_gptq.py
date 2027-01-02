@@ -1515,19 +1515,25 @@ def test_an_int4_gptq_did_not_finish_gets_no_file_and_the_others_stand(tmp_path,
     )
 
 
-def test_without_calibration_gptq_is_not_run_and_no_answer_is_written_early(tmp_path):
+def test_without_int4_gptq_is_not_run_and_the_answer_is_written_after_each_recipe(tmp_path):
     ns = _ns()
     spec = _recipes_spec(tmp_path, calibration=False)
     spec["recipes"] = [r for r in spec["recipes"] if not r.get("gptq")]
+    seen: list[Any] = []
+
+    def one(entry, gptq):
+        if Path(spec["answer"]).exists():
+            seen.append(json.loads(Path(spec["answer"]).read_text(encoding="utf-8")))
+        return {"ok": True}
 
     def make_gptq():
         raise AssertionError("GPTQ without int4")
 
-    got = ns["recipes_then_int4"](
-        spec, {"ok": True, "recipes": {}}, lambda e, g: {"ok": True}, make_gptq
-    )
+    got = ns["recipes_then_int4"](spec, {"ok": True, "recipes": {}}, one, make_gptq)
     assert sorted(got["recipes"]) == ["fp16", "int8"]
-    assert not Path(spec["answer"]).exists()
+    assert seen == [{"ok": True, "recipes": {"fp16": {"ok": True}}, "pending_recipes": ["int8"]}]
+    assert json.loads(Path(spec["answer"]).read_text(encoding="utf-8")) == got
+    assert ns["PENDING_RECIPES"] == vla_litert.PENDING_RECIPES
 
 
 @pytest.mark.parametrize("script", ["pi05", "groot"])
@@ -1540,6 +1546,81 @@ def test_both_multi_graph_scripts_build_int4_last_and_write_their_answer_whole(s
     assert main.count("int4_by_gptq(") == 1
     tail = source[source.index('if __name__ == "__main__":') :]
     assert "write_answer(spec, answer)" in tail and "json.dump(" not in tail
+
+
+@pytest.mark.parametrize("script", ["pi05", "groot"])
+def test_both_onnx_scripts_answer_their_recipes_in_turn_and_write_their_answer_whole(script):
+    from litetune import vla_groot_onnx, vla_pi05_onnx
+
+    source = (
+        vla_pi05_onnx.PI05_ONNX_EXPORT_SCRIPT
+        if script == "pi05"
+        else vla_groot_onnx.GROOT_ONNX_EXPORT_SCRIPT
+    )
+    main = source[source.index("\ndef main(spec, answer):") :]
+    assert main.count("return recipes_in_turn(spec, answer, lambda entry: onnx_recipe(") == 1
+    tail = source[source.index('if __name__ == "__main__":') :]
+    assert "write_answer(spec, answer)" in tail and "json.dump(" not in tail
+
+
+def test_recipes_in_turn_writes_the_answer_after_each_recipe_and_answers_a_stop(tmp_path):
+    ns = _ns()
+    spec = _four_recipes_spec(tmp_path)
+    seen: list[Any] = []
+
+    def one(entry):
+        if Path(spec["answer"]).exists():
+            seen.append(json.loads(Path(spec["answer"]).read_text(encoding="utf-8")))
+        if entry["name"] == "fp32":
+            raise ns["Stopped"]("export", "no room")
+        return {"ok": True}
+
+    got = ns["recipes_in_turn"](spec, {"ok": True, "recipes": {}}, one)
+    stopped = {"ok": False, "phase": "export", "reason": str(ns["Stopped"]("export", "no room"))}
+    assert [sorted(s["recipes"]) for s in seen] == [
+        ["int4"],
+        ["fp32", "int4"],
+        ["fp16", "fp32", "int4"],
+    ]
+    assert [s[vla_litert.PENDING_RECIPES] for s in seen] == [
+        ["fp32", "fp16", "int8"],
+        ["fp16", "int8"],
+        ["int8"],
+    ]
+    assert seen[1]["recipes"]["fp32"] == stopped
+    assert vla_litert.PENDING_RECIPES not in got and sorted(got["recipes"]) == [
+        "fp16",
+        "fp32",
+        "int4",
+        "int8",
+    ]
+    assert json.loads(Path(spec["answer"]).read_text(encoding="utf-8")) == got
+
+
+@pytest.mark.parametrize(
+    ("killed_in", "before"), [("fp32", ["int4"]), ("int8", ["int4", "fp32", "fp16"])]
+)
+def test_a_kill_during_an_onnx_recipe_leaves_the_recipes_answered_before_it(
+    tmp_path, killed_in, before
+):
+    ns = _ns()
+    spec = _four_recipes_spec(tmp_path)
+    names = [e["name"] for e in spec["recipes"]]
+
+    def one(entry):
+        if entry["name"] == killed_in:
+            raise KeyboardInterrupt
+        return {"ok": True}
+
+    with pytest.raises(KeyboardInterrupt):
+        ns["recipes_in_turn"](spec, {"ok": True, "recipes": {}}, one)
+    got = vla_litert.answer_before_gptq(Path(spec["answer"]), "killed", names)
+    assert got is not None
+    for name in names:
+        said = got["recipes"][name]
+        assert (said == {"ok": True}) is (name in before), name
+        if name not in before:
+            assert said["reason"] == "not built: the script ended (killed)"
 
 
 def test_the_answer_is_written_beside_and_renamed_over_the_answer_file(tmp_path, monkeypatch):
@@ -1594,6 +1675,142 @@ def test_a_kill_right_after_either_replacement_leaves_an_answer_the_host_reads(t
         assert got == answer and got["recipes"]["int4"] == {"ok": True}
     else:
         assert got["recipes"]["int4"]["int4_weights"]["method"] == int4_gptq.GPTQ_UNFINISHED
+
+
+def _four_recipes_spec(tmp_path: Path) -> dict[str, Any]:
+    spec = _recipes_spec(tmp_path)
+    spec["recipes"].insert(1, {"name": "fp32", "gptq": None})
+    return spec
+
+
+@pytest.mark.parametrize(("killed_in", "before"), [("fp16", ["fp32"]), ("int8", ["fp32", "fp16"])])
+def test_a_kill_during_a_recipe_leaves_the_recipes_answered_before_it(tmp_path, killed_in, before):
+    # The script's own writes, then the host's reader on what a kill during a recipe leaves:
+    # the recipes before it as answered, it and the rest not built, int4 not built either.
+    ns = _ns()
+    spec = _four_recipes_spec(tmp_path)
+    names = [e["name"] for e in spec["recipes"]]
+
+    def one(entry, gptq):
+        if entry["name"] == killed_in:
+            raise KeyboardInterrupt  # the process ends here; the host reads what is on disk
+        return {"ok": True, "built": entry["name"]}
+
+    def make_gptq():
+        raise AssertionError("GPTQ after a kill")
+
+    with pytest.raises(KeyboardInterrupt):
+        ns["recipes_then_int4"](spec, {"ok": True, "recipes": {}}, one, make_gptq)
+    got = vla_litert.answer_before_gptq(Path(spec["answer"]), "killed", names)
+    assert got is not None and sorted(got["recipes"]) == sorted(names)
+    assert vla_litert.PENDING_RECIPES not in got and vla_litert.PENDING_INT4 not in got
+    for name in ("fp32", "fp16", "int8"):
+        said = got["recipes"][name]
+        if name in before:
+            assert said == {"ok": True, "built": name}
+        else:
+            assert said == {
+                "ok": False,
+                "phase": vla_litert.NOT_BUILT_PHASE,
+                "reason": "not built: the script ended (killed)",
+            }
+    int4 = got["recipes"]["int4"]
+    assert int4["ok"] is False and int4["phase"] == "gptq"
+    assert int4["reason"] == "not built: the script ended before GPTQ started (killed)"
+    assert int4["int4_weights"] == {"method": int4_gptq.GPTQ_UNFINISHED, "reason": int4["reason"]}
+    assert vla_litert.NOT_BUILT_PHASE not in vla_litert.MODEL_PHASES
+
+
+def test_a_kill_during_gptq_leaves_every_other_recipe_and_says_gptq_did_not_end(tmp_path):
+    ns = _ns()
+    spec = _four_recipes_spec(tmp_path)
+    names = [e["name"] for e in spec["recipes"]]
+
+    def make_gptq():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        ns["recipes_then_int4"](
+            spec, {"ok": True, "recipes": {}}, lambda e, g: {"ok": True}, make_gptq
+        )
+    got = vla_litert.answer_before_gptq(Path(spec["answer"]), "killed", names)
+    assert got is not None
+    assert [got["recipes"][n] for n in ("fp32", "fp16", "int8")] == [{"ok": True}] * 3
+    assert got["recipes"]["int4"]["reason"] == vla_litert.gptq_did_not_end("killed")
+    assert "built before GPTQ started" in vla_litert.gptq_did_not_end("killed")
+
+
+def test_a_kill_during_int4s_build_after_gptq_names_both(tmp_path):
+    # GPTQ ended; the kill is in int4's quantization or check. The answer on disk still has int4
+    # pending, and its reason says either may not have ended.
+    ns = _ns()
+    spec = _four_recipes_spec(tmp_path)
+    names = [e["name"] for e in spec["recipes"]]
+
+    def one(entry, gptq):
+        if entry["name"] == "int4":
+            raise KeyboardInterrupt
+        return {"ok": True}
+
+    with pytest.raises(KeyboardInterrupt):
+        ns["recipes_then_int4"](
+            spec, {"ok": True, "recipes": {}}, one, lambda: {"method": "gptq", "grid": {}}
+        )
+    got = vla_litert.answer_before_gptq(Path(spec["answer"]), "killed", names)
+    assert got is not None
+    assert got["recipes"]["int4"]["reason"].startswith(
+        "GPTQ or the int4 build did not end: killed."
+    )
+
+
+def test_an_int4_only_run_killed_during_gptq_leaves_int4_unfinished(tmp_path):
+    # No other recipe to write an answer after: the one written before GPTQ is what is left.
+    ns = _ns()
+    spec = _recipes_spec(tmp_path)
+    spec["recipes"] = [r for r in spec["recipes"] if r.get("gptq")]
+
+    def make_gptq():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        ns["recipes_then_int4"](
+            spec, {"ok": True, "recipes": {}}, lambda e, g: {"ok": True}, make_gptq
+        )
+    got = vla_litert.answer_before_gptq(Path(spec["answer"]), "killed", ["int4"])
+    assert got is not None
+    assert got["recipes"]["int4"]["int4_weights"]["method"] == int4_gptq.GPTQ_UNFINISHED
+    assert got["recipes"]["int4"]["reason"] == vla_litert.gptq_did_not_end("killed")
+
+
+@pytest.mark.parametrize(
+    "pending",
+    [
+        {vla_litert.PENDING_RECIPES: []},
+        {vla_litert.PENDING_RECIPES: "int8"},
+        {vla_litert.PENDING_INT4: []},
+        {vla_litert.PENDING_INT4: "int4"},
+        {vla_litert.PENDING_RECIPES: ["int8"], vla_litert.PENDING_INT4: None},
+    ],
+)
+def test_a_pending_answer_with_a_malformed_list_is_not_taken(tmp_path, pending):
+    path = tmp_path / "answer.json"
+    path.write_text(
+        json.dumps({"ok": True, "recipes": {"fp16": {"ok": True}}, **pending}), encoding="utf-8"
+    )
+    assert vla_litert.answer_before_gptq(path, "killed", ["fp16", "int8", "int4"]) is None
+
+
+def test_a_pending_answer_that_still_misses_a_recipe_is_not_taken(tmp_path):
+    path = tmp_path / "answer.json"
+    path.write_text(
+        json.dumps(
+            {"ok": True, "recipes": {"fp16": {"ok": True}}, vla_litert.PENDING_RECIPES: ["int8"]}
+        ),
+        encoding="utf-8",
+    )
+    assert vla_litert.answer_before_gptq(path, "killed", ["fp16", "int8", "fp32"]) is None
+    got = vla_litert.answer_before_gptq(path, "killed", ["fp16", "int8"])
+    assert got is not None and got["recipes"]["int8"]["ok"] is False
 
 
 def test_a_final_answer_that_misses_a_recipe_is_not_taken_after_a_kill(tmp_path):

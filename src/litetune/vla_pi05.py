@@ -1087,12 +1087,11 @@ def _run_script(
         _add(result.checks, events, Check.unchecked(EXPORT_CHECK, detail))
 
     def ended(detail: str) -> dict[str, Any] | None:
-        # A script that ended during GPTQ leaves the answer it wrote before it: the other
-        # recipes are kept, int4 is GPTQ unfinished. One that ended after its final answer was
-        # in place leaves that answer (`vl.answer_before_gptq`). Either is checked as usual.
-        kept = vl.answer_before_gptq(
-            staging.answer, vl.gptq_did_not_end(detail), [e["name"] for e in spec["recipes"]]
-        )
+        # A script that ended during a recipe, GPTQ or int4's build leaves the answer it wrote after
+        # its last recipe: the recipes answered are kept, the others not built, int4 GPTQ
+        # unfinished. One that ended after its final answer was in place leaves that answer
+        # (`vl.answer_before_gptq`). Either is checked as usual.
+        kept = vl.answer_before_gptq(staging.answer, detail, [e["name"] for e in spec["recipes"]])
         if kept is None:
             unchecked(detail)
         else:
@@ -1124,10 +1123,12 @@ def _run_script(
             except (OSError, ValueError) as exc:
                 unchecked(f"the export script exited 0 with no readable answer ({exc}): {said}")
                 return None
+            if not isinstance(answer, dict):
+                # JSON null included: it is no answer, and no `ended` said why.
+                unchecked(f"the export script's answer is not an object: {said}")
+                return None
     if answer is None:
-        return None
-    if not isinstance(answer, dict):
-        unchecked(f"the export script's answer is not an object: {said}")
+        # `ended` recorded why there is none.
         return None
     versions = answer.get("versions")
     result.versions = dict(versions) if isinstance(versions, dict) else None

@@ -470,17 +470,19 @@ def _from_gptq(
     offs = {
         "vision": {
             "ops": ["v"],
+            "rounded": [[1, "v"]],
             "in_graph": ["x1"],
             "multiples": [],
             "tensors": [{"tensor": "t1", "closest": "s1", "scale": 0.5, "residual": 0.0}],
         },
         "llm": {
             "ops": [],
+            "rounded": [],
             "in_graph": [],
             "tensors": [],
             "multiples": [{"weight": "m1", "factor": 0.25, "subgraph": 0, "tensor": "w"}],
         },
-        "head": {"ops": [], "in_graph": [], "tensors": [], "multiples": []},
+        "head": {"ops": [], "rounded": [], "in_graph": [], "tensors": [], "multiples": []},
     }
     seen: dict[str, Any] = {}
 
@@ -530,6 +532,8 @@ def test_int4_from_gptq_builds_the_embed_graph_from_its_float_file_and_the_rest_
     assert [f for f, _, _ in seen["files"]] == [
         str(tmp_path / "out" / f"{g}.tflite") for g in ("vision", "llm", "head")
     ]
+    # Each file's rounded ops by graph and name, as its float file has them.
+    assert [rounded for _, rounded, _ in seen["files"]] == [[[1, "v"]], [], []]
     # Each file's own constants, bound to its graph and tensor.
     assert [factors for _, _, factors in seen["files"]] == [{}, {(0, "w"): {"m1": [0.25]}}, {}]
     # Every absent weight is explained by what every graph's reading says, or is not.
