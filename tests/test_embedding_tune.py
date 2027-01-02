@@ -705,7 +705,7 @@ def recorded(out: Path) -> Path:
     from litetune.embedding_tune import WRITTEN_NAMES
 
     owned.write_marker(out, "earlier-run")
-    owned.record_outputs(out, WRITTEN_NAMES)
+    owned.record_outputs(out, WRITTEN_NAMES, run_id="earlier-run")
     return out
 
 

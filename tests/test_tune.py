@@ -38,7 +38,7 @@ from conftest import (
     write_progress,
 )
 
-from litetune import envs, owned
+from litetune import envs, owned, tune
 from litetune.checks import Outcome
 from litetune.cli import OUTCOME_EXIT_CODES, main
 from litetune.declarations import read_declarations
@@ -303,7 +303,7 @@ def record(output_dir: Path) -> Path:
     from litetune import tune
 
     claim(output_dir)
-    tune._record_outputs(output_dir)
+    tune._record_outputs(output_dir, "test-run")
     return output_dir
 
 
@@ -9851,3 +9851,129 @@ def test_a_linked_output_root_is_written_under_the_folder_it_points_at(
     assert result.ok
     assert result.request.output_dir == disk.resolve()
     assert (disk / "model").is_dir() and (tmp_path / "tuned").is_symlink()
+
+
+def _blocked_cache(tmp_path: Path, monkeypatch) -> Path:
+    blocker = tmp_path / "cache-file"
+    blocker.write_text("", encoding="utf-8")
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(blocker / "cache"))
+    return tmp_path / "cache"
+
+
+def test_a_failed_tune_leaves_the_marker_of_the_unlocked_run_it_raced(
+    trainer, request_for, tmp_path, monkeypatch
+):
+    # Both claim the empty folder before either writes. A, without the lock, marks it and
+    # trains; B, with the lock, fails on its missing split. B's end must not record into
+    # A's marker or take A's mark out, so a third run still refuses the folder.
+    out = tmp_path / "tuned"
+    real_claim = owned.claim
+
+    def racing(folder, names, **kwargs):
+        claimed = real_claim(folder, names, **kwargs)  # B, with the lock
+        owned._MARKS.add("a-run")  # A, in its own process, without the lock
+        owned.write_marker(folder, "a-run")
+        owned._MARKS.discard("a-run")
+        owned._MARKED.clear()
+        return claimed
+
+    monkeypatch.setattr(owned, "claim", racing)
+    result = run_tune(request_for(data=tmp_path / "absent.jsonl", output_dir=out))
+    monkeypatch.setattr(owned, "claim", real_claim)
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.FAILED
+    marker = json.loads((out / OWNER_MARKER).read_text(encoding="utf-8"))
+    assert marker["run_id"] == "a-run" and marker["unheld"] == "a-run"
+    assert marker["files"] == {}
+    third, why = owned.claim(out, list(tune._WRITTEN_NAMES))
+    assert third is None and why is not None and "Pass a new --output-dir" in why, why
+
+
+def test_a_tune_interrupted_in_its_final_record_is_resumed(
+    trainer, request_for, tmp_path, monkeypatch
+):
+    # Without the lock, the run trains, and is interrupted while it hashes what it wrote
+    # (`_record_outputs`): its folder is given back, its mark with it.
+    writable = _blocked_cache(tmp_path, monkeypatch)
+    out = tmp_path / "tuned"
+
+    real = tune._record_outputs
+    calls: list[Path] = []
+
+    def interrupted(folder: Path, run_id: str) -> None:
+        calls.append(folder)
+        if len(calls) > 1:  # the last record, as the run ends; the first is before training
+            raise KeyboardInterrupt
+        real(folder, run_id)
+
+    monkeypatch.setattr(tune, "_record_outputs", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run_tune(request_for(output_dir=out))
+    marker = json.loads((out / OWNER_MARKER).read_text(encoding="utf-8"))
+    assert "unheld" not in marker
+    owned.release_all()
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(writable))
+    _, why = owned.claim(
+        out,
+        list(tune._WRITTEN_NAMES),
+        resume=True,
+        also=lambda run_id: tune._left_by_a_stopped_run(out, run_id),
+    )
+    assert len(calls) == 2
+    # What a run with the lock stopped at the same place meets: the finished model is not on
+    # the record yet. Not the mark of a run that cannot be told from a live one.
+    assert why is not None and "could not lock it" not in why, why
+    assert "is not what an earlier tune wrote there" in why
+
+
+def test_a_tune_interrupted_after_its_claim_is_resumed(trainer, request_for, tmp_path, monkeypatch):
+    writable = _blocked_cache(tmp_path, monkeypatch)
+    out = tmp_path / "tuned"
+    ids: list[str] = []
+
+    def interrupted(request, events, claimed):
+        run_id, refusal = tune._claim_output_dir(request)
+        assert run_id is not None, refusal
+        claimed.append(run_id)
+        ids.append(run_id)
+        owned.write_marker(request.output_dir, run_id)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tune, "_run_tune", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run_tune(request_for(output_dir=out))
+    owned.release_all()
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(writable))
+    resumed, why = owned.claim(out, list(tune._WRITTEN_NAMES), resume=True)
+    assert resumed == ids[0], why
+
+
+def test_a_refused_tune_in_the_same_process_leaves_the_running_one_s_mark(
+    trainer, train_data, tmp_path, monkeypatch
+):
+    # A, without the lock, is training; B in the same process is refused the folder and
+    # gives back nothing; a third process then still refuses A's folder.
+    from litetune import cli
+
+    _blocked_cache(tmp_path, monkeypatch)
+    out = tmp_path / "tuned"
+    first, why = owned.claim(out, list(tune._WRITTEN_NAMES))
+    assert first is not None, why
+    owned.write_marker(out, first)
+    code = cli.main(
+        [
+            "tune",
+            "--model",
+            "google/functiongemma-270m-it",
+            "--data",
+            str(train_data),
+            "--output-dir",
+            str(out),
+            "--prompt-mode",
+            "prerendered",
+        ]
+    )
+    assert code != 0
+    assert json.loads((out / OWNER_MARKER).read_text(encoding="utf-8"))["unheld"] == first
+    owned.release_all()  # a third process
+    third, why = owned.claim(out, list(tune._WRITTEN_NAMES))
+    assert third is None and why is not None and "could not lock it" in why, why

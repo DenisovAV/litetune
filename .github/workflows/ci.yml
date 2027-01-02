@@ -247,6 +247,9 @@ jobs:
   # GitHub's workflow syntax reference.
   windows:
     runs-on: windows-latest
+    # A passing run takes 29-31 minutes; a hung test once held this job for 69 minutes
+    # before it was cancelled by hand. Twice the usual run, not GitHub's six hours.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

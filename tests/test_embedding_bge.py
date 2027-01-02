@@ -2867,3 +2867,25 @@ def test_a_token_limit_past_bges_position_table_is_refused():
             model=BGE,
             max_seq_length=513,
         )
+
+
+def test_a_run_refused_at_its_marker_is_a_refusal_in_a_line(toolchain, tmp_path, monkeypatch):
+    from litetune import owned
+    from litetune.embedding_tune import EmbeddingTuneError
+
+    def refused(out: Path, run_id: str) -> None:
+        raise owned.OwnedPathError(f"{out} was claimed by another run (abc)")
+
+    monkeypatch.setattr(owned, "write_marker", refused)
+    split = _split(tmp_path)
+    with pytest.raises(EmbeddingTuneError, match="training was not attempted: .* another run"):
+        run_embedding_tune(
+            EmbeddingTuneRequest(
+                model=BGE,
+                data=split.train,
+                heldout=split.heldout,
+                decision=split.decision,
+                output_dir=tmp_path / "tuned",
+            )
+        )
+    assert owned._HELD == {}

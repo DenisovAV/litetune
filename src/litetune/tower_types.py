@@ -136,7 +136,7 @@ def read(
             return WeightTypes(
                 False,
                 f"the weight types could not be read (exit {proc.returncode}): "
-                f"{tail[-1] if tail else 'no stderr'}",
+                f"{envs.masked_tail(tail[-1], 2000) if tail else 'no stderr'}",
             )
         report = json.loads(result.read_text(encoding="utf-8"))
         if not isinstance(report, dict) or not isinstance(report.get("sections"), dict):
@@ -144,7 +144,7 @@ def read(
         return judge(report["sections"], recipe, encoders)
     except subprocess.TimeoutExpired:
         return WeightTypes(False, f"the weight types could not be read within {timeout} s")
-    except (OSError, ValueError) as exc:
+    except envs.UNREADABLE_REPORT as exc:
         return WeightTypes(False, f"the weight types could not be read: {exc}")
     finally:
         if work is not None:

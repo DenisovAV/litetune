@@ -1232,8 +1232,9 @@ def main():
     elif kind == "pi05":
         argv = [sys.executable, __file__, "--lerobot-train-pi05", *policy_args]
     else:
-        argv = [sys.executable, "-m", spec["train_module"], *policy_args]
-    result.update(stage="train", argv=argv[3:])
+        # `-P`: the working directory off `sys.path`, so a `torch.py` there is not imported.
+        argv = [sys.executable, "-P", "-m", spec["train_module"], *policy_args]
+    result.update(stage="train", argv=list(policy_args))
     write(out, result)
     started = time.perf_counter()
     with open(spec["train_log"], "w", encoding="utf-8", errors="replace") as log:
@@ -1660,12 +1661,17 @@ def run_vla_tune(request: VlaTuneRequest, events: EventStream | None = None) -> 
     run_id, why = owned.claim(request.output_dir, WRITTEN_NAMES)
     if why is not None or run_id is None:
         raise VlaTuneError(f"training was not attempted: {why}")
-    result = _run_vla_tune(request, events, run_id)
+    try:
+        result = _run_vla_tune(request, events, run_id)
+    except BaseException:
+        # The run ended without a report: its folder is given back here (`owned.hold`).
+        owned.release(request.output_dir, run_id)
+        raise
     result.run_id = run_id
     out = request.output_dir
     if os.path.isfile(out / owned.MARKER):
         try:
-            owned.record_outputs(out, WRITTEN_NAMES)
+            owned.record_outputs(out, WRITTEN_NAMES, run_id=run_id)
         except (OSError, ValueError) as exc:
             logger.exception("could not record what the run wrote into %s", out)
             result.limitation(
@@ -1839,12 +1845,19 @@ def _run(
     # directory's record lists what was written.
     workspace = request.output_dir
     OWNED["make_owned_dir"](workspace, workspace)
-    owned.write_marker(workspace, run_id)
+    try:
+        owned.write_marker(workspace, run_id)
+    except (OSError, owned.RecordRefused) as exc:
+        # Another run's marker, or one that does not read: a refusal, said in a line.
+        raise VlaTuneError(f"training was not attempted: {exc}") from None
     # A rerun replaces what an earlier run recorded here: LeRobot does not
     # train into an existing run directory, and a policy is not overwritten
     # file by file. Anything unrecorded was refused when the directory was claimed.
     replaced = owned.remove_recorded(
-        workspace, WRITTEN_NAMES, (RUN_DIR_NAME, POLICY_DIR_NAME, RECORD_NAME, RESULT_NAME)
+        workspace,
+        WRITTEN_NAMES,
+        (RUN_DIR_NAME, POLICY_DIR_NAME, RECORD_NAME, RESULT_NAME),
+        run_id=run_id,
     )
     if replaced:
         result.limitation(

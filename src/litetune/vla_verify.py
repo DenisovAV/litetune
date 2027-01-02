@@ -2760,7 +2760,7 @@ class ScriptRun:
 
 
 def _tail(text: str | None, limit: int = 2000) -> str:
-    return (text or "").strip()[-limit:]
+    return envs.masked_tail(text, limit)
 
 
 def pi05_files(model: Path) -> dict[str, int]:

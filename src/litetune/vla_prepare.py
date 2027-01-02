@@ -29,7 +29,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
-from litetune import envs
+from litetune import envs, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -76,6 +76,7 @@ METADATA_CHECK: Final = "vla dataset metadata"
 FEATURES_CHECK: Final = "vla dataset has what tune trains on"
 SPLIT_CHECK: Final = "vla episode split"
 OUTPUT_CHECK: Final = "vla split written"
+REPORT_CHECK: Final = "vla prepare report written"
 
 
 class VlaPrepareError(VlaError):
@@ -473,9 +474,7 @@ def _install(folder: OwnedFolder, name: str, text: str) -> None:
     the earlier run's file only when the folder's record says that file is this stage's
     (`OwnedFolder.install`, never through a link), and recorded."""
     try:
-        (folder.stage() / name).write_text(text, encoding="utf-8")
-        folder.install([name])
-        folder.record_files(folder.actual())
+        owned.install_report(folder, name, text)
     finally:
         _discard_staging(folder)
 
@@ -501,8 +500,13 @@ def _write_report(result: VlaPrepareResult, events: EventStream) -> None:
     path = folder.root / REPORT_NAME
     try:
         _install(folder, REPORT_NAME, json.dumps(result.as_dict(), indent=2))
-    except (OSError, RecordRefused, NotOurs):
-        logger.exception("could not write %s", path)
+    except (OSError, RecordRefused, NotOurs) as exc:
+        # Said in the result the command prints, as a check that did not run, so the command
+        # does not exit 0 on a run whose record is lost.
+        said = owned.report_unwritten(path, exc)
+        logger.warning("%s", said)
+        logger.debug("the report's write failed", exc_info=exc)
+        _add(result, events, Check.unchecked(REPORT_CHECK, said))
         return
     result.report_path = path
     events.artifact(str(path), name=REPORT_NAME)
@@ -512,9 +516,7 @@ def claim_output_dir(output_dir: Path) -> OwnedFolder:
     """`output_dir` as this stage's folder, or `RecordRefused`/`NotOurs` saying whose it is: one
     that holds anything and no record of an earlier prepare, or a split.json or prepare.json
     that is not the file that run wrote (a link, a folder, a changed file)."""
-    folder = OwnedFolder.claim(output_dir, OWNER_MARKER, files=STAGE_FILES)
-    folder.refuse_foreign([*STAGE_FILES, *folder.previous])
-    return folder
+    return OwnedFolder.claim(output_dir, OWNER_MARKER, files=STAGE_FILES, guarded=STAGE_FILES)
 
 
 def _local_version_problem(local: Path) -> str | None:
@@ -549,6 +551,7 @@ def run_vla_prepare(
         return _run(request, events, result)
     finally:
         _discard_staging(folder)
+        folder.release()
 
 
 def _run(

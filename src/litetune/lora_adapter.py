@@ -20,8 +20,10 @@ so `x @ a_prime @ b_prime == scale * B(A(x))` exactly, whatever r <= R.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -259,12 +261,40 @@ if __name__ == "__main__":
 
 @dataclass(frozen=True)
 class AdapterWrite:
-    """What writing an adapter file did. `reason` is set exactly when nothing was written."""
+    """What writing an adapter file did. `reason` is set exactly when nothing was written.
+
+    `unchecked` says the script ran but its report could not be read, so nothing is known
+    about the file: a harness failure ("could not check"), not a failed check.
+    """
 
     path: Path
     written: bool
     reason: str | None
     report: dict[str, Any]
+    unchecked: bool = False
+
+
+# The fields `lora_export` reads from the script's report, with their types.
+REPORT_FIELDS: dict[str, type] = {"sha256": str, "tensors_sha256": str, "bytes": int}
+
+
+def report_problem(report: object) -> str | None:
+    """Why the script's report cannot be used, or None. Checked before anything is published."""
+    if not isinstance(report, dict):
+        return f"it is a JSON {type(report).__name__}, not an object"
+    for field, kind in REPORT_FIELDS.items():
+        value = report.get(field)
+        if value is None:
+            return f"it has no {field!r}"
+        # bool is an int to isinstance, and a byte count of True is not one.
+        if isinstance(value, bool) or not isinstance(value, kind):
+            return f"its {field!r} is a {type(value).__name__}, not a {kind.__name__}"
+    for field in ("sha256", "tensors_sha256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", report[field]):
+            return f"its {field!r} is not a SHA-256 hex digest"
+    if report["bytes"] < 0:
+        return "its 'bytes' is negative"
+    return None
 
 
 def adapter_spec(
@@ -310,6 +340,27 @@ def adapter_spec(
     }
 
 
+def _file_problem(report: dict[str, Any], output: Path) -> str | None:
+    """Why the report does not describe the file the script wrote, or None: its size, sha256
+    and tensors' digest are each read from the file itself, since the first two name it
+    (`lora_export`'s `<sha8>`) and the last is recorded as what it holds."""
+    try:
+        size = output.stat().st_size
+        digest = hashlib.sha256(output.read_bytes()).hexdigest()
+        tensors = lora.tensors_sha256(output, lora.read_adapter(output))
+    except OSError as exc:
+        return f"the file it describes could not be read ({type(exc).__name__})"
+    except lora.LoraError as exc:
+        return f"the file it describes is not an adapter litetune can read ({exc})"
+    if report["bytes"] != size:
+        return f"it says {report['bytes']} bytes, and the file holds {size}"
+    if report["sha256"] != digest:
+        return "its 'sha256' is not the file's"
+    if report["tensors_sha256"] != tensors:
+        return "its 'tensors_sha256' is not the file's tensors'"
+    return None
+
+
 def write_adapter(
     spec: dict[str, Any],
     env: envs.StageEnv = envs.EXPORT,
@@ -323,9 +374,12 @@ def write_adapter(
         try:
             env.provision(events=events)
         except Exception as exc:  # noqa: BLE001 - reported as the reason
-            logger.exception("could not provision environment %r", env.name)
+            logger.debug("could not provision environment %r", env.name, exc_info=exc)
             return AdapterWrite(
-                output, False, f"the {env.name} environment could not be provisioned: {exc}", {}
+                output,
+                False,
+                f"the {env.name} environment could not be provisioned: {envs.one_line(exc)}",
+                {},
             )
     with tempfile.TemporaryDirectory(prefix=".lora-adapter-", dir=output.parent) as tmp:
         work = Path(tmp)
@@ -342,10 +396,30 @@ def write_adapter(
                 output, False, f"the adapter script could not be started: {exc}", {}
             )
         if proc.returncode != 0 or not result.is_file():
-            tail = (proc.stderr or "").strip()[-STDERR_TAIL_CHARS:]
+            tail = envs.masked_tail(proc.stderr, STDERR_TAIL_CHARS)
             last = tail.splitlines()[-1] if tail else "no stderr"
             return AdapterWrite(
                 output, False, f"the adapter script exited {proc.returncode}: {last}", {}
             )
-        report = json.loads(result.read_text(encoding="utf-8"))
+        try:
+            report = json.loads(result.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            logger.debug("adapter report unreadable", exc_info=True)
+            return AdapterWrite(
+                output,
+                False,
+                f"the adapter script's report {result.name} could not be read "
+                f"({type(exc).__name__})",
+                {},
+                unchecked=True,
+            )
+        problem = report_problem(report) or _file_problem(report, output)
+        if problem is not None:
+            return AdapterWrite(
+                output,
+                False,
+                f"the adapter script's report {result.name} cannot be used: {problem}",
+                {},
+                unchecked=True,
+            )
     return AdapterWrite(output, True, None, report)

@@ -1446,7 +1446,8 @@ def use_int4_cache(torch, int4, hit):
 def check_int4_entry(folder, int4, grids, biases, meta):
     """Why the entry in `folder` cannot be the int4 weights of the modules `int4`, or None: its
     layout and key, every module's grid and bias there with its shape, its integers in range,
-    its scales positive and finite, its biases finite."""
+    its scales finite and not negative, 0 only on a block whose integers are all 0, its biases
+    finite."""
     import os
     import numpy as np
     if meta.get("schema") != INT4_CACHE_SCHEMA:
@@ -1469,8 +1470,13 @@ def check_int4_entry(folder, int4, grids, biases, meta):
         lo, hi = (-HEAD_QMAX, HEAD_QMAX) if head else (-8, 7)
         if q.size and (int(q.min()) < lo or int(q.max()) > hi):
             return "%s's integers leave %d..%d" % (n, lo, hi)
-        if not (np.isfinite(s).all() and (s > 0).all()):
-            return "%s has a scale that is not positive and finite" % n
+        if not (np.isfinite(s).all() and (s >= 0).all()):
+            return "%s has a scale that is negative or not finite" % n
+        # A scale of 0 is GPTQ's for a block whose every weight is 0: its integers are all 0,
+        # which any scale gives back. On a block with a code that is not 0 it would lose it.
+        blocks = q.reshape(rows, -1) if head else q.reshape(rows, cols // 32, 32)
+        if ((s == 0) & (blocks != 0).any(axis=-1)).any():
+            return "%s has a scale of 0 on a block whose integers are not 0" % n
         if n in biases and (biases[n].shape != tuple(m.bias.shape)
                             or not np.isfinite(biases[n]).all()):
             return "%s's bias is not its layer's" % n
@@ -2219,14 +2225,13 @@ def environment_check(
 
 
 def claim_output_dir(output_dir: Path, precisions: Sequence[str]) -> OwnedFolder:
-    folder = OwnedFolder.claim(
+    return OwnedFolder.claim(
         output_dir,
         OWNER_MARKER,
         files=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME),
         folders=tuple(PRECISIONS),
+        guarded=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME),
     )
-    folder.refuse_foreign([stt_dataset.CONVERT_RECORD_NAME, LOG_NAME, *folder.previous])
-    return folder
 
 
 def run_stt_convert(
@@ -2238,15 +2243,21 @@ def run_stt_convert(
         folder = claim_output_dir(request.output_dir, request.precisions)
     except (RecordRefused, NotOurs, OSError) as exc:
         raise SttConvertError(f"--output-dir: {exc}") from exc
-    events.stage_started("convert", model=request.model, direction=stt_dataset.DIRECTION)
+    # The record is written only once the stage began: a failure before that leaves an
+    # earlier run's convert.json as it was, and only gives the folder back.
+    started = False
     try:
+        events.stage_started("convert", model=request.model, direction=stt_dataset.DIRECTION)
+        started = True
         _run(request, events, result, folder)
     finally:
-        _write_record(result, events, folder)
+        if started:
+            _write_record(result, events, folder)
         try:
             folder.discard_staging()
         except OSError:
             logger.exception("could not remove the staging folder in %s", folder.root)
+        folder.release()
     events.stage_finished(result.outcome.value, direction=stt_dataset.DIRECTION)
     return result
 
@@ -2423,8 +2434,8 @@ def _run(
     (staging / LOG_NAME).write_text((proc.stdout or "") + (proc.stderr or ""), encoding="utf-8")
     try:
         loaded = json.loads((staging / RESULT_NAME).read_text(encoding="utf-8"))
-        result.script = loaded if isinstance(loaded, dict) else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        result.script = envs.masked_messages(loaded) if isinstance(loaded, dict) else {}
+    except envs.UNREADABLE_REPORT:
         result.script = {}
     if proc.returncode == REFUSED_EXIT and isinstance(result.script.get("training_refused"), str):
         _keep_log(folder)
@@ -2453,7 +2464,7 @@ def _run(
             ),
         )
     elif proc.returncode != 0 and stage == "wrapper":
-        why = result.script.get("failed") or _tail(stderr) or "no stderr"
+        why = _tail(str(result.script.get("failed") or stderr)) or "no stderr"
         _add(
             result, events, Check.failed(WRAPPER_CHECK, why, observed=result.script.get("wrapper"))
         )

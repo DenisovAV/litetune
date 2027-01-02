@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import stt_dataset
+from litetune import jsonfile, owned, stt_dataset
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.images import ImageCopyError, copy_checked
@@ -59,6 +59,7 @@ ROWS_CHECK: Final = "prepare stt rows"
 CLIPS_CHECK: Final = "prepare stt clips"
 SPLIT_CHECK: Final = "prepare stt split"
 HELDOUT_CHECK: Final = "prepare stt heldout size"
+REPORT_CHECK: Final = "prepare stt report"
 
 _READER: dict[str, Any] = {}
 exec(compile(stt_dataset.CLIP_SOURCE, "litetune stt clip source", "exec"), _READER)  # noqa: S102
@@ -73,6 +74,18 @@ class SttPrepareRequest:
     heldout_fraction: float = DEFAULT_HELDOUT_FRACTION
     heldout_size: int | None = None
     min_heldout_examples: int = MIN_HELDOUT_EXAMPLES
+
+    def __post_init__(self) -> None:
+        # The bounds and words of `vla_prepare.VlaPrepareRequest`. `not 0 < x < 1` refuses NaN
+        # too, which every comparison is False against.
+        if not 0.0 < self.heldout_fraction < 1.0:
+            raise stt_dataset.SttError(
+                f"--heldout-fraction must be between 0 and 1 exclusive, not {self.heldout_fraction}"
+            )
+        if self.heldout_size is not None and self.heldout_size < 1:
+            raise stt_dataset.SttError(
+                f"--heldout-size must be at least 1, not {self.heldout_size}"
+            )
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -314,9 +327,9 @@ def split(
 
 
 def claim_output_dir(output_dir: Path) -> OwnedFolder:
-    folder = OwnedFolder.claim(output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(AUDIO_DIR,))
-    folder.refuse_foreign([*STAGE_FILES, *folder.previous])
-    return folder
+    return OwnedFolder.claim(
+        output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(AUDIO_DIR,), guarded=STAGE_FILES
+    )
 
 
 def _write_report(result: SttPrepareResult, events: EventStream) -> None:
@@ -324,18 +337,27 @@ def _write_report(result: SttPrepareResult, events: EventStream) -> None:
     if folder is None:
         return
     try:
-        (folder.stage() / REPORT_NAME).write_text(
-            json.dumps(result.as_dict(), indent=2), encoding="utf-8"
-        )
-        folder.install([REPORT_NAME])
-        folder.record_files(folder.actual())
-    except (OSError, RecordRefused, NotOurs):
-        logger.exception("could not write %s", folder.root / REPORT_NAME)
+        owned.install_report(folder, REPORT_NAME, jsonfile.dumps(result.as_dict(), indent=2))
+    except (OSError, ValueError, RecordRefused, NotOurs) as exc:
+        _report_unwritten(result, events, folder.root / REPORT_NAME, exc)
         return
     finally:
         _discard(folder)
     result.report_path = folder.root / REPORT_NAME
     events.artifact(str(result.report_path), name=REPORT_NAME)
+
+
+def _report_unwritten(
+    result: SttPrepareResult, events: EventStream, path: Path, exc: BaseException
+) -> None:
+    """A report that could not be written, said in the result the command prints: a check that
+    did not run, so the command does not exit 0 on a run whose record is lost."""
+    said = owned.report_unwritten(path, exc)
+    logger.warning("%s", said)
+    logger.debug("the report's write failed", exc_info=exc)
+    check = Check.unchecked(REPORT_CHECK, said)
+    result.checks.add(check)
+    events.check(check)
 
 
 def _discard(folder: OwnedFolder) -> None:
@@ -368,7 +390,16 @@ def run_stt_prepare(
     except _Refused as refused:
         result.checks.add(refused.check)
         events.check(refused.check)
-    _write_report(result, events)
+    except BaseException:
+        # Stopped part way: the folder is given back (`owned.hold`), its mark with it.
+        if result.folder is not None:
+            result.folder.release()
+        raise
+    try:
+        _write_report(result, events)
+    finally:
+        if result.folder is not None:
+            result.folder.release()
     events.stage_finished(result.outcome.value, heldout=result.heldout)
     return result
 

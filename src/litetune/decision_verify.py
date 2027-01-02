@@ -262,9 +262,7 @@ class ScoreRun:
 
 def _tail(text: str | bytes | None, limit: int = 2000) -> str:
     """The end of a child's stderr, as text: where a Python traceback says what went wrong."""
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", "replace")
-    return (text or "").strip()[-limit:]
+    return envs.masked_tail(text, limit)
 
 
 GPU_IDLE = (

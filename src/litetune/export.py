@@ -368,8 +368,7 @@ class RecipesConflict(ValueError):
 
 
 def _tail(text: str, limit: int = _DETAIL_TAIL) -> str:
-    stripped = (text or "").strip()
-    return stripped[-limit:] if stripped else ""
+    return envs.masked_tail(text, limit)
 
 
 def _sha256(path: Path) -> str:

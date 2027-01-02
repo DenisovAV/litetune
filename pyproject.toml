@@ -209,6 +209,11 @@ testpaths = ["tests"]
 # `--strict-markers` so a misspelt `posix` fails collection instead of quietly
 # marking nothing -- which would put the test back into the Windows job.
 addopts = "--strict-markers"
+# A test still running after 600 s has its threads' stacks printed (pytest's faulthandler
+# plugin), so a hung run says where it hangs. No Windows test took more than 199 s in a passing
+# run (tests/test_windows_real_tree.py, TEST_DEADLINE_S), and a hang there held a job for 69
+# minutes with nothing in its log after the last finished line.
+faulthandler_timeout = 600
 markers = [
     "posix: asserts a POSIX mechanism -- process groups and sessions, signal names and dispositions, select() over pipes, fcntl, a shebang, permission bits -- and is deselected on the Windows job rather than skipped",
 ]

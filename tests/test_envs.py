@@ -5192,3 +5192,53 @@ def test_ci_installs_the_versions_the_environments_pin():
     for package, env in sources.items():
         pinned = dict(r.split("==") for r in env.requirements if ";" not in r)
         assert installed[package] == pinned[package], package
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [
+            "python",
+            "-c",
+            "import torch; print('imported', getattr(torch, 'PLANTED', 'the library'))",
+        ],
+        ["python", "-m", "torch"],
+        ["torch"],  # no console script of that name: the `-m` fallback
+    ],
+    ids=["-c", "-m", "module fallback"],
+)
+def test_a_stage_python_does_not_import_a_torch_py_from_the_working_directory(
+    monkeypatch, tmp_path, args
+):
+    """`-c` and `-m` put the working directory first on `sys.path`, so a `torch.py` in the
+    folder litetune was started from ran in the library's place."""
+    import venv
+
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = StageEnv(name="safe-path", requirements=("pyyaml==6.0.2",))
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(env.path)
+    started_from = tmp_path / "work"
+    started_from.mkdir()
+    (started_from / "torch.py").write_text("PLANTED = 'the planted file'\nprint('PLANTED RAN')\n")
+    monkeypatch.chdir(started_from)
+
+    proc = env.run(args, timeout=60)
+
+    assert "PLANTED" not in proc.stdout, proc.stdout
+
+
+def test_a_staged_script_still_imports_what_is_staged_beside_it(monkeypatch, tmp_path):
+    import venv
+
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = StageEnv(name="safe-path", requirements=("pyyaml==6.0.2",))
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(env.path)
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "sibling.py").write_text("WORD = 'beside'\n")
+    (staged / "main.py").write_text("import sibling\nprint(sibling.WORD)\n")
+    monkeypatch.chdir(tmp_path)
+
+    proc = env.run(["python", str(staged / "main.py")], timeout=60)
+
+    assert proc.stdout.strip() == "beside", proc.stderr

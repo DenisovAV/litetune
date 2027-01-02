@@ -165,6 +165,12 @@ def _isolated_env_cache(monkeypatch, tmp_path):
     # And litetune's own cache (the closed loop's reference sides, `vla_verify`): a test must
     # neither reuse a developer's real reference nor leave one behind.
     monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "litetune-cache"))
+    yield
+    # A folder a test's run held and did not give back (a test that claims and stops there)
+    # is not held into the next test (`owned.hold`).
+    from litetune import owned
+
+    owned.release_all()
 
 
 @pytest.fixture(autouse=True)

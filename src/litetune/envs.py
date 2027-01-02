@@ -106,7 +106,7 @@ def _cache_root() -> Path:
 # to the end of its line, whatever follows. Linear: every prefix is bounded and nothing after it
 # backtracks. Then a Hugging Face token wherever it is, and the token variables' own values.
 _CREDENTIAL_WORD = r"(?:token|password|secret|api[_-]?key|authorization)"
-_CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}[\"']?"
+_CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}s?[\"']?"
 _CREDENTIAL_IN_TEXT = re.compile(
     rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
     rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*"
@@ -145,7 +145,7 @@ def _mask_credential(match: re.Match[str]) -> str:
     return match.group(1) + "***"
 
 
-_HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
+_HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{30,}")
 _TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 
 
@@ -157,6 +157,243 @@ def _masked(text: str) -> str:
             text = text.replace(value, "***")
     text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
     return _CREDENTIAL_IN_TEXT.sub(_mask_credential, text)
+
+
+# A credential's name or flag, as `_masked_values` finds it, and what follows it: a count or a
+# constant (`literal`), or any other value, which is masked with the rest of its line. Only a
+# name with a value: an ordinary line that names a token ("token id 262144 is out of range")
+# carries none, and is left as it is.
+_VALUE_AFTER_NAME = re.compile(
+    rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[^\S\r\n]*=[^\S\r\n]*|[^\S\r\n]+)"
+    rf"|{_CREDENTIAL_NAME}[^\S\r\n]*[:=]>?[^\S\r\n]*"
+    # `password X`: a name and a space before its value, as a flag takes one. Not a token's name,
+    # which ML text uses before words and counts (`_BARE_TOKEN` reads those).
+    rf"|(?<![\w-])[\w-]{{0,40}}(?:password|secret|api[_-]?key|authorization)[\"']?"
+    r"[^\S\r\n]+)"
+    # A count or constant ends at a separator, a closing bracket or quote, whitespace or the end;
+    # at "." or ":" only before whitespace or the end, at "/" only before another whole count, so
+    # `token=448.S3cret` and `token=12:S3cret` are values, not counts. A quoted one ends at its
+    # own closing quote (`pad_token='0'`), so `token="2 words"` is a value too.
+    r"""(?:(?P<literal>(?P<quote>["'`])?(?:-?\d+(?:\.\d+)?|true|false|null|None|True|False))"""
+    r"""(?(quote)(?=(?P=quote))|(?=[,;}\])\s`'"]|[.:](?:\s|$)|/\d+(?:\.\d+)?(?:[,;}\])\s`'"]|[.:](?:\s|$)|$)|$))|(?=\S))"""
+)
+# An authorization header's value is its scheme and everything after it (`token X`, `Digest
+# username="u", response="X"`): the rest of the line.
+_AUTHORIZATION_VALUE = re.compile(
+    r"""(?im)((?<![\w-])[\w-]{0,40}authorization["']?[ \t]*[:=][ \t]*)\S.*$"""
+)
+# `Bearer X` and `Basic X` outside a header: masked when X looks like a value, so "Basic
+# usage: ..." and "only basic indexing is supported" are quoted as they are.
+_SCHEME_VALUE = re.compile(r"(?i)\b(bearer|basic)([ \t]+)([^\s\"',;]+)")
+
+
+def _scheme_value(match: re.Match[str]) -> str:
+    word = match.group(3)
+    looks = _value_like(word) or (
+        len(word) >= 8 and any(c.isupper() for c in word) and any(c.islower() for c in word)
+    )
+    return f"{match.group(1)}{match.group(2)}***" if looks else match.group(0)
+
+
+def _masked_values(text: str) -> str:
+    """`text` with the values of credentials masked, and nothing else: `name=value`,
+    `name: value`, `--flag value`, an authorization header, `Bearer value`, a Hugging Face
+    token anywhere, URL user information, and the token variables' own values. `_masked` is
+    the fail-closed mask for pip's and docker's output, where a value can run to the end of
+    its line."""
+    for name in _TOKEN_VARIABLES:
+        value = os.environ.get(name, "")
+        if len(value) >= 8:
+            text = text.replace(value, "***")
+    text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
+    text = _AUTHORIZATION_VALUE.sub(lambda m: f"{m.group(1)}***", text)
+    text = _SCHEME_VALUE.sub(_scheme_value, text)
+    text = _bare_tokens_masked(text)
+    return _values_masked(text)
+
+
+# A token's name and a space (`token X`, `HF_TOKEN X`, `"token" X`): masked, with the rest of the
+# line, when X looks like a value, so "token id 262144 is out of range", "12 tokens of 30 s" and
+# "end_of_image_token without a token_str" are quoted as they are.
+_BARE_TOKEN = re.compile(r"""(?im)(?<![\w-])(["']?[\w-]{0,40}tokens?["']?[^\S\r\n]+)([^\s:=]\S*)""")
+
+
+def _bare_tokens_masked(text: str) -> str:
+    # One pass: after a word that is not a value the scan goes on right after the name, so a
+    # later name on the same line (`token id 5, HF_TOKEN X`) is read too.
+    said: list[str] = []
+    at = 0
+    while (match := _BARE_TOKEN.search(text, at)) is not None:
+        said.append(text[at : match.end(1)])
+        at = match.end(1)
+        if _value_like(match.group(2)):
+            end = text.find("\n", at)
+            end = len(text) if end < 0 else end
+            said.append("***" + ("\r" if text[at:end].endswith("\r") else ""))
+            at = end
+    said.append(text[at:])
+    return "".join(said)
+
+
+# A token name's value that is a count or a constant, not a secret (`"eos_token":2`,
+# `max_tokens=512`, `token=None,`): left as it is, and the pass goes on after it. Not after
+# `password` or `secret`, whose value may be all digits.
+_TOKEN_NAME = re.compile(r"""(?i)tokens?["']?[ \t]*(?:[:=]>?)?[ \t]*$""")
+
+
+def _values_masked(text: str) -> str:
+    """After every credential's name with a value, the rest of its line masked, in one pass
+    from left to right: no value has a boundary to be read wrong, so a neighbouring name, a
+    delimiter or a quote cannot let part of it through. A count or a constant after a token
+    name is kept, and the pass goes on from its end."""
+    said: list[str] = []
+    at = 0
+    while (match := _VALUE_AFTER_NAME.search(text, at)) is not None:
+        if match.group("literal") and _TOKEN_NAME.search(match.group(1)):
+            said.append(text[at : match.end()])
+            at = match.end()
+            continue
+        start = match.end(1)
+        end = text.find("\n", start)
+        end = len(text) if end < 0 else end
+        kept = "\r" if text[start:end].endswith("\r") else ""
+        said.append(text[at:start] + "***" + kept)
+        at = end
+    said.append(text[at:])
+    return "".join(said)
+
+
+# The fields of a child's report litetune prints as the child's own words: masked where the
+# report is read (`masked_messages`), and nothing else in it, since the rest is data litetune
+# reads on (paths, file names, keys).
+MESSAGE_FIELDS = (
+    "reason",
+    "refused",
+    "failed",
+    "training_refused",
+    "error",
+    # A Whisper int4 cache's notes (`stt_litert`): "<path>: <error>".
+    "not_written",
+    "qat_not_written",
+)
+
+
+# How deep a child's report may nest: far past any litetune writes, and short of Python's own
+# recursion limit, so a deeper one is refused in one line (`ReportTooDeep`), not a traceback.
+REPORT_DEPTH = 64
+
+
+class ReportTooDeep(ValueError):
+    """A child's report nested deeper than `REPORT_DEPTH`: read as a report that does not read."""
+
+
+# What reading a child's JSON report can raise, for a caller that reads it as unreadable:
+# `ReportTooDeep` and `json.JSONDecodeError` are `ValueError`s, and `json.loads` raises
+# `RecursionError` on a deep enough document.
+UNREADABLE_REPORT = (OSError, UnicodeDecodeError, ValueError, RecursionError)
+
+
+def masked_messages(report: dict[str, Any]) -> dict[str, Any]:
+    """`report` with every text under its `MESSAGE_FIELDS` `_masked_values`-ed, at any depth
+    and in any shape a child gave it (a list of lines, a dict of causes), and with each dict
+    nested in the rest read the same way. Every other value is as it was: a path such as
+    `~/hf_downloads/out.litertlm` is read as the path it is. `ReportTooDeep` past
+    `REPORT_DEPTH`."""
+    return _masked_report(report, 0)
+
+
+def _deeper(depth: int) -> int:
+    if depth >= REPORT_DEPTH:
+        raise ReportTooDeep(f"the report nests deeper than {REPORT_DEPTH} levels")
+    return depth + 1
+
+
+def _masked_report(report: dict[str, Any], depth: int) -> dict[str, Any]:
+    depth = _deeper(depth)
+    return {
+        key: _masked_words(value, depth) if key in MESSAGE_FIELDS else _masked_nested(value, depth)
+        for key, value in report.items()
+    }
+
+
+# A dict key that names a credential (`password`, `api_key`, `hf_token`, `Authorization`):
+# its value is hidden whole, whatever its type; only a token's key (`max_tokens`) keeps a count
+# or a constant, as `_TOKEN_NAME` does in text. A password may be all digits.
+_SECRET_KEY = re.compile(rf"(?i)[\w.-]{{0,40}}{_CREDENTIAL_WORD}s?")
+_TOKEN_KEY = re.compile(r"(?i)[\w.-]{0,40}tokens?")
+_CONSTANT = re.compile(r"-?\d+(?:\.\d+)?|true|false|null|None|True|False")
+
+
+def _counted_or_constant(value: Any) -> bool:
+    if value is None or isinstance(value, bool | int | float):
+        return True
+    return isinstance(value, str) and _CONSTANT.fullmatch(value) is not None
+
+
+def _masked_dict(value: dict[Any, Any], depth: int) -> dict[Any, Any]:
+    # Keys masked as text; two that come out the same keep both entries, numbered.
+    out: dict[Any, Any] = {}
+    for key, item in value.items():
+        secret = isinstance(key, str) and _SECRET_KEY.fullmatch(key) is not None
+        kept = isinstance(key, str) and _TOKEN_KEY.fullmatch(key) and _counted_or_constant(item)
+        said = "***" if secret and not kept else _masked_words(item, depth)
+        shown = _masked_words(key, depth)
+        name, n = shown, 2
+        while name in out:
+            name, n = f"{shown} ({n})", n + 1
+        out[name] = said
+    return out
+
+
+def _masked_words(value: Any, depth: int) -> Any:
+    # A message, whatever its shape: every text in it masked, keys included.
+    if isinstance(value, str):
+        return _masked_values(value)
+    if isinstance(value, dict):
+        return _masked_dict(value, _deeper(depth))
+    if isinstance(value, list | tuple):
+        depth = _deeper(depth)
+        return type(value)(_masked_words(v, depth) for v in value)
+    return value
+
+
+def _masked_nested(value: Any, depth: int) -> Any:
+    # Data, with the messages of the reports nested in it masked (`masked_messages`).
+    if isinstance(value, dict):
+        return _masked_report(value, depth)
+    if isinstance(value, list | tuple):
+        depth = _deeper(depth)
+        return type(value)(_masked_nested(v, depth) for v in value)
+    return value
+
+
+# How much of the end of a child's output `masked_tail` masks: a build's output runs to megabytes.
+TAIL_WINDOW = 64 * 1024
+
+
+def masked_tail(
+    text: str | bytes | None, limit: int, mask: Callable[[str], str] = _masked_values
+) -> str:
+    """The end of what a child said, credentials masked (`mask`) before it is cut to
+    `limit`: a cut could part a value from its name. Only its last `TAIL_WINDOW` characters
+    are masked, from a line's start, because masking goes by lines."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    said = (text or "").strip()
+    if len(said) > TAIL_WINDOW:
+        said = said[-TAIL_WINDOW:]
+        if "\n" not in said:
+            # One line longer than the window: where its credential's name was is cut away.
+            return f"one line of {TAIL_WINDOW} characters or more, not shown"
+        said = said.split("\n", 1)[1]
+    return mask(said).strip()[-limit:]
+
+
+def one_line(exc: BaseException, width: int = 300) -> str:
+    """An exception as one line of a message: its first line, masked (`_masked`), at most
+    `width` characters, or its type when it says nothing."""
+    first = (str(exc).strip().splitlines() or [""])[0]
+    return _masked_values(first)[:width] or type(exc).__name__
 
 
 def _build_errors(said: str, limit: int = 10, width: int = 300) -> list[str]:
@@ -3025,41 +3262,10 @@ def cached_environments() -> list[CachedEnv]:
     root = _cache_root()
     if not root.is_dir():
         return []
-    claimed = {
-        env.path.name: env.name
-        for env in (
-            RUNTIME,
-            TRAIN,
-            TRAIN_VISION,
-            TRAIN_AUDIO,
-            TRAIN_QLORA,
-            TRAIN_VISION_QLORA,
-            VIDEO_FRAMES,
-            EXPORT,
-            EXPORT_VISION,
-            EMBED_TRAIN,
-            NPU_QUALCOMM,
-            NPU_LLM,
-            NPU_VLA,
-            EMBED_EXPORT,
-            NPU_INTEL,
-            ONNX_RUNTIME,
-            ONNX_RUNTIME_CUDA,
-            ONNX_RUNTIME_WEBGPU,
-            ONNX_EXPORT,
-            ONNX_MOBIUS,
-            VLA,
-            VLA_SIM,
-            VLA_LITERT_EXPORT,
-            VLA_GROOT,
-            VLA_GROOT_SIM,
-            VLA_PI05,
-            VLA_PI05_SIM,
-            VLA_PI05_CUDA,
-            VLA_PI05_SIM_CUDA,
-            CALIBRATION_TEXT,
-        )
-    }
+    # Every stage environment this module defines, read from the module itself as
+    # scripts/outdated_pins.py reads it: a list kept by hand left NPU_VLA_HOST out, and
+    # `litetune env` called its folder one for another Python.
+    claimed = {env.path.name: env.name for env in globals().values() if isinstance(env, StageEnv)}
     out = [
         CachedEnv(
             path=child,
@@ -3574,8 +3780,23 @@ class StageEnv:
         litetune.checks.
         """
         exe = _console_script_in(self.path, args[0])
-        argv = [str(exe), *args[1:]] if exe is not None else [str(self.python), "-m", *args]
+        if exe is None:
+            argv = [str(self.python), *_SAFE_PATH, "-m", *args]
+        elif args[0] in _INTERPRETERS and args[1:2] in (["-c"], ["-m"]):
+            argv = [str(exe), *_SAFE_PATH, *args[1:]]
+        else:
+            argv = [str(exe), *args[1:]]
         return _run_guarded(argv, timeout, env)
+
+
+# `-P`: "Don't prepend a potentially unsafe path to sys.path" -- for `-c` and `-m` that path
+# is the working directory (docs.python.org/3.12/using/cmdline.html#cmdoption-P), so a
+# `torch.py` in the folder litetune was started from was imported in torch's place. Only
+# for `-c` and `-m`: a staged script keeps its own folder first on `sys.path`, which is how
+# it imports the files staged beside it. `-P` is new in 3.11; a stage's interpreter is the
+# one litetune runs on (`_StageEnvBuilder` builds from it), and litetune requires 3.12.
+_SAFE_PATH = ("-P",)
+_INTERPRETERS = frozenset({"python", "python3"})
 
 
 # Where a stage's subprocess will run is decided here, once, in the parent,

@@ -3120,12 +3120,17 @@ def run_embedding_tune(
     run_id, why = owned.claim(request.output_dir, WRITTEN_NAMES)
     if why is not None or run_id is None:
         raise EmbeddingTuneError(f"training was not attempted: {why}")
-    result = _run_embedding_tune(request, events, run_id)
+    try:
+        result = _run_embedding_tune(request, events, run_id)
+    except BaseException:
+        # The run ended without a report: its folder is given back here (`owned.hold`).
+        owned.release(request.output_dir, run_id)
+        raise
     result.run_id = run_id
     out = request.output_dir
     if os.path.isfile(out / owned.MARKER):
         try:
-            owned.record_outputs(out, WRITTEN_NAMES)
+            owned.record_outputs(out, WRITTEN_NAMES, run_id=run_id)
         except (OSError, ValueError) as exc:
             logger.exception("could not record what the run wrote into %s", out)
             result.limitations.append(
@@ -3336,11 +3341,17 @@ def _run_embedding_tune(
     # directory's record lists what was written.
     workspace = request.output_dir
     OWNED["make_owned_dir"](workspace, workspace)
-    owned.write_marker(workspace, run_id)
+    try:
+        owned.write_marker(workspace, run_id)
+    except (OSError, owned.RecordRefused) as exc:
+        # Another run's marker, or one that does not read: a refusal, said in a line.
+        raise EmbeddingTuneError(f"training was not attempted: {exc}") from None
     # A rerun replaces the model and metrics an earlier run recorded here rather
     # than saving over them file by file; the image cache is kept, keyed by what
     # it holds. Anything unrecorded was refused when the directory was claimed.
-    replaced = owned.remove_recorded(workspace, WRITTEN_NAMES, ("model", "embed_metrics.json"))
+    replaced = owned.remove_recorded(
+        workspace, WRITTEN_NAMES, ("model", "embed_metrics.json"), run_id=run_id
+    )
     if replaced:
         result.limitations.append(
             f"replaced the outputs an earlier run recorded in {workspace} ({len(replaced)} "

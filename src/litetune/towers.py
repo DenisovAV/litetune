@@ -86,7 +86,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -1341,6 +1341,69 @@ def _probe_links(work: Path) -> None:
         ) from None
 
 
+def _is_list_of(value: object, kind: type) -> bool:
+    return isinstance(value, list) and all(isinstance(v, kind) for v in value)
+
+
+def _is_count(value: object) -> bool:
+    # `type(...) is int`: a bool is an int to isinstance, and a count of True is not one.
+    return value is None or type(value) is int
+
+
+def _is_flag(value: object) -> bool:
+    # `type(...) is bool`: 0 and 1 equal False and True, and are not the script's answer.
+    return value is None or type(value) is bool
+
+
+def _is_parts(value: object) -> bool:
+    # Each dropped or added section as `summarise` reads it: its size and its model type.
+    return isinstance(value, list) and all(
+        isinstance(part, dict)
+        and type(part.get("bytes")) is int
+        and part["bytes"] >= 0
+        and isinstance(part.get("model_type"), str)
+        for part in value
+    )
+
+
+# Every field `drop_towers` and `add_towers` read by key, with the rule its value meets: each
+# must be there, where `None` is the script's own answer for some of them.
+_DROP_FIELDS: dict[str, tuple[Callable[[object], bool], str]] = {
+    "sections": (lambda v: _is_list_of(v, dict), "a list of objects"),
+    "builder": (lambda v: isinstance(v, str), "a string"),
+    "dropped": (_is_parts, "a list of sections with their 'bytes' and 'model_type'"),
+}
+_ADD_FIELDS: dict[str, tuple[Callable[[object], bool], str]] = {
+    "sections": _DROP_FIELDS["sections"],
+    "builder": _DROP_FIELDS["builder"],
+    "added": (_is_parts, "a list of sections with their 'bytes' and 'model_type'"),
+    "metadata_changes": (lambda v: _is_list_of(v, str), "a list of strings"),
+    "metadata_source": (lambda v: v in ("donor", "bundle"), "'donor' or 'bundle'"),
+    "metadata_raw_differs": (_is_flag, "a boolean or null"),
+    "tokens_checked": (_is_count, "a count or null"),
+    "embedding_width": (_is_count, "a count or null"),
+}
+
+
+def _report_problem(report: dict[str, Any], mode: str, work: Path) -> str | None:
+    """Why the script's report cannot be used, or None: every field `drop_towers` and
+    `add_towers` read, there and with its type, checked before anything is published."""
+    rebuilt = report.get("rebuilt")
+    if not isinstance(rebuilt, str) or not Path(rebuilt).resolve().is_relative_to(work.resolve()):
+        return "its 'rebuilt' is not a file in the run's own folder"
+    for name, (fits, kind) in (_DROP_FIELDS if mode == "drop" else _ADD_FIELDS).items():
+        if name not in report:
+            return f"it has no {name!r}"
+        if not fits(report[name]):
+            return f"its {name!r} is not {kind}"
+    floors = report.get("min_runtime_version")
+    if floors is not None and not (
+        isinstance(floors, dict) and all(isinstance(v, str) for v in floors.values())
+    ):
+        return "its 'min_runtime_version' is not an object of versions"
+    return None
+
+
 def _rebuild(
     spec: dict[str, Any],
     model: Path,
@@ -1360,7 +1423,15 @@ def _rebuild(
             f"{output} already exists; name a new file -- the input is never overwritten"
         )
     if auto_provision:
-        env.provision(events=events)
+        try:
+            env.provision(events=events)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            # A refusal, which exits as the traceback it replaces did, with the reason in a line:
+            # its first, masked; the whole of it at debug.
+            logger.debug("provisioning %s failed", env.name, exc_info=exc)
+            raise TowersError(
+                f"the {env.name} environment could not be provisioned: {envs.one_line(exc)}"
+            ) from None
     if not env.ready:
         raise TowersError(f"environment {env.name!r} {env.unready_detail}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1383,18 +1454,42 @@ def _rebuild(
         except subprocess.TimeoutExpired:
             raise TowersError(f"the rebuild did not finish within {timeout}s") from None
         if proc.returncode != 0:
-            stderr = proc.stderr or ""
+            stderr = envs.masked_tail(proc.stderr, 2000)
             last = next((ln for ln in reversed(stderr.splitlines()) if ln.strip()), "no stderr")
-            logger.warning("towers rebuild of %s failed:\n%s", model, stderr[-2000:])
+            logger.warning("towers rebuild of %s failed:\n%s", model, stderr)
             reading = read_returncode(proc.returncode)
             raise TowersError(f"the rebuild script {reading.describe('the bundle')}: {last}")
         if not result.is_file():
             raise TowersError("the rebuild script exited 0 without writing its report")
-        report: dict[str, Any] = json.loads(result.read_text(encoding="utf-8"))
-        rebuilt = report.get("rebuilt")
-        if report.get("reason") or not rebuilt or not Path(rebuilt).is_file():
+        try:
+            report: dict[str, Any] = json.loads(result.read_text(encoding="utf-8"))
+        except envs.UNREADABLE_REPORT as exc:
             raise TowersError(
-                f"{report.get('reason') or 'the rebuild wrote nothing'}; nothing was written"
+                f"the rebuild script's report {result.name} could not be read: {exc}; "
+                "nothing was written"
+            ) from None
+        if not isinstance(report, dict):
+            raise TowersError(
+                f"the rebuild script's report {result.name} is not an object; nothing was written"
+            )
+        try:
+            report = envs.masked_messages(report)
+        except envs.ReportTooDeep as exc:
+            raise TowersError(
+                f"the rebuild script's report {result.name} could not be read: {exc}; "
+                "nothing was written"
+            ) from None
+        rebuilt = report.get("rebuilt")
+        reason = report.get("reason")
+        if reason and not isinstance(reason, str):
+            reason = "the rebuild gave a reason that is not text"
+        if reason or not rebuilt or (isinstance(rebuilt, str) and not Path(rebuilt).is_file()):
+            raise TowersError(f"{reason or 'the rebuild wrote nothing'}; nothing was written")
+        problem = _report_problem(report, spec["mode"], work)
+        if problem is not None:
+            raise TowersError(
+                f"the rebuild script's report {result.name} cannot be used: {problem}; "
+                "nothing was written"
             )
         _publish(Path(rebuilt), output)
         return report

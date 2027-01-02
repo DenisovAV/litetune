@@ -352,7 +352,7 @@ def main():
     write(result_path, out)
     for entry in spec["variants"]:
         started = time.time()
-        argv = [sys.executable, "-m", BUILDER, "-i", model_dir, "-o", entry["path"],
+        argv = [sys.executable, "-P", "-m", BUILDER, "-i", model_dir, "-o", entry["path"],
                 "-p", entry["precision"], "-e", entry["provider"], "-c", spec["cache"],
                 *entry["options"]]
         proc = subprocess.run(argv, capture_output=True, text=True, errors="replace")
@@ -461,11 +461,13 @@ def _add(result: SttOnnxResult, events: EventStream, check: Check) -> Check:
 
 def claim_output_dir(output_dir: Path) -> OwnedFolder:
     folders = tuple(variant_name(p, r) for p in PROVIDERS for r in PRECISIONS)
-    folder = OwnedFolder.claim(
-        output_dir, OWNER_MARKER, files=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME), folders=folders
+    return OwnedFolder.claim(
+        output_dir,
+        OWNER_MARKER,
+        files=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME),
+        folders=folders,
+        guarded=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME),
     )
-    folder.refuse_foreign([stt_dataset.CONVERT_RECORD_NAME, LOG_NAME, *folder.previous])
-    return folder
 
 
 def run_stt_onnx(request: SttOnnxRequest, events: EventStream | None = None) -> SttOnnxResult:
@@ -475,25 +477,35 @@ def run_stt_onnx(request: SttOnnxRequest, events: EventStream | None = None) -> 
         folder = claim_output_dir(request.output_dir)
     except (RecordRefused, NotOurs, OSError) as exc:
         raise SttOnnxError(f"--output-dir: {exc}") from exc
-    events.stage_started("convert-onnx", model=request.model, direction=stt_dataset.DIRECTION)
+    # The record is written only once the stage began: a failure before that leaves an
+    # earlier run's convert.json as it was, and only gives the folder back.
+    started = False
     try:
+        events.stage_started("convert-onnx", model=request.model, direction=stt_dataset.DIRECTION)
+        started = True
         _run(request, events, result, folder)
     finally:
-        try:
-            staging = folder.stage()
-            (staging / stt_dataset.CONVERT_RECORD_NAME).write_text(
-                json.dumps(jsonfile.finite(result.as_dict()), indent=2), encoding="utf-8"
-            )
-            folder.install([stt_dataset.CONVERT_RECORD_NAME])
-            folder.record_files(folder.actual())
-        except (OSError, RecordRefused, NotOurs, InstallError):
-            logger.exception("could not write the convert record in %s", folder.root)
+        if started:
+            _write_record(result, folder)
         try:
             folder.discard_staging()
         except OSError:
             logger.exception("could not remove the staging folder in %s", folder.root)
+        folder.release()
     events.stage_finished(result.outcome.value, direction=stt_dataset.DIRECTION)
     return result
+
+
+def _write_record(result: SttOnnxResult, folder: OwnedFolder) -> None:
+    try:
+        staging = folder.stage()
+        (staging / stt_dataset.CONVERT_RECORD_NAME).write_text(
+            json.dumps(jsonfile.finite(result.as_dict()), indent=2), encoding="utf-8"
+        )
+        folder.install([stt_dataset.CONVERT_RECORD_NAME])
+        folder.record_files(folder.actual())
+    except (OSError, RecordRefused, NotOurs, InstallError):
+        logger.exception("could not write the convert record in %s", folder.root)
 
 
 def _run(
@@ -635,8 +647,8 @@ def _run(
     (staging / LOG_NAME).write_text((proc.stdout or "") + (proc.stderr or ""), encoding="utf-8")
     try:
         loaded = json.loads((staging / RESULT_NAME).read_text(encoding="utf-8"))
-        result.script = loaded if isinstance(loaded, dict) else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        result.script = envs.masked_messages(loaded) if isinstance(loaded, dict) else {}
+    except envs.UNREADABLE_REPORT:
         result.script = {}
     if proc.returncode == REFUSED_EXIT and isinstance(result.script.get("training_refused"), str):
         _keep(folder, [LOG_NAME])

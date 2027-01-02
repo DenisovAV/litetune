@@ -1013,7 +1013,7 @@ def _run_script(
         return None
     else:
         result.seconds["script"] = round(time.monotonic() - started, 3)
-        said = (proc.stderr or "").strip()[-600:] or "no stderr"
+        said = envs.masked_tail((proc.stderr or "").strip(), 600) or "no stderr"
         reading = read_returncode(proc.returncode)
         if not reading.conclusive:
             answer = ended(f"{reading.describe('the export script')}: {said}")

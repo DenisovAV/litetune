@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import devices, envs, jsonfile, stt_dataset
+from litetune import devices, envs, jsonfile, owned, stt_dataset
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
@@ -88,6 +88,9 @@ DATA_CHECK: Final = "speech split"
 MODEL_CHECK: Final = "base Whisper checkpoint"
 ROWS_CHECK: Final = "transcripts fit the decoder"
 CHECKPOINT_CHECK: Final = "merged checkpoint written"
+REPORT_CHECK: Final = "tune.json written"
+# The check a run that raised part-way records, so its tune.json does not read as passed.
+RUN_CHECK: Final = "stt tune finished"
 
 REFUSED_EXIT: Final = 3
 
@@ -599,9 +602,9 @@ def _model_files(model_dir: Path) -> dict[str, dict[str, Any]]:
 
 
 def claim_output_dir(output_dir: Path) -> OwnedFolder:
-    folder = OwnedFolder.claim(output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(MODEL_DIR,))
-    folder.refuse_foreign([*STAGE_FILES, *folder.previous])
-    return folder
+    return OwnedFolder.claim(
+        output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(MODEL_DIR,), guarded=STAGE_FILES
+    )
 
 
 def run_stt_tune(request: SttTuneRequest, events: EventStream | None = None) -> SttTuneResult:
@@ -620,29 +623,50 @@ def run_stt_tune(request: SttTuneRequest, events: EventStream | None = None) -> 
     except (RecordRefused, NotOurs, OSError) as exc:
         raise SttTuneError(f"--output-dir: {exc}") from exc
     result.run_id = folder.marker
-    events.stage_started("train", model=request.model, direction=stt_dataset.DIRECTION)
+    # The report is written only once the stage began: a failure before that leaves an
+    # earlier run's tune.json as it was, and only gives the folder back.
+    started = False
     try:
+        events.stage_started("train", model=request.model, direction=stt_dataset.DIRECTION)
+        started = True
         _run(request, events, result, split, folder)
+    except BaseException as exc:
+        # The report the `finally` writes says so: without this it would carry the checks that
+        # had passed so far, and a run that stopped half-way would read as passed.
+        _add(result, events, Check.unchecked(RUN_CHECK, _stopped(exc)))
+        raise
     finally:
-        _write_report(result, events, folder)
+        if started:
+            _write_report(result, events, folder)
         try:
             folder.discard_staging()
         except OSError:
             logger.exception("could not remove the staging folder in %s", folder.root)
+        folder.release()
     events.stage_finished(result.outcome.value, direction=stt_dataset.DIRECTION)
     return result
 
 
+def _stopped(exc: BaseException) -> str:
+    """Why the run stopped, in a line: the exception's type and the end of its first line."""
+    first = (str(exc).strip().splitlines() or [""])[0]
+    said = _tail(first, 300)
+    return f"the run stopped before it finished ({type(exc).__name__}{': ' + said if said else ''})"
+
+
 def _write_report(result: SttTuneResult, events: EventStream, folder: OwnedFolder) -> None:
     try:
-        staging = folder.stage()
-        (staging / REPORT_NAME).write_text(
-            json.dumps(jsonfile.finite(result.as_dict()), indent=2), encoding="utf-8"
-        )
-        folder.install([REPORT_NAME])
-        folder.record_files(folder.actual())
-    except (OSError, RecordRefused, NotOurs, InstallError):
-        logger.exception("could not write %s", folder.root / REPORT_NAME)
+        text = json.dumps(jsonfile.finite(result.as_dict()), indent=2)
+        owned.install_report(folder, REPORT_NAME, text)
+    except (OSError, ValueError, RecordRefused, NotOurs, InstallError) as exc:
+        # Said in the result the command prints, as a check that did not run, so the command
+        # does not exit 0 on a run whose record is lost.
+        said = owned.report_unwritten(folder.root / REPORT_NAME, exc)
+        logger.warning("%s", said)
+        logger.debug("the report's write failed", exc_info=exc)
+        check = Check.unchecked(REPORT_CHECK, said)
+        result.checks.add(check)
+        events.check(check)
         return
     events.artifact(str(folder.root / REPORT_NAME), name=REPORT_NAME)
 
@@ -807,8 +831,8 @@ def _run(
     (staging / LOG_NAME).write_text((proc.stdout or "") + (proc.stderr or ""), encoding="utf-8")
     try:
         loaded = json.loads((staging / RESULT_NAME).read_text(encoding="utf-8"))
-        result.script = loaded if isinstance(loaded, dict) else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        result.script = envs.masked_messages(loaded) if isinstance(loaded, dict) else {}
+    except envs.UNREADABLE_REPORT:
         result.script = {}
     stage = result.script.get("stage")
     stderr = proc.stderr or ""
@@ -849,7 +873,7 @@ def _run(
             ),
         )
     elif proc.returncode != 0:
-        why = result.script.get("failed") or _tail(stderr) or "no stderr"
+        why = _tail(str(result.script.get("failed") or stderr)) or "no stderr"
         _add(
             result,
             events,

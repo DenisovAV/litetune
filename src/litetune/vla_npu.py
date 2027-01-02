@@ -1034,7 +1034,7 @@ def loader_path(path, root):
     if not os.path.exists(gpu):
         return path
     try:
-        probe = subprocess.run([sys.executable, "-c",
+        probe = subprocess.run([sys.executable, "-P", "-c",
                                 "import ctypes, sys; ctypes.CDLL(sys.argv[1])", gpu],
                                capture_output=True, timeout=300)
         if probe.returncode >= 0:

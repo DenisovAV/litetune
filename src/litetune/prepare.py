@@ -4964,26 +4964,31 @@ def claim_output_dir(output_dir: Path, data: Path) -> OwnedFolder:
         )
     except (RecordRefused, NotOurs) as exc:
         raise PrepareError(f"--output-dir: {exc}") from exc
-    where, source = output_dir.resolve(), data.resolve()
-    owned = (*STAGE_FILES, IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, OWNER_MARKER)
-    if (source.parent == where and source.name in owned) or any(
-        source.is_relative_to(where / name) for name in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR)
-    ):
-        raise PrepareError(
-            f"--output-dir {output_dir} would overwrite --data {data}: prepare writes "
-            f"{', '.join(STAGE_FILES)} there. Name another folder, or move the data"
-        )
-    for media in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, f"{VIDEO_DIR}/{FRAMES_DIR}"):
-        path = output_dir / media
-        if path.is_symlink() or (path.exists() and not path.is_dir()):
-            raise PrepareError(
-                f"--output-dir: {path} is not a folder; prepare writes pictures and clips into "
-                "it. Move it away"
-            )
     try:
-        folder.refuse_foreign([*STAGE_FILES, *folder.previous])
-    except (RecordRefused, NotOurs) as exc:
-        raise PrepareError(f"--output-dir: {exc}") from exc
+        where, source = output_dir.resolve(), data.resolve()
+        owned = (*STAGE_FILES, IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, OWNER_MARKER)
+        if (source.parent == where and source.name in owned) or any(
+            source.is_relative_to(where / name) for name in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR)
+        ):
+            raise PrepareError(
+                f"--output-dir {output_dir} would overwrite --data {data}: prepare writes "
+                f"{', '.join(STAGE_FILES)} there. Name another folder, or move the data"
+            )
+        for media in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, f"{VIDEO_DIR}/{FRAMES_DIR}"):
+            path = output_dir / media
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                raise PrepareError(
+                    f"--output-dir: {path} is not a folder; prepare writes pictures and clips into "
+                    "it. Move it away"
+                )
+        try:
+            folder.refuse_foreign([*STAGE_FILES, *folder.previous])
+        except (RecordRefused, NotOurs) as exc:
+            raise PrepareError(f"--output-dir: {exc}") from exc
+    except BaseException:
+        # Refused after the claim: the folder is given back (`owned.hold`).
+        folder.release()
+        raise
     return folder
 
 
@@ -5087,6 +5092,13 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
     """
     folder = claim_output_dir(request.output_dir, request.data)
     try:
+        # Begun before the refusal report can be written: a failure before that leaves an
+        # earlier run's prepare.json as it was, and only gives the folder back.
+        events = _started(request, events)
+    except BaseException:
+        folder.release()
+        raise
+    try:
         return _prepare(request, events, folder)
     except Exception as exc:
         _refusal_report(request, exc, folder)
@@ -5095,6 +5107,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         raise
     finally:
         _discard_staging(folder)
+        folder.release()
 
 
 def _discard_staging(folder: OwnedFolder) -> None:
@@ -5106,16 +5119,17 @@ def _discard_staging(folder: OwnedFolder) -> None:
         logger.exception("could not remove the staging folder in %s", folder.root)
 
 
-def _prepare(
-    request: PrepareRequest, events: EventStream | None, folder: OwnedFolder
-) -> PrepareResult:
+def _started(request: PrepareRequest, events: EventStream | None) -> EventStream:
     # This run's own record of which host variables it dropped, so a second
     # run in one process -- a notebook, a service -- says what the first
     # one did instead of inheriting its silence.
     envs.forget_reported_drops()
     events = events or EventStream(echo_json=False)
     events.stage_started("prepare", data=str(request.data), seed=request.seed)
+    return events
 
+
+def _prepare(request: PrepareRequest, events: EventStream, folder: OwnedFolder) -> PrepareResult:
     # The family decides how a structured target is spelled, and it is read
     # from the model rather than asked of the caller. A run that named no
     # model gets `None`: FunctionGemma's format, and a limitation saying so.

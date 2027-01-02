@@ -484,7 +484,7 @@ def test_a_tune_record_is_the_one_format_with_bare_digests(tmp_path):
     (out / "model").mkdir(parents=True)
     (out / "model" / "a.bin").write_bytes(b"a")
     owned.write_marker(out, "r")
-    owned.record_outputs(out, ("model",))
+    owned.record_outputs(out, ("model",), run_id="r")
 
     body = json.loads((out / owned.MARKER).read_text(encoding="utf-8"))
     assert body == {
@@ -523,7 +523,7 @@ def test_an_unrecorded_or_changed_entry_refuses_the_claim(tmp_path):
     (out / "model").mkdir(parents=True)
     (out / "model" / "a.bin").write_bytes(b"a")
     owned.write_marker(out, "r")
-    owned.record_outputs(out, ("model",))
+    owned.record_outputs(out, ("model",), run_id="r")
 
     (out / "model" / "a.bin").write_bytes(b"changed")
     assert owned.unrecorded(out, ("model",)) == [out / "model" / "a.bin"]
@@ -636,11 +636,11 @@ def test_removing_what_the_record_lists_stops_at_a_file_changed_since(tmp_path):
     (out / "model").mkdir(parents=True)
     (out / "model" / "a.bin").write_bytes(b"a")
     owned.write_marker(out, "r")
-    owned.record_outputs(out, ("model",))
+    owned.record_outputs(out, ("model",), run_id="r")
     (out / "model" / "a.bin").write_bytes(b"changed")
 
     with pytest.raises(owned.OwnedPathError, match="is not what"):
-        owned.remove_recorded(out, ("model",), ("model",))
+        owned.remove_recorded(out, ("model",), ("model",), run_id="r")
     assert (out / "model" / "a.bin").read_bytes() == b"changed"
 
 
@@ -730,7 +730,7 @@ def test_an_unreadable_record_is_a_value_error_for_the_callers_that_catch_one(tm
     (out / owned.MARKER).write_text("{}", encoding="utf-8")
 
     with pytest.raises(ValueError):
-        owned.record_outputs(out, ("model",))
+        owned.record_outputs(out, ("model",), run_id="r")
 
 
 def test_a_bundle_member_is_not_moved_through_a_link_made_after_the_claim(tmp_path):
@@ -800,10 +800,10 @@ def test_removing_a_recorded_folder_keeps_what_else_it_holds(tmp_path):
     (out / "model").mkdir(parents=True)
     (out / "model" / "a.bin").write_bytes(b"a")
     owned.write_marker(out, "r")
-    owned.record_outputs(out, ("model",))
+    owned.record_outputs(out, ("model",), run_id="r")
     (out / "model" / "theirs.txt").write_text("theirs", encoding="utf-8")
 
-    removed = owned.remove_recorded(out, ("model",), ("model",))
+    removed = owned.remove_recorded(out, ("model",), ("model",), run_id="r")
 
     assert removed == [out / "model" / "a.bin"]
     assert (out / "model" / "theirs.txt").read_text(encoding="utf-8") == "theirs"
