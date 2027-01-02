@@ -85,8 +85,20 @@ for any text task: litetune does not put the schema into it.
   target the schema rejects. It refuses schema rows with pictures or audio
   clips, beside `--declarations`, and read as decisions (labels, or
   `--questions`); `tune` refuses the same three. It writes the
-  completion from the target: one JSON value, keys in the order the schema's
-  `properties` lists them, so every row is spelled one way. `tune` records the
+  completion from the target: one JSON value, no space after a comma or a colon,
+  keys in the order the schema's `properties` lists them, so every row is spelled one way.
+  LiteRT-LM's constraint cannot write those spaces on a ByteLevel tokenizer, nor
+  a space inside an `enum`, a `const` or a property name, which
+  compact JSON does not change
+  ([In your app](apps.md#structured-output)); a split 0.13.3 or earlier wrote,
+  with spaces, is refused by `tune`, and `verify` still reads one. `prepare.json`
+  and the checkpoint's `litetune.json` record the spelling, `convert litertlm`
+  copies it into `source.json` beside the file, and the bundle's contract states
+  the one the model was trained on, or that it is not on record. A small model may need more
+  rows to learn compact JSON: on an 8-field address task, Gemma 3 270M trained on
+  500 rows got 83, 120 and 108 of 200 held-out rows right over three seeds,
+  against 149, 134 and 139 with spaces; on 2,000 rows, one run each, 197 against
+  195 ([#236](https://github.com/DenisovAV/litetune/pull/236)). `tune` records the
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
   give another schema.
   `ResponseFormat.jsonSchema` takes them in a narrower form:
@@ -123,9 +135,19 @@ for any text task: litetune does not put the schema into it.
   (a leaked special token, a degenerate repetition), fail the check
   `constrained run held the schema`; a run that does not complete, including
   one that exits non-zero or is killed after writing every reply, leaves it
-  `could_not_check`, with the reason. Neither decides the status: the
-  constrained run is never gated, and the unconstrained measurement, its
-  attribution and its gate stand. It is LiteRT-LM's only: an ONNX folder, an
+  `could_not_check`, with the reason. Neither decides the status. A reply can
+  hold the schema and lose its values — all `null`, where the fields are
+  nullable — so one thing about the constrained run is gated, with no flag: a
+  loss of exact match against the unconstrained run (`constraint_effect`) that an
+  exact McNemar test puts below p=0.05, two-sided, fails the check `no significant
+  loss under the constraint`, quoting the first reply that went from right to
+  wrong. With no reply gained, that takes six lost, at any split size; a smaller
+  loss passes. The check needs at least six rows that are right unconstrained: with fewer it
+  cannot fail. The run then ends `failed_gate`, in place of `passed`,
+  `inconclusive` or `unmeasured`: the loss is between two runs of the same model,
+  and stands whatever the reference showed. `failed_harness` stays
+  `failed_harness`, with the failed check beside it. The unconstrained measurement,
+  its attribution and its gate stand beside it. The constrained run is LiteRT-LM's only: an ONNX folder, an
   NPU file and a `prerendered` split are scored `json-schema` unconstrained,
   and the manifest records the constrained run as not applicable, with why.
 - **`bundle`** and `bundle --lora-file` write the schema, its digest, the scorer

@@ -49,7 +49,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from litetune import wheels
+from litetune import structured, wheels
 from litetune.checks import Check, Outcome, worst
 from litetune.fast_vlm_export import (
     INTERNVL3_FILE,
@@ -701,7 +701,8 @@ _GEMMA4_RECIPE_REASON = (
     "recipes reach int4. This is a recommendation and not a substitution: the recipe you asked for "
     "is the recipe that was exported. Of the two, litetune has measured dynamic_wi4b32_afp32 once, "
     "on base weights rather than a tuned checkpoint (MEASUREMENTS.md), and dynamic_wi4c_hr_afp32 "
-    "not at all"
+    "not at all. litetune's int4, dynamic_wi4b32_emb8_afp32, is that block-32 int4 with the "
+    "embedding table and the output projection at int8"
 )
 
 # Sourced: peft 0.20.0 ships this scope itself. Its
@@ -871,7 +872,12 @@ def _gemma4(
         ),
         min_transformers="5.5.0",
         min_transformers_reason=_GEMMA4_TRANSFORMERS_REASON,
-        recommended_recipes=("dynamic_wi4c_hr_afp32", "dynamic_wi4b32_afp32"),
+        # With litetune's int4, the recommended block-32 int4 with its table and head at int8.
+        recommended_recipes=(
+            "dynamic_wi4c_hr_afp32",
+            "dynamic_wi4b32_afp32",
+            "dynamic_wi4b32_emb8_afp32",
+        ),
         recipe_reason=_GEMMA4_RECIPE_REASON,
         limitations=(_GEMMA4_NOT_GOOGLES_ARTIFACT, *limitations),
         extra_stop_tokens=("<turn|>", "<|tool_response>"),
@@ -3251,6 +3257,25 @@ def read_training_record(reference: str) -> tuple[dict, Path] | None:
     return data, sidecar
 
 
+def trained_spelling(checkpoint: str) -> str | None:
+    """How a checkpoint's structured-output completions were spelled, or `None` if unrecorded.
+
+    `tune` records it beside the schema's digest from the version that wrote them compact;
+    a checkpoint with the digest alone was trained on `structured.SPACED`.
+    """
+    try:
+        read = read_training_record(checkpoint)
+    except (OSError, ValueError):
+        # Unknown, and not this reader's to report: `verify`'s prompt-mode check reads the
+        # same record of its reference, and fails on one it cannot read.
+        logger.warning("could not read the training record of %s", checkpoint, exc_info=True)
+        return None
+    if read is None or read[0].get("structured_output_sha256") is None:
+        return None
+    recorded = read[0].get("structured_output_spelling", structured.SPACED)
+    return recorded if isinstance(recorded, str) else None
+
+
 def _is_a_directory(path: Path) -> bool:
     """Whether `path`, links followed, is a directory; an error for a broken link on the way."""
     try:
@@ -4158,7 +4183,7 @@ def plan_export(
 
     recommendations: list[str] = []
     if rules.recommended_recipes and recipes:
-        # By the recipe a name stands for, as above: `int4` is `dynamic_wi4b32_afp32`.
+        # By the recipe a name stands for, as above: `int4` is `dynamic_wi4b32_emb8_afp32`.
         overlap = [r for r in recipes if _resolve_recipe(r) in rules.recommended_recipes]
         if not overlap:
             recommendations.append(

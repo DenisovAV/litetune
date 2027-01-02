@@ -1720,8 +1720,14 @@ def _refuse_what_tune_refuses(
 
 
 def _rows_from(
-    path: Path, objects: Sequence[tuple[int, dict[str, Any]]], wire_format: WireFormat | None
+    path: Path,
+    objects: Sequence[tuple[int, dict[str, Any]]],
+    wire_format: WireFormat | None,
+    *,
+    preparing: bool = False,
 ) -> list[Row]:
+    """`preparing`: the rows are `prepare`'s input, not a split `tune` trains, so a completion
+    in the old spelling is theirs to drop rather than a reason to prepare again."""
     rows: list[Row] = []
     for lineno, obj in objects:
         try:
@@ -1738,6 +1744,19 @@ def _rows_from(
             # other is a second answer that could disagree with the target.
             spelled = structured.render(target.value, target.schema)
             if obj["completion"] != spelled:
+                if obj["completion"] == structured.render_spaced(target.value, target.schema):
+                    remedy = (
+                        "Drop the 'completion', which `prepare` writes from the 'target', or "
+                        "spell it with no space after a comma or a colon"
+                        if preparing
+                        else "Prepare again from the raw rows, and train the split it writes"
+                    )
+                    raise PrepareError(
+                        f"{path}:{lineno}: the 'completion' is spelled as `prepare` wrote it up to "
+                        "0.13.3, with a space after each comma and colon, which LiteRT-LM cannot "
+                        "write on a ByteLevel tokenizer when it holds the reply to the schema. "
+                        f"{remedy}"
+                    )
                 raise PrepareError(
                     f"{path}:{lineno}: a structured-output row's answer is its 'target', and "
                     "this one also gives a 'completion' that is not the target as litetune "
@@ -4371,6 +4390,7 @@ class PrepareResult:
                 {
                     "structured_output": {
                         "schema_sha256": self.structured_output.schema_sha256,
+                        "spelling": structured.COMPACT,
                         "scorer": structured.SCORER,
                     }
                 }
@@ -5275,7 +5295,7 @@ def _prepare(
                 "a calibration split is set aside for decision rows only, and these rows are not "
                 "decisions: they give completions or targets, and no --questions was given"
             )
-        rows = _rows_from(request.data, objects, wire)
+        rows = _rows_from(request.data, objects, wire, preparing=True)
         # Before the media are located or opened: `tune` refuses such a split
         # before training, and with these words.
         family = _family_of(request.base_model)

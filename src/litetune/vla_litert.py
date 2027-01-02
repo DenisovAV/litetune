@@ -304,6 +304,30 @@ def source_of(recipe: str) -> str:
     return recipes.LITETUNE if resolved in VLA_RECIPES else recipes.source_of(resolved)
 
 
+# The file a policy's GPTQ graphs are quantized with, in its staging folder (`readback_rules`).
+READBACK_RULES_NAME: Final = "readback_rules.json"
+
+
+def readback_base() -> list[dict[str, Any]] | None:
+    """The language model's int4 readback rules a policy's GPTQ file is quantized with: without
+    the output-projection rule, which is not a policy's; None where that recipe has none."""
+    rules = recipes.readback_definition(LLM_INT4)
+    return None if rules is None else recipes.without_head_rule(rules)
+
+
+def readback_rules(folder: Path) -> Path | None:
+    """`readback_base` written into `folder` for a policy's script, every policy's the same
+    (SmolVLA, π0.5, GR00T), and the same rules its report records (`definition_of`); None where
+    there are none."""
+    base = readback_base()
+    if base is None:
+        return None
+    path = folder / READBACK_RULES_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(base, indent=2), encoding="utf-8")
+    return path
+
+
 def definition_of(recipe: str, readback: bool = False) -> list[dict[str, Any]] | None:
     """The rules recorded for a recipe. A VLA recipe's: its base's rules (a toolchain recipe as
     `{"toolchain_recipe": name}`) and, for a generated one, the rule whose regex the script's
@@ -314,9 +338,8 @@ def definition_of(recipe: str, readback: bool = False) -> list[dict[str, Any]] |
         rules = recipes.definition_of(LLM_FP16) or []
         return [r for r in rules if r.get("operation") != "EMBEDDING_LOOKUP"]
     if resolved == VLA_INT4:
-        base = (
-            recipes.readback_definition(LLM_INT4) if readback else recipes.definition_of(LLM_INT4)
-        )
+        # The language model's head rule is not a policy's: its rules stay as they were.
+        base = readback_base() if readback else recipes.definition_of(LLM_INT4)
         return [
             *(base or []),
             dict(UNALIGNED_INT4_RULE),
@@ -1634,7 +1657,7 @@ def script_spec(
         if calibration is not None
         else None
     )
-    readback = recipes.readback_recipe(LLM_INT4)
+    readback = readback_rules(staging.root)
     return {
         "policy": str(source.policy_dir.absolute()),
         "float": str(staging.float_file),

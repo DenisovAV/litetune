@@ -44,10 +44,8 @@ def test_with_a_split_groots_int4_names_the_readback_rules_and_the_frames(tmp_pa
     result = _groot(tmp_path, calibration_data=_split_file(tmp_path))
     spec = run.calls[-1]["spec"]
     (entry,) = spec["recipes"]
-    assert entry["gptq"] == {
-        "readback": str(recipes.readback_recipe(vla_litert.LLM_INT4)),
-        "off_grid_rule": vla_litert.off_grid_rule(),
-    }
+    assert Path(entry["gptq"]["readback"]).name == vla_litert.READBACK_RULES_NAME
+    assert entry["gptq"]["off_grid_rule"] == vla_litert.off_grid_rule()
     assert spec["calibration"]["episodes"] == SPLIT["train_episodes"]
     assert Path(spec["gptq_float_dir"]).name == vla_litert.GPTQ_FLOAT_DIR
     assert result.calibration is not None and result.calibration.origin == vla_litert.FROM_FLAG
@@ -734,4 +732,33 @@ def test_an_int4_the_quantizer_refused_gptqs_weights_for_is_not_rounded_in_their
         "phase": "gptq",
         "reason": "the quantizer did not take it",
         "int4_weights": refused,
+    }
+
+
+def test_groots_gptq_graphs_are_given_the_readback_rules_its_report_records(tmp_path, run):
+    """The script is handed the LLM's readback rules without its output-projection rule
+    (`vla_litert.readback_rules`), the rules the report records for the graphs GPTQ wrote."""
+    given: list[Any] = []
+
+    def answer(spec: dict[str, Any]) -> dict[str, Any]:
+        (entry,) = spec["recipes"]
+        given.append(json.loads(Path(entry["gptq"]["readback"]).read_text(encoding="utf-8")))
+        got = groot_base.FakeGrootRun._answer(run, spec)
+        got["recipes"]["int4"]["int4_weights"] = account
+        return got
+
+    account = _gptq_answer()
+    account["off_grid"] = {"llm": {"ops": [], "in_graph": [], "regex": None}}
+    run._answer = answer
+    result = _groot(tmp_path, calibration_data=_split_file(tmp_path))
+    assert result.outcome is Outcome.PASSED, [
+        (n, v, detail(result, n)) for n, v in checks(result).items() if v != "passed"
+    ]
+    report = json.loads((tmp_path / "out" / "int4" / "convert.json").read_text("utf-8"))
+    recorded = report["recipe_rules"]["llm"]
+    (rules,) = given
+    assert rules == recorded[: len(rules)] == vla_litert.readback_base()
+    assert recipes.HEAD_RULE_REGEX not in {r.get("regex") for r in rules}
+    assert recipes.HEAD_RULE_REGEX in {
+        r.get("regex") for r in recipes.readback_definition(vla_litert.LLM_INT4) or []
     }

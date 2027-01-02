@@ -3057,6 +3057,7 @@ def cached_environments() -> list[CachedEnv]:
             VLA_PI05_SIM,
             VLA_PI05_CUDA,
             VLA_PI05_SIM_CUDA,
+            CALIBRATION_TEXT,
         )
     }
     out = [
@@ -4036,6 +4037,14 @@ TRAIN_VISION = StageEnv(
         "pillow==13.0.0",
         "num2words==0.5.14",
     ),
+)
+
+# What builds the general-text rows GPTQ calibrates on by default (`general_text`): pyarrow reads
+# wikitext's parquet, which no export environment can, and huggingface-hub fetches both files at
+# their pinned revisions. Both pins are VLA's, whose wheels the table has on record.
+CALIBRATION_TEXT = StageEnv(
+    name="calibration-text",
+    requirements=("pyarrow==27.0.0", "huggingface-hub==2.8.0"),
 )
 
 # TRAIN_VISION, plus the decoder the checkpoint's own video processor reads a clip with: the

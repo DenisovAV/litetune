@@ -197,11 +197,36 @@ def test_with_a_split_the_int4_entry_names_the_readback_rules_and_the_frames(run
     model = _tune_output(tmp_path)
     _record_split(model, _split(tmp_path))
     _with_int4(run, _gptq_answer())
+    files: dict[str, Any] = {}
+    answer_with_int4 = run.on_run
+    assert answer_with_int4 is not None
+
+    def read_rules(spec: dict[str, Any]) -> None:
+        files.update(
+            {
+                e["name"]: json.loads(Path(e["gptq"]["readback"]).read_text(encoding="utf-8"))
+                for e in spec["recipes"]
+                if e.get("gptq")
+            }
+        )
+        answer_with_int4(spec)
+
+    run.on_run = read_rules
     run_vla_litert_export(_request(model, tmp_path, recipes=("fp32", "int4")))
     spec = run.spec
     entries = {e["name"]: e for e in spec["recipes"]}
     gptq = entries["int4"]["gptq"]
-    assert gptq["readback"] == str(recipes.readback_recipe(LLM_INT4))
+    # The LLM's readback rules without its output-projection rule (`recipes.without_head_rule`):
+    # the policy's int4 is quantized as before the LLM's head went to int8.
+    given = files["int4"]
+    reported = vla_litert.definition_of("int4", readback=True) or []
+    assert given == reported[: len(given)]
+    assert recipes.HEAD_RULE_REGEX not in {r.get("regex") for r in reported}
+    assert [r["operation"] for r in given] == ["FULLY_CONNECTED", "EMBEDDING_LOOKUP"]
+    assert all(r["regex"] == ".*" for r in given)
+    assert recipes.HEAD_RULE_REGEX in {
+        r["regex"] for r in recipes.readback_definition(LLM_INT4) or []
+    }
     # Weights the converter built off the grid are rounded by the LLM int4's own rule.
     llm_fc = next(
         r for r in recipes.definition_of(LLM_INT4) or [] if r["operation"] == "FULLY_CONNECTED"

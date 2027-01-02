@@ -4,6 +4,13 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Prepare and tune again a json-schema model made with 0.13.3 or earlier if your app constrains replies: `prepare` now writes schema completions as compact JSON, `tune` refuses a split with the old spelling, and `verify` ends `failed_gate` when the constraint costs exact match and an exact McNemar test puts the loss below p=0.05 (#236).
+- Convert a picture or audio model again for its fp32 or fp16 `.litertlm` (`none`, `weight_only_wf16_afp32`): its vision and audio encoders now hold that precision, where they were int8 (#274).
+- Convert a language model's `int4` and `int4-tuned` `.litertlm` again: they keep the embedding table and the output projection at int8 per channel, with every fully connected weight int4 by GPTQ (#269).
+- `convert` calibrates GPTQ for a base model on general text (wikitext-2 and C4, built once and kept in the cache) where it had the model write its own rows (#269).
+- A language model's block-32 int4 recipe that GPTQ cannot compute fails, where it was exported rounded to nearest (#269).
+- `convert litertlm` refuses `int4` or `int4-tuned` together with `dynamic_wi4b32_afp32` in one run, before GPTQ; convert them separately (#269).
+- `int4-tuned` trains against the int8 table and output projection the file stores, on ONNX against the exporter's 8-bit lm_head, which the CPU folder is then checked to hold, and the token table as the folder stores it (#269).
 - `convert litertlm` of a π0.5 or GR00T policy reports an export answer of JSON null as invalid, where it recorded no export check (#TBD).
 - `convert litertlm` and `convert onnx` of a π0.5 or GR00T policy write each recipe they finished when the run ends while a later one is built, where they kept none (#TBD).
 - The int4 check of a robot policy also fails a file in which an op that read a weight as GPTQ wrote it reads a copy with a constant folded in (#TBD).

@@ -144,6 +144,11 @@ const Map<String, SectionHome> kSectionHomes = {
     docs: 'formats',
     date: '2026-12-13',
   ),
+  'int4-with-an-int8-table-and-head': (
+    models: ['lfm2-5-350m'],
+    docs: 'formats',
+    date: '2026-12-31',
+  ),
   'one-table-for-the-embedding-and-the-head': (
     models: [
       'gemma-3-270m',

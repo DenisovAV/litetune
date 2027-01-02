@@ -66,8 +66,8 @@ with that checkpoint's conversion cost; the twenty-five are listed under
   sizes, and another size of
   those families matches no rule and exports under the unknown-family note; the
   FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
-  until you name `E2B`, `E4B` or `31B`. `--recipe int4` is `dynamic_wi4b32_afp32`, its
-  block-32 weights computed by GPTQ and the embedding table at int4 too
+  until you name `E2B`, `E4B` or `31B`. `--recipe int4` is `dynamic_wi4b32_emb8_afp32`, its
+  block-32 weights computed by GPTQ and the embedding table and output projection at int8
   ([int4 by GPTQ](formats.md#int4-by-gptq)). `--recipe int4-tuned` writes the same file with its scales,
   norms and biases tuned on a GPU after GPTQ ([int4-tuned](formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)). LFM2.5-2.6B's int4 bundle is written and does
   not load ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
