@@ -1869,9 +1869,14 @@ rule writes: blocks of 32, or one scale a row where 32 does not divide its input
 block of 32 would have a float16 scale of zero. The three graphs are exported again from those
 weights and quantized with the readback rules, the embed graph from its float file, and the
 check above holds the four files together. The run's other recipes are built before GPTQ
-starts: a run that ends during GPTQ, at `--timeout-s` or by a crash, writes them, and `int4` is
-not written, its check saying why. A run that ends so after its whole answer is written is
-checked and written as one that exits normally.
+starts, and its answer is written after each: a run that ends during one of them, during GPTQ
+or during int4's build after it, at `--timeout-s` or by a crash, writes the recipes it
+finished, and the recipe it was building, those after it and `int4` are not written, each check
+saying why. To build the rest, run the same command again asking with `--recipe` for those
+recipes only, into the same `--output-dir` or a new one: a run that asks for a recipe whose
+folder is already there is refused before anything is built, so the recipes written are kept as
+they are. A run that ends so after its whole answer is written is checked and written as one
+that exits normally.
 
 `convert onnx --recipe int4` runs the same GPTQ over its own graphs, on the split `tune`
 recorded or, for a Hub policy, prepare's default split of the dataset its `train_config.json`
@@ -1887,7 +1892,13 @@ embedding included, and written as `MatMulNBits` holding GPTQ's integers; a weig
 layer equals, or whose layer no frame reached, would be rounded to nearest, and leaves `int4`
 unpublished with the weights named in its check.
 Every written graph is read back and must hold each packed weight as written, or nothing is
-published. Without GPTQ, `int4` is not written, as above.
+published. Without GPTQ, `int4` is not written, as above. GPTQ runs before every recipe, and
+the answer is written after each: a run that ends during a recipe, at `--timeout-s` or by a
+crash, writes the recipes it finished, and the recipe it was building and those after it are
+not written, each check saying why. To build the rest, run the same command again asking with
+`--recipe` for those recipes only, into the same `--output-dir` or a new one: a run that asks
+for a recipe whose folder is already there is refused before anything is built, so the recipes
+written are kept as they are.
 
 ```bash
 litetune convert onnx --model tuned --output-dir onnx \

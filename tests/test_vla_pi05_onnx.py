@@ -120,6 +120,8 @@ class FakePi05OnnxRun:
 
     calls: list[dict[str, Any]] = field(default_factory=list)
     answer: Any = None
+    # The answer file's text as the script left it, in place of `answer` ("null", say).
+    answer_text: str | None = None
     head_over: dict[str, dict[str, Any]] = field(default_factory=dict)
     e2e_over: dict[str, dict[str, Any]] = field(default_factory=dict)
     interface: dict[str, Any] = field(default_factory=lambda: dict(RAW))
@@ -131,6 +133,12 @@ class FakePi05OnnxRun:
     # The int4 recipe's `int4_weights`; None is `int4_of(spec)`, by default `int4_account`.
     int4: Any = None
     int4_of: Any = None
+    # The recipe the script is killed while building, run through the script's own
+    # `recipes_in_turn` (`_killed`): "gptq" for GPTQ, before every recipe, "after" for after its
+    # final answer is in place; None for none.
+    kill_in: str | None = None
+    # How the killed script ends for the host: "signal" (-9), "crashed" (exit 1) or "timeout".
+    killed_by: str = "signal"
 
     def __call__(self, args, timeout: int = 3600, env=None, **kwargs):
         self.calls.append({"argv": list(args), "timeout": timeout})
@@ -139,6 +147,8 @@ class FakePi05OnnxRun:
         assert Path(args[1]).read_text(encoding="utf-8") == PI05_ONNX_EXPORT_SCRIPT
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         self.calls[-1]["spec"] = spec
+        if self.kill_in is not None:
+            return self._killed(args, spec)
         for entry in spec["recipes"]:
             out = Path(entry["out_dir"])
             out.mkdir(parents=True, exist_ok=True)
@@ -147,8 +157,50 @@ class FakePi05OnnxRun:
                     if name != self.skip_file:
                         (out / name).write_bytes(f"{name} {entry['name']}".encode())
         answer = self.answer if self.answer is not None else self._answer(spec)
-        Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+        text = self.answer_text if self.answer_text is not None else json.dumps(answer)
+        Path(spec["answer"]).write_text(text, encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
+
+    def _killed(self, args, spec: dict[str, Any]):
+        """The script killed while it builds `kill_in`: its own `recipes_in_turn` over the
+        recipes, each writing its graphs and weights, the killed one writing them all before the
+        kill, so that only what the script answered can tell what was built."""
+        ns: dict[str, Any] = {"__name__": "killed_script"}
+        exec(compile(PI05_ONNX_EXPORT_SCRIPT, "export_script", "exec"), ns)  # noqa: S102
+        answer = self._answer(spec)
+        built = answer.pop("recipes")
+        answer["recipes"] = {}
+
+        def one(entry):
+            out = Path(entry["out_dir"])
+            out.mkdir(parents=True, exist_ok=True)
+            for g in GRAPHS:
+                for name in (GRAPH_FILES[g], DATA_FILES[g]):
+                    (out / name).write_bytes(f"{name} {entry['name']}".encode())
+            if entry["name"] == self.kill_in:
+                raise KeyboardInterrupt  # the process ends here; the host reads what is on disk
+            return built[entry["name"]]
+
+        if self.kill_in == "after":
+            # The host's reading alone: a whole answer written as the script writes it, then a
+            # kill before the process exits.
+            for entry in spec["recipes"]:
+                one(entry)
+            Path(spec["answer"]).write_text(
+                json.dumps({**answer, "recipes": built}), encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(args, -9, "", "")
+        try:
+            if self.kill_in == "gptq":
+                raise KeyboardInterrupt  # GPTQ runs before every recipe
+            ns["write_answer"](spec, ns["recipes_in_turn"](spec, answer, one))
+        except KeyboardInterrupt:
+            pass
+        if self.killed_by == "timeout":
+            raise subprocess.TimeoutExpired(args, 1)
+        if self.killed_by == "crashed":
+            return subprocess.CompletedProcess(args, 1, "", "MemoryError")
+        return subprocess.CompletedProcess(args, -9, "", "")
 
     def _answer(self, spec: dict[str, Any]) -> dict[str, Any]:
         recipes: dict[str, Any] = {}
@@ -1330,3 +1382,49 @@ def test_a_gptq_step_that_did_not_finish_publishes_no_pi05_onnx_int4(
     assert check.outcome is Outcome.UNCHECKED
     assert "GPTQ did not finish: the GPTQ step failed: boom" in check.detail
     assert not (tmp_path / "out" / "int4").exists()
+
+
+@pytest.mark.parametrize("killed_by", ["signal", "crashed", "timeout"])
+@pytest.mark.parametrize(("killed_in", "before"), [("fp16", ["fp32"]), ("int4", ["fp32", "fp16"])])
+def test_a_script_killed_during_a_recipe_publishes_only_the_recipes_answered_before_it(
+    tmp_path, onnx_run, killed_in, before, killed_by
+):
+    # The killed recipe wrote every file before the kill: only the answer says what was built.
+    onnx_run.kill_in = killed_in
+    onnx_run.killed_by = killed_by
+    names = ("fp32", "fp16", "int4")
+    result = export(tmp_path, recipes=names)
+    said = checks(result)
+    assert said["vla onnx export"] == "passed"
+    for name in names:
+        assert (said.get(f"vla onnx publish {name}") == "passed") is (name in before), name
+        assert (tmp_path / "out" / name).is_dir() is (name in before), name
+        if name not in before:
+            assert said[f"vla onnx build {name}"] == "could_not_check"
+            assert "not built: the script ended" in detail(result, f"vla onnx build {name}")
+
+
+def test_a_script_killed_during_gptq_publishes_nothing_as_before(tmp_path, onnx_run):
+    onnx_run.kill_in = "gptq"
+    result = export(tmp_path, recipes=("fp32", "int4"))
+    assert checks(result)["vla onnx export"] == "could_not_check"
+    assert not (tmp_path / "out" / "fp32").exists() and not (tmp_path / "out" / "int4").exists()
+
+
+def test_a_script_killed_after_its_final_answer_publishes_every_recipe(tmp_path, onnx_run):
+    onnx_run.kill_in = "after"
+    result = export(tmp_path, recipes=("fp32", "int4"))
+    said = checks(result)
+    assert said["vla onnx publish fp32"] == said["vla onnx publish int4"] == "passed"
+
+
+@pytest.mark.parametrize("text", ["null", "[1]", '"done"'])
+def test_a_script_that_exits_0_with_an_answer_that_is_no_object_is_not_checked(
+    tmp_path, onnx_run, text
+):
+    # JSON null included: it is no answer the script wrote, and no recipe is published on it.
+    onnx_run.answer_text = text
+    result = export(tmp_path, recipes=("fp32",))
+    assert checks(result)["vla onnx export"] == "could_not_check"
+    assert "the export script's answer is not an object" in detail(result, "vla onnx export")
+    assert not (tmp_path / "out" / "fp32").exists()

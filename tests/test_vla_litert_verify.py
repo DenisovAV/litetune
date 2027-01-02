@@ -570,6 +570,9 @@ class _Op:
     def Inputs(self, i: int) -> int:  # noqa: N802
         return self.inputs[i]
 
+    def OutputsLength(self) -> int:  # noqa: N802
+        return 1
+
     def Outputs(self, i: int) -> int:  # noqa: N802
         return self.output
 
