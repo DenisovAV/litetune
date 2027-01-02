@@ -33,7 +33,8 @@ summary. The exporter writes into a staging folder; its files are moved into
 file there as convert's own with those bytes, so re-running convert in place works and a file of
 yours, a folder or a link at one of those names refuses that recipe and is kept. Beside the `.litertlm`, `source.json` names the file's sha256, the checkpoint it was
 converted from and the `--base-model` it was given, which `verify` reads before it calls a difference a conversion cost
-([What verify checks](verify.md)); `bundle` does not ship it. An `--output-dir` inside a
+([What verify checks](verify.md)), and how the checkpoint's json-schema completions were spelled
+([Structured output](tasks.md#structured-output-json-by-a-schema)); `bundle` does not ship it. An `--output-dir` inside a
 local checkpoint, or a recipe folder in it that is a link, is refused: what convert writes there
 would change the checkpoint it records. A `source.json` already there that is not convert's record
 of the file of that name is kept, and the report says so. A checkpoint whose `tokenizer_config.json`

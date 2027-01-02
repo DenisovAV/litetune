@@ -20,6 +20,7 @@ from litetune.metrics import (
     agreement,
     carries_reasoning,
     difference,
+    exact_mcnemar_p,
     paired_difference,
     parse_call,
     readable_name,
@@ -511,6 +512,15 @@ def test_paired_difference_resolves_what_the_unpaired_one_cannot():
     assert paired.resolved
     assert paired.discordant == 19
     assert paired.ci95 < unpaired.ci95
+
+
+def test_the_exact_mcnemar_p_value():
+    assert exact_mcnemar_p(0, 0) == 1.0
+    assert exact_mcnemar_p(3, 3) == 1.0
+    assert exact_mcnemar_p(4, 0) == exact_mcnemar_p(0, 4) == 0.125
+    assert exact_mcnemar_p(5, 0) == 0.0625
+    assert exact_mcnemar_p(6, 0) == 0.03125
+    assert exact_mcnemar_p(8, 1) == pytest.approx(20 / 512)
 
 
 def test_paired_difference_of_identical_outcomes_is_zero_with_an_interval():

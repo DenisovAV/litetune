@@ -4465,6 +4465,8 @@ def _record_sources(result: ExportResult, request: ExportRequest, events: EventS
     # The identity convert was given: what `verify` identifies a checkpoint by whose
     # config.json alone cannot say its family (`litertlm_source.recorded_base_model`).
     source["base_model"] = request.base_model
+    # For the bundle's contract, which states it of this file whatever `verify` compares it with.
+    source[litertlm_source.SPELLING] = models.trained_spelling(request.model)
     if source.get("problem"):
         result.limitations.append(
             f"{request.model}: {source['problem']}. The {litertlm_source.NAME} written beside "
