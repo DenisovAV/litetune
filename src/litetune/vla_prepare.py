@@ -516,9 +516,7 @@ def claim_output_dir(output_dir: Path) -> OwnedFolder:
     """`output_dir` as this stage's folder, or `RecordRefused`/`NotOurs` saying whose it is: one
     that holds anything and no record of an earlier prepare, or a split.json or prepare.json
     that is not the file that run wrote (a link, a folder, a changed file)."""
-    folder = OwnedFolder.claim(output_dir, OWNER_MARKER, files=STAGE_FILES)
-    folder.refuse_foreign([*STAGE_FILES, *folder.previous])
-    return folder
+    return OwnedFolder.claim(output_dir, OWNER_MARKER, files=STAGE_FILES, guarded=STAGE_FILES)
 
 
 def _local_version_problem(local: Path) -> str | None:

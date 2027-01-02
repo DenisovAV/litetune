@@ -2225,14 +2225,13 @@ def environment_check(
 
 
 def claim_output_dir(output_dir: Path, precisions: Sequence[str]) -> OwnedFolder:
-    folder = OwnedFolder.claim(
+    return OwnedFolder.claim(
         output_dir,
         OWNER_MARKER,
         files=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME),
         folders=tuple(PRECISIONS),
+        guarded=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME),
     )
-    folder.refuse_foreign([stt_dataset.CONVERT_RECORD_NAME, LOG_NAME, *folder.previous])
-    return folder
 
 
 def run_stt_convert(
@@ -2244,8 +2243,8 @@ def run_stt_convert(
         folder = claim_output_dir(request.output_dir, request.precisions)
     except (RecordRefused, NotOurs, OSError) as exc:
         raise SttConvertError(f"--output-dir: {exc}") from exc
-    events.stage_started("convert", model=request.model, direction=stt_dataset.DIRECTION)
     try:
+        events.stage_started("convert", model=request.model, direction=stt_dataset.DIRECTION)
         _run(request, events, result, folder)
     finally:
         _write_record(result, events, folder)

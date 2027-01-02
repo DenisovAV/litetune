@@ -461,11 +461,13 @@ def _add(result: SttOnnxResult, events: EventStream, check: Check) -> Check:
 
 def claim_output_dir(output_dir: Path) -> OwnedFolder:
     folders = tuple(variant_name(p, r) for p in PROVIDERS for r in PRECISIONS)
-    folder = OwnedFolder.claim(
-        output_dir, OWNER_MARKER, files=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME), folders=folders
+    return OwnedFolder.claim(
+        output_dir,
+        OWNER_MARKER,
+        files=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME),
+        folders=folders,
+        guarded=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME),
     )
-    folder.refuse_foreign([stt_dataset.CONVERT_RECORD_NAME, LOG_NAME, *folder.previous])
-    return folder
 
 
 def run_stt_onnx(request: SttOnnxRequest, events: EventStream | None = None) -> SttOnnxResult:
@@ -475,8 +477,8 @@ def run_stt_onnx(request: SttOnnxRequest, events: EventStream | None = None) -> 
         folder = claim_output_dir(request.output_dir)
     except (RecordRefused, NotOurs, OSError) as exc:
         raise SttOnnxError(f"--output-dir: {exc}") from exc
-    events.stage_started("convert-onnx", model=request.model, direction=stt_dataset.DIRECTION)
     try:
+        events.stage_started("convert-onnx", model=request.model, direction=stt_dataset.DIRECTION)
         _run(request, events, result, folder)
     finally:
         try:

@@ -4964,26 +4964,31 @@ def claim_output_dir(output_dir: Path, data: Path) -> OwnedFolder:
         )
     except (RecordRefused, NotOurs) as exc:
         raise PrepareError(f"--output-dir: {exc}") from exc
-    where, source = output_dir.resolve(), data.resolve()
-    owned = (*STAGE_FILES, IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, OWNER_MARKER)
-    if (source.parent == where and source.name in owned) or any(
-        source.is_relative_to(where / name) for name in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR)
-    ):
-        raise PrepareError(
-            f"--output-dir {output_dir} would overwrite --data {data}: prepare writes "
-            f"{', '.join(STAGE_FILES)} there. Name another folder, or move the data"
-        )
-    for media in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, f"{VIDEO_DIR}/{FRAMES_DIR}"):
-        path = output_dir / media
-        if path.is_symlink() or (path.exists() and not path.is_dir()):
-            raise PrepareError(
-                f"--output-dir: {path} is not a folder; prepare writes pictures and clips into "
-                "it. Move it away"
-            )
     try:
-        folder.refuse_foreign([*STAGE_FILES, *folder.previous])
-    except (RecordRefused, NotOurs) as exc:
-        raise PrepareError(f"--output-dir: {exc}") from exc
+        where, source = output_dir.resolve(), data.resolve()
+        owned = (*STAGE_FILES, IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, OWNER_MARKER)
+        if (source.parent == where and source.name in owned) or any(
+            source.is_relative_to(where / name) for name in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR)
+        ):
+            raise PrepareError(
+                f"--output-dir {output_dir} would overwrite --data {data}: prepare writes "
+                f"{', '.join(STAGE_FILES)} there. Name another folder, or move the data"
+            )
+        for media in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, f"{VIDEO_DIR}/{FRAMES_DIR}"):
+            path = output_dir / media
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                raise PrepareError(
+                    f"--output-dir: {path} is not a folder; prepare writes pictures and clips into "
+                    "it. Move it away"
+                )
+        try:
+            folder.refuse_foreign([*STAGE_FILES, *folder.previous])
+        except (RecordRefused, NotOurs) as exc:
+            raise PrepareError(f"--output-dir: {exc}") from exc
+    except BaseException:
+        # Refused after the claim: the folder is given back (`owned.hold`).
+        folder.release()
+        raise
     return folder
 
 

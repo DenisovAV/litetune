@@ -3124,7 +3124,7 @@ def run_embedding_tune(
         result = _run_embedding_tune(request, events, run_id)
     except BaseException:
         # The run ended without a report: its folder is given back here (`owned.hold`).
-        owned.release(request.output_dir)
+        owned.release(request.output_dir, run_id)
         raise
     result.run_id = run_id
     out = request.output_dir

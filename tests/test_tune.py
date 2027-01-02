@@ -9888,23 +9888,92 @@ def test_a_failed_tune_leaves_the_marker_of_the_unlocked_run_it_raced(
     assert third is None and why is not None and "Pass a new --output-dir" in why, why
 
 
-def test_an_interrupted_unlocked_tune_is_resumed(trainer, request_for, tmp_path, monkeypatch):
+def test_a_tune_interrupted_in_its_final_record_is_resumed(
+    trainer, request_for, tmp_path, monkeypatch
+):
+    # Without the lock, the run trains, and is interrupted while it hashes what it wrote
+    # (`_record_outputs`): its folder is given back, its mark with it.
     writable = _blocked_cache(tmp_path, monkeypatch)
     out = tmp_path / "tuned"
-    claimed: list[str] = []
 
-    def interrupted(request, events):
-        run_id, why = owned.claim(request.output_dir, tune._WRITTEN_NAMES)
-        assert run_id is not None, why
+    real = tune._record_outputs
+    calls: list[Path] = []
+
+    def interrupted(folder: Path, run_id: str) -> None:
+        calls.append(folder)
+        if len(calls) > 1:  # the last record, as the run ends; the first is before training
+            raise KeyboardInterrupt
+        real(folder, run_id)
+
+    monkeypatch.setattr(tune, "_record_outputs", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run_tune(request_for(output_dir=out))
+    marker = json.loads((out / OWNER_MARKER).read_text(encoding="utf-8"))
+    assert "unheld" not in marker
+    owned.release_all()
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(writable))
+    _, why = owned.claim(
+        out,
+        list(tune._WRITTEN_NAMES),
+        resume=True,
+        also=lambda run_id: tune._left_by_a_stopped_run(out, run_id),
+    )
+    assert len(calls) == 2
+    # What a run with the lock stopped at the same place meets: the finished model is not on
+    # the record yet. Not the mark of a run that cannot be told from a live one.
+    assert why is not None and "could not lock it" not in why, why
+    assert "is not what an earlier tune wrote there" in why
+
+
+def test_a_tune_interrupted_after_its_claim_is_resumed(trainer, request_for, tmp_path, monkeypatch):
+    writable = _blocked_cache(tmp_path, monkeypatch)
+    out = tmp_path / "tuned"
+    ids: list[str] = []
+
+    def interrupted(request, events, claimed):
+        run_id, refusal = tune._claim_output_dir(request)
+        assert run_id is not None, refusal
         claimed.append(run_id)
+        ids.append(run_id)
         owned.write_marker(request.output_dir, run_id)
         raise KeyboardInterrupt
 
     monkeypatch.setattr(tune, "_run_tune", interrupted)
     with pytest.raises(KeyboardInterrupt):
         run_tune(request_for(output_dir=out))
-    owned._MARKS.clear()
-    owned._MARKED.clear()
+    owned.release_all()
     monkeypatch.setenv("LITETUNE_CACHE_DIR", str(writable))
     resumed, why = owned.claim(out, list(tune._WRITTEN_NAMES), resume=True)
-    assert resumed == claimed[0], why
+    assert resumed == ids[0], why
+
+
+def test_a_refused_tune_in_the_same_process_leaves_the_running_one_s_mark(
+    trainer, train_data, tmp_path, monkeypatch
+):
+    # A, without the lock, is training; B in the same process is refused the folder and
+    # gives back nothing; a third process then still refuses A's folder.
+    from litetune import cli
+
+    _blocked_cache(tmp_path, monkeypatch)
+    out = tmp_path / "tuned"
+    first, why = owned.claim(out, list(tune._WRITTEN_NAMES))
+    assert first is not None, why
+    owned.write_marker(out, first)
+    code = cli.main(
+        [
+            "tune",
+            "--model",
+            "google/functiongemma-270m-it",
+            "--data",
+            str(train_data),
+            "--output-dir",
+            str(out),
+            "--prompt-mode",
+            "prerendered",
+        ]
+    )
+    assert code != 0
+    assert json.loads((out / OWNER_MARKER).read_text(encoding="utf-8"))["unheld"] == first
+    owned.release_all()  # a third process
+    third, why = owned.claim(out, list(tune._WRITTEN_NAMES))
+    assert third is None and why is not None and "could not lock it" in why, why

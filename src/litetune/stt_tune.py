@@ -602,9 +602,9 @@ def _model_files(model_dir: Path) -> dict[str, dict[str, Any]]:
 
 
 def claim_output_dir(output_dir: Path) -> OwnedFolder:
-    folder = OwnedFolder.claim(output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(MODEL_DIR,))
-    folder.refuse_foreign([*STAGE_FILES, *folder.previous])
-    return folder
+    return OwnedFolder.claim(
+        output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(MODEL_DIR,), guarded=STAGE_FILES
+    )
 
 
 def run_stt_tune(request: SttTuneRequest, events: EventStream | None = None) -> SttTuneResult:

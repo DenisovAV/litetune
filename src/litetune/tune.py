@@ -5619,23 +5619,27 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     `OWNER_MARKER` as it ends (`_record_outputs`), so the next run there
     overwrites or removes only that.
     """
-    try:
-        result = _run_tune(request, events)
-    except BaseException:
-        # The run ended without a report: its folder is given back here (`owned.hold`), so a
-        # run interrupted without the lock does not leave its mark for `--resume` to refuse.
-        owned.release(request.output_dir)
-        raise
     out = request.output_dir
-    if result.run_id is not None and os.path.isfile(out / OWNER_MARKER):
-        try:
-            _record_outputs(out, result.run_id)
-        except (OSError, ValueError) as exc:
-            logger.exception("could not record what the run wrote into %s", out)
-            result.limitation(
-                f"what this run wrote into {out} could not be recorded in {OWNER_MARKER} "
-                f"({type(exc).__name__}: {exc}); the next run there refuses what is unrecorded"
-            )
+    claimed: list[str] = []
+    try:
+        result = _run_tune(request, events, claimed)
+        if result.run_id is not None and os.path.isfile(out / OWNER_MARKER):
+            try:
+                _record_outputs(out, result.run_id)
+            except (OSError, ValueError) as exc:
+                logger.exception("could not record what the run wrote into %s", out)
+                result.limitation(
+                    f"what this run wrote into {out} could not be recorded in {OWNER_MARKER} "
+                    f"({type(exc).__name__}: {exc}); the next run there refuses what is "
+                    "unrecorded"
+                )
+    except BaseException:
+        # From the claim (`_claim_output_dir` fills `claimed`) to the last record: a run that
+        # stops anywhere in between gives its folder back (`owned.hold`), its mark with it, so
+        # one interrupted without the lock can be resumed. The report gives it back otherwise.
+        for run_id in claimed:
+            owned.release(out, run_id)
+        raise
     return result
 
 
@@ -5828,7 +5832,9 @@ def _resumed_dtype(request: TuneRequest) -> str | None:
     return dtype if isinstance(dtype, str) else None
 
 
-def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneResult:
+def _run_tune(
+    request: TuneRequest, events: EventStream | None = None, claimed: list[str] | None = None
+) -> TuneResult:
     """`run_tune`'s run, before what it wrote is recorded."""
     # This run's own record of which host variables it dropped, so a second
     # run in one process -- a notebook, a service -- says what the first
@@ -5877,6 +5883,8 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
     run_id, claim_refusal = _claim_output_dir(request)
     if claim_refusal is not None:
         return _refused(result, events, claim_refusal)
+    if claimed is not None and run_id is not None:
+        claimed.append(run_id)
     result.run_id = run_id
     # A checkpoint left by a run that stopped is continued only when asked
     # for, and never overwritten; `--resume` with none to continue is refused.

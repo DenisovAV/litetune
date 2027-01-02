@@ -327,9 +327,9 @@ def split(
 
 
 def claim_output_dir(output_dir: Path) -> OwnedFolder:
-    folder = OwnedFolder.claim(output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(AUDIO_DIR,))
-    folder.refuse_foreign([*STAGE_FILES, *folder.previous])
-    return folder
+    return OwnedFolder.claim(
+        output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(AUDIO_DIR,), guarded=STAGE_FILES
+    )
 
 
 def _write_report(result: SttPrepareResult, events: EventStream) -> None:

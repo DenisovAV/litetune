@@ -1966,7 +1966,7 @@ def test_a_locked_tune_refuses_a_folder_an_unlocked_one_has_not_ended(
     ended, why = owned.claim(done, ["tune.json"])
     assert ended is not None, why
     owned.write_marker(done, ended)
-    owned.release(done)
+    owned.release(done, ended)
     owned.release_all()  # the first run goes on in its own process
     before = (out / owned.MARKER).read_bytes()
     monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
@@ -2042,7 +2042,7 @@ def test_another_run_s_marked_record_is_neither_rewritten_nor_emptied(tmp_path, 
     owned.record_outputs(out, ["model"], run_id="another-run")
     with pytest.raises(owned.OwnedPathError, match="another run's"):
         owned.remove_recorded(out, ["model"], ["model"], run_id="another-run")
-    owned.release(out)
+    owned.release(out, "another-run")
     assert (out / owned.MARKER).read_bytes() == before
 
 
@@ -2094,7 +2094,7 @@ def test_a_run_s_end_takes_out_only_its_own_mark(tmp_path, monkeypatch):
     other.update(run_id="b-run", unheld="b-run")
     marker.write_text(json.dumps(other), encoding="utf-8")
     before = marker.read_bytes()
-    owned.release(out)
+    owned.release(out, first)
     assert marker.read_bytes() == before
 
 
@@ -2109,3 +2109,90 @@ def test_a_killed_unlocked_prepare_s_folder_names_only_a_new_output_dir(tmp_path
         owned.OwnedFolder.claim(out, "litetune-prepare.json", files=("split.json",))
     assert "Pass a new --output-dir" in str(refused.value)
     assert "LITETUNE_CACHE_DIR" not in str(refused.value)
+
+
+def test_a_claim_gives_back_only_the_lock_it_took(tmp_path):
+    # A holds the folder; B, in the same process, is refused it, and then a second folder
+    # claim of the same process ends: A still holds the lock.
+    out = tmp_path / "t"
+    first, why = owned.claim(out, ["model"])
+    assert first is not None, why
+    owned.write_marker(out, first)
+    (out / "model").mkdir()
+    (out / "model" / "x.bin").write_bytes(b"not recorded")
+    second, why = owned.claim(out, ["model"])
+    assert second is None, why
+    assert owned._lock_key(out) in owned._HELD
+    p = tmp_path / "p"
+    a = owned.OwnedFolder.claim(p, "litetune-prepare.json", files=("split.json",))
+    b = owned.OwnedFolder.claim(p, "litetune-prepare.json", files=("split.json",))
+    b.release()
+    assert owned._lock_key(p) in owned._HELD
+    a.release()
+    assert owned._lock_key(p) not in owned._HELD
+
+
+def test_a_guarded_claim_that_is_refused_gives_the_folder_back(tmp_path):
+    out = tmp_path / "p"
+    out.mkdir()
+    (out / "litetune-prepare.json").write_text(
+        json.dumps({"schema": owned.SCHEMA, "files": {}}), encoding="utf-8"
+    )
+    (out / "split.json").write_text("not this stage's", encoding="utf-8")
+    with pytest.raises(owned.NotOurs):
+        owned.OwnedFolder.claim(
+            out, "litetune-prepare.json", files=("split.json",), guarded=("split.json",)
+        )
+    assert owned._lock_key(out) not in owned._HELD
+
+
+def test_a_mark_that_could_not_be_taken_out_is_no_longer_this_process_s(tmp_path, monkeypatch):
+    out = tmp_path / "t"
+    _blocked_cache(tmp_path, monkeypatch)
+    first, why = owned.claim(out, ["tune.json"])
+    assert first is not None, why
+    owned.write_marker(out, first)
+
+    def full(*args: Any, **kwargs: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(owned, "write_owned", full)
+        owned.release(out, first)
+    again, why = owned.claim(out, ["tune.json"], resume=True)
+    assert again is None and why is not None and "could not lock it" in why, why
+
+
+def test_a_tune_whose_report_is_not_written_still_gives_its_folder_back(tmp_path, monkeypatch):
+    from litetune.checks import CheckSet
+    from litetune.tune import TuneResult
+
+    out = tmp_path / "run"
+
+    def fake_run_tune(request: Any, events: Any = None) -> TuneResult:
+        run_id, why = owned.claim(request.output_dir, ["tune.json"])
+        assert run_id is not None, why
+        result = TuneResult(request=request, checks=CheckSet(name="train"))
+        result.run_id = run_id
+        return result
+
+    def unwritable(result: Any) -> Path:
+        raise ValueError("not a number the report can hold")
+
+    monkeypatch.setattr(cli, "run_tune", fake_run_tune)
+    monkeypatch.setattr(cli, "write_report", unwritable)
+    cli.main(
+        ["tune", "--model", "m", "--data", str(tmp_path / "d.jsonl"), "--output-dir", str(out)]
+    )
+    assert owned._lock_key(out) not in owned._HELD
+
+
+def test_a_refused_folder_claim_leaves_the_lock_of_the_claim_that_holds_it(tmp_path):
+    p = tmp_path / "p"
+    a = owned.OwnedFolder.claim(p, "litetune-prepare.json", files=("split.json",))
+    p.mkdir(exist_ok=True)
+    (p / "someone-else.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(owned.RecordRefused):
+        owned.OwnedFolder.claim(p, "litetune-prepare.json", files=("split.json",))
+    assert owned._lock_key(p) in owned._HELD
+    a.release()

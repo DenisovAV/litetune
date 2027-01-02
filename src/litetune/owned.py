@@ -697,6 +697,8 @@ class OwnedFolder:
     # What this run moved into place, with its digest, and removed.
     moved: dict[str, str] = field(default_factory=dict)
     removed: set[str] = field(default_factory=set)
+    # This claim's own id: what `release` gives back, and the mark of a claim without the lock.
+    claim_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     @property
     def root(self) -> Path:
@@ -708,11 +710,18 @@ class OwnedFolder:
 
     @classmethod
     def claim(
-        cls, root: Path, marker: str, files: Iterable[str] = (), folders: Iterable[str] = ()
+        cls,
+        root: Path,
+        marker: str,
+        files: Iterable[str] = (),
+        folders: Iterable[str] = (),
+        guarded: Iterable[str] = (),
     ) -> OwnedFolder:
         """The folder, with its previous run's record; refuses a folder that is someone
         else's. One that does not exist, or is empty, is claimed with no previous run;
-        one that holds anything and no readable record is refused (`RecordRefused`)."""
+        one that holds anything and no readable record is refused (`RecordRefused`).
+        `guarded`, with what the previous run recorded, must be this stage's own or absent
+        (`refuse_foreign`), checked inside the claim, so a refusal gives the folder back."""
         root = Path(root)
         files, folders = tuple(files), tuple(folders)
 
@@ -723,12 +732,21 @@ class OwnedFolder:
             return "/".join(parts[:-1]) in folders
 
         root = output_root(root)
+        key = _lock_key(root)
+        took = key not in _HELD
         unheld = hold(root)
         try:
-            return cls._claim(root, marker, files, folders, accepts, unheld)
+            folder = cls._claim(root, marker, files, folders, accepts, unheld)
+            guarded = tuple(guarded)
+            if guarded:
+                folder.refuse_foreign([*guarded, *folder.previous])
         except BaseException:
-            _give_back(_lock_key(root))
+            if took:
+                _give_back(key)
             raise
+        if took and key in _HELD:
+            _OWNER[key] = folder.claim_id
+        return folder
 
     @classmethod
     def _claim(
@@ -746,7 +764,9 @@ class OwnedFolder:
         # A folder with no record yet is this run's only by a record it creates itself, lock or
         # not: a run that holds the lock may still meet one that could not take it.
         empty.record.create_only = True
-        empty.record.unheld = _new_mark() if unheld is not None else None
+        if unheld is not None:
+            empty.record.unheld = empty.claim_id
+            _MARKS.add(empty.claim_id)
         if not real_folder(root):
             return empty
         held = sorted(entry.name for entry in root.iterdir())
@@ -779,7 +799,7 @@ class OwnedFolder:
 
     def release(self) -> None:
         """The folder given back for another process to claim (`release`): when the stage ends."""
-        release(self.root)
+        release(self.root, self.claim_id)
 
     def owned(self, relative: str) -> bool:
         """Whether `relative` is this stage's own: with the bytes this run moved there, or
@@ -1114,7 +1134,8 @@ def write_report(
         return _write_report(out, names, run_id, text, path)
     finally:
         # The report is the run's last write: the folder is given back (`hold`).
-        release(out)
+        if run_id is not None:
+            release(out, run_id)
 
 
 def _write_report(
@@ -1209,19 +1230,26 @@ def claim(
     resume: bool = False,
     also: Callable[[str], Callable[[Path], bool]] | None = None,
 ) -> tuple[str | None, str | None]:
-    """`_claim`, with `out` held for this process until `release(out)` or its end (`hold`):
+    """`_claim`, with `out` held for this process until `release(out, run_id)` or its end (`hold`):
     a second process that claims it while this one runs is refused, whether or not this one
     has written its marker yet."""
+    key = _lock_key(out)
+    took = key not in _HELD
     try:
         unheld = hold(out)
     except FolderInUse as exc:
         return None, str(exc)
     run_id, why = _claim(out, names, resume, also, unheld)
     if run_id is None:
-        _give_back(_lock_key(out))
-    elif unheld is not None:
-        # This run's id marks what it writes there (`write_marker`) until it ends.
-        _MARKS.add(run_id)
+        # Refused: nothing of this claim's to give back but a lock it took itself.
+        if took:
+            _give_back(key)
+    else:
+        if took and key in _HELD:
+            _OWNER[key] = run_id
+        if unheld is not None:
+            # This run's id marks what it writes there (`write_marker`) until it ends.
+            _MARKS.add(run_id)
     return run_id, why
 
 
@@ -1241,7 +1269,9 @@ _HELD: dict[str, int] = {}
 # The ids of this process's runs that could not lock their folder (`hold`), and the records
 # it wrote naming one (`OwnedRecord.unheld`), cleared when it gives the folder back (`release`).
 _MARKS: set[str] = set()
-_MARKED: dict[str, dict[Path, str]] = {}
+_MARKED: dict[str, set[Path]] = {}
+# Which claim took each folder's lock: only that claim's `release` gives it back.
+_OWNER: dict[str, str] = {}
 
 
 class UnheldRecord(RecordRefused):
@@ -1254,12 +1284,6 @@ def unheld_record_refusal(root: Path) -> str:
         f"{root} holds the record of a litetune run that could not lock it and has not ended: "
         "it may still be writing there, or it was stopped. Pass a new --output-dir"
     )
-
-
-def _new_mark() -> str:
-    mark = uuid.uuid4().hex
-    _MARKS.add(mark)
-    return mark
 
 
 def _mark_of(path: Path) -> str | None:
@@ -1293,7 +1317,7 @@ def _ours_to_write(path: Path) -> None:
 
 def _mark_unheld(record: OwnedRecord) -> None:
     if record.unheld:
-        _MARKED.setdefault(_lock_key(record.root), {})[record.path] = record.unheld
+        _MARKED.setdefault(record.unheld, set()).add(record.path)
 
 
 def _clear_unheld(path: Path, mark: str) -> None:
@@ -1404,17 +1428,21 @@ def unheld_refusal(root: Path, why: str) -> str:
     )
 
 
-def release(root: Path) -> None:
-    """Give `root` back (`hold`); nothing when this process does not hold it."""
+def release(root: Path, claimed: str) -> None:
+    """What the claim `claimed` (a run id, or `OwnedFolder.claim_id`) took of `root` given
+    back as its stage ends: its own mark taken out of the records it wrote (`OwnedRecord.
+    unheld`), and the lock, when that claim took it (`hold`). Nothing of another claim's."""
+    for path in sorted(_MARKED.pop(claimed, set())):
+        _clear_unheld(path, claimed)
+    _MARKS.discard(claimed)
     key = _lock_key(root)
-    for path, mark in sorted(_MARKED.pop(key, {}).items()):
-        _clear_unheld(path, mark)
-    _give_back(key)
+    if _OWNER.get(key) == claimed:
+        _give_back(key)
 
 
 def _give_back(key: str) -> None:
-    """The lock on a folder closed, and nothing else: for a claim that was refused, which
-    leaves the mark of a run this process is still running (`OwnedRecord.unheld`)."""
+    """The lock on a folder closed, and nothing else."""
+    _OWNER.pop(key, None)
     fd = _HELD.pop(key, None)
     if fd is not None:
         with contextlib.suppress(OSError):
@@ -1428,6 +1456,7 @@ def release_all() -> None:
             os.close(_HELD.pop(key))
     _MARKS.clear()
     _MARKED.clear()
+    _OWNER.clear()
 
 
 def install_report(folder: OwnedFolder, name: str, text: str) -> None:
