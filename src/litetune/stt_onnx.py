@@ -477,19 +477,16 @@ def run_stt_onnx(request: SttOnnxRequest, events: EventStream | None = None) -> 
         folder = claim_output_dir(request.output_dir)
     except (RecordRefused, NotOurs, OSError) as exc:
         raise SttOnnxError(f"--output-dir: {exc}") from exc
+    # The record is written only once the stage began: a failure before that leaves an
+    # earlier run's convert.json as it was, and only gives the folder back.
+    started = False
     try:
         events.stage_started("convert-onnx", model=request.model, direction=stt_dataset.DIRECTION)
+        started = True
         _run(request, events, result, folder)
     finally:
-        try:
-            staging = folder.stage()
-            (staging / stt_dataset.CONVERT_RECORD_NAME).write_text(
-                json.dumps(jsonfile.finite(result.as_dict()), indent=2), encoding="utf-8"
-            )
-            folder.install([stt_dataset.CONVERT_RECORD_NAME])
-            folder.record_files(folder.actual())
-        except (OSError, RecordRefused, NotOurs, InstallError):
-            logger.exception("could not write the convert record in %s", folder.root)
+        if started:
+            _write_record(result, folder)
         try:
             folder.discard_staging()
         except OSError:
@@ -497,6 +494,18 @@ def run_stt_onnx(request: SttOnnxRequest, events: EventStream | None = None) -> 
         folder.release()
     events.stage_finished(result.outcome.value, direction=stt_dataset.DIRECTION)
     return result
+
+
+def _write_record(result: SttOnnxResult, folder: OwnedFolder) -> None:
+    try:
+        staging = folder.stage()
+        (staging / stt_dataset.CONVERT_RECORD_NAME).write_text(
+            json.dumps(jsonfile.finite(result.as_dict()), indent=2), encoding="utf-8"
+        )
+        folder.install([stt_dataset.CONVERT_RECORD_NAME])
+        folder.record_files(folder.actual())
+    except (OSError, RecordRefused, NotOurs, InstallError):
+        logger.exception("could not write the convert record in %s", folder.root)
 
 
 def _run(

@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 import test_lora_bundle as lora_bundle
 import test_lora_orchestration as orchestration
+import test_prepare
+import test_stt
 from test_embedding_tune import _argv, dispatched, split
 from test_stt import prepare as stt_split
 from test_stt import toolchain, trained
@@ -36,13 +38,16 @@ from litetune import (
     owned,
     stt_dataset,
     stt_litert,
+    stt_onnx,
     stt_prepare,
     stt_tune,
     towers,
     vla_prepare,
     vla_tune,
 )
+from litetune import prepare as prepare_mod
 from litetune.checks import Outcome
+from litetune.events import EventStream
 from litetune.verify import EXIT_CODES, Status
 
 __all__ = ["dispatched", "split", "toolchain"]  # fixtures, imported so that pytest finds them
@@ -2196,3 +2201,93 @@ def test_a_refused_folder_claim_leaves_the_lock_of_the_claim_that_holds_it(tmp_p
         owned.OwnedFolder.claim(p, "litetune-prepare.json", files=("split.json",))
     assert owned._lock_key(p) in owned._HELD
     a.release()
+
+
+# --- a stage that fails before it starts leaves the earlier report alone -------------------------
+
+
+class _StartFails(EventStream):
+    """An event stream whose first event, the stage's start, raises."""
+
+    def __init__(self) -> None:
+        super().__init__(echo_json=False)
+
+    def stage_started(self, stage: str, **data: Any) -> None:
+        raise RuntimeError("the event stream is gone")
+
+
+def _start_fails_over(out: Path, run: Callable[[EventStream], object], report: str) -> None:
+    before = (out / report).read_bytes()
+    with pytest.raises(RuntimeError, match="the event stream is gone"):
+        run(_StartFails())
+    assert (out / report).read_bytes() == before
+    assert owned._lock_key(out) not in owned._HELD
+
+
+def test_a_whisper_convert_that_fails_to_start_keeps_the_earlier_report(toolchain, tmp_path):
+    toolchain.answer = test_stt.exported()
+    request = stt_litert.SttConvertRequest(
+        model="openai/whisper-tiny", output_dir=tmp_path / "lit", recipes=("fp32",)
+    )
+    assert stt_litert.run_stt_convert(request).outcome is Outcome.PASSED
+    _start_fails_over(
+        tmp_path / "lit", lambda ev: stt_litert.run_stt_convert(request, ev), "convert.json"
+    )
+
+
+def test_a_whisper_onnx_convert_that_fails_to_start_keeps_the_earlier_report(toolchain, tmp_path):
+    toolchain.answer = test_stt.built()
+    request = stt_onnx.SttOnnxRequest(
+        model="openai/whisper-tiny", output_dir=tmp_path / "onnx", providers=("cpu",)
+    )
+    assert stt_onnx.run_stt_onnx(request).outcome is Outcome.PASSED
+    _start_fails_over(
+        tmp_path / "onnx", lambda ev: stt_onnx.run_stt_onnx(request, ev), "convert.json"
+    )
+
+
+def test_a_whisper_tune_that_fails_to_start_keeps_the_earlier_report(toolchain, tmp_path):
+    toolchain.answer = test_stt.trained
+    assert test_stt.tune(tmp_path).outcome is Outcome.PASSED
+    request = stt_tune.SttTuneRequest(
+        data=tmp_path / "prep" / "split.json", output_dir=tmp_path / "tune"
+    )
+    _start_fails_over(tmp_path / "tune", lambda ev: stt_tune.run_stt_tune(request, ev), "tune.json")
+
+
+def test_a_prepare_that_fails_to_start_keeps_the_earlier_report(tmp_path):
+    data = tmp_path / "data.jsonl"
+    data.write_text("".join(json.dumps(r) + "\n" for r in test_prepare.rows(40)))
+    request = prepare_mod.PrepareRequest(
+        data=data,
+        context_length=128,
+        tokens=test_prepare.FakeTokenCounter(),
+        output_dir=tmp_path / "prepared",
+    )
+    assert prepare_mod.prepare(request).outcome is Outcome.PASSED
+    _start_fails_over(
+        tmp_path / "prepared", lambda ev: prepare_mod.prepare(request, ev), "prepare.json"
+    )
+
+
+@pytest.mark.parametrize("stage", ["whisper", "robot"])
+def test_a_prepare_that_starts_before_its_claim_touches_no_folder(stage, tmp_path):
+    out = tmp_path / "p"
+
+    def run(events: EventStream) -> object:
+        if stage == "whisper":
+            return stt_prepare.run_stt_prepare(
+                stt_prepare.SttPrepareRequest(
+                    data=test_stt.write_rows(tmp_path, 4),
+                    output_dir=out,
+                    base_model="openai/whisper-tiny",
+                ),
+                events,
+            )
+        return vla_prepare.run_vla_prepare(
+            vla_prepare.VlaPrepareRequest(data="lerobot/pusht", output_dir=out), events
+        )
+
+    with pytest.raises(RuntimeError, match="the event stream is gone"):
+        run(_StartFails())
+    assert not out.exists()

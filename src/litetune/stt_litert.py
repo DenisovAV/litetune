@@ -2243,11 +2243,16 @@ def run_stt_convert(
         folder = claim_output_dir(request.output_dir, request.precisions)
     except (RecordRefused, NotOurs, OSError) as exc:
         raise SttConvertError(f"--output-dir: {exc}") from exc
+    # The record is written only once the stage began: a failure before that leaves an
+    # earlier run's convert.json as it was, and only gives the folder back.
+    started = False
     try:
         events.stage_started("convert", model=request.model, direction=stt_dataset.DIRECTION)
+        started = True
         _run(request, events, result, folder)
     finally:
-        _write_record(result, events, folder)
+        if started:
+            _write_record(result, events, folder)
         try:
             folder.discard_staging()
         except OSError:

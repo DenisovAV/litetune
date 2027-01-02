@@ -623,8 +623,12 @@ def run_stt_tune(request: SttTuneRequest, events: EventStream | None = None) -> 
     except (RecordRefused, NotOurs, OSError) as exc:
         raise SttTuneError(f"--output-dir: {exc}") from exc
     result.run_id = folder.marker
-    events.stage_started("train", model=request.model, direction=stt_dataset.DIRECTION)
+    # The report is written only once the stage began: a failure before that leaves an
+    # earlier run's tune.json as it was, and only gives the folder back.
+    started = False
     try:
+        events.stage_started("train", model=request.model, direction=stt_dataset.DIRECTION)
+        started = True
         _run(request, events, result, split, folder)
     except BaseException as exc:
         # The report the `finally` writes says so: without this it would carry the checks that
@@ -632,7 +636,8 @@ def run_stt_tune(request: SttTuneRequest, events: EventStream | None = None) -> 
         _add(result, events, Check.unchecked(RUN_CHECK, _stopped(exc)))
         raise
     finally:
-        _write_report(result, events, folder)
+        if started:
+            _write_report(result, events, folder)
         try:
             folder.discard_staging()
         except OSError:
