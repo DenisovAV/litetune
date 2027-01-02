@@ -390,6 +390,11 @@ def run_stt_prepare(
     except _Refused as refused:
         result.checks.add(refused.check)
         events.check(refused.check)
+    except BaseException:
+        # Stopped part way: the folder is given back (`owned.hold`), its mark with it.
+        if result.folder is not None:
+            result.folder.release()
+        raise
     try:
         _write_report(result, events)
     finally:

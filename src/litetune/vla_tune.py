@@ -1671,7 +1671,7 @@ def run_vla_tune(request: VlaTuneRequest, events: EventStream | None = None) -> 
     out = request.output_dir
     if os.path.isfile(out / owned.MARKER):
         try:
-            owned.record_outputs(out, WRITTEN_NAMES)
+            owned.record_outputs(out, WRITTEN_NAMES, run_id=run_id)
         except (OSError, ValueError) as exc:
             logger.exception("could not record what the run wrote into %s", out)
             result.limitation(
@@ -1854,7 +1854,10 @@ def _run(
     # train into an existing run directory, and a policy is not overwritten
     # file by file. Anything unrecorded was refused when the directory was claimed.
     replaced = owned.remove_recorded(
-        workspace, WRITTEN_NAMES, (RUN_DIR_NAME, POLICY_DIR_NAME, RECORD_NAME, RESULT_NAME)
+        workspace,
+        WRITTEN_NAMES,
+        (RUN_DIR_NAME, POLICY_DIR_NAME, RECORD_NAME, RESULT_NAME),
+        run_id=run_id,
     )
     if replaced:
         result.limitation(

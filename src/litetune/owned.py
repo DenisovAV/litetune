@@ -458,9 +458,10 @@ class OwnedRecord:
         # Set for a folder claimed with no record in it: the first write creates the record
         # only where there is none, so a second run into the same folder fails, lock or not.
         self.create_only = False
-        # Written by a run that could not lock the folder (`hold`), until that run ends
-        # (`release`): every other run refuses a record that still says so (`UnheldRecord`).
-        self.unheld = False
+        # The id of a run that could not lock the folder (`hold`), written until that run ends
+        # (`release`): every other run refuses a record that still names one (`UnheldRecord`),
+        # and only the run it names rewrites or clears it (`_ours_to_write`).
+        self.unheld: str | None = None
 
     @property
     def path(self) -> Path:
@@ -497,14 +498,14 @@ class OwnedRecord:
             dirs = data.get("dirs", [])
             run_id = data.get("run_id")
             written_by = data.get("written_by")
-            unheld = data.get("unheld", False)
+            unheld = data.get("unheld")
             if (
                 not isinstance(files, dict)
                 or not isinstance(pending, dict)
                 or not isinstance(dirs, list)
                 or not (run_id is None or isinstance(run_id, str))
                 or not (written_by is None or isinstance(written_by, str))
-                or not isinstance(unheld, bool)
+                or not (unheld is None or (isinstance(unheld, str) and unheld))
             ):
                 raise ValueError(f"not a {SCHEMA} record")
         except (OSError, UnicodeDecodeError, ValueError, KeyError) as exc:
@@ -595,7 +596,7 @@ class OwnedRecord:
         if self.written_by is not None:
             body["written_by"] = self.written_by
         if self.unheld:
-            body["unheld"] = True
+            body["unheld"] = self.unheld
         if self.dirs:
             body["dirs"] = sorted(self.dirs)
         body["files"] = dict(sorted(self.files.items()))
@@ -607,6 +608,8 @@ class OwnedRecord:
         """The record, through `write_owned`: a new file renamed over the old one; or, the first
         time for a folder claimed with no record (`create_only`), created where there is none."""
         data = json.dumps(self.as_dict(), indent=1).encode("utf-8")
+        if not self.create_only:
+            _ours_to_write(self.path)
         if self.create_only:
             make_owned_dir(self.root, self.root)
             check_owned(self.root, self.path)
@@ -743,12 +746,14 @@ class OwnedFolder:
         # A folder with no record yet is this run's only by a record it creates itself, lock or
         # not: a run that holds the lock may still meet one that could not take it.
         empty.record.create_only = True
-        empty.record.unheld = unheld is not None
+        empty.record.unheld = _new_mark() if unheld is not None else None
         if not real_folder(root):
             return empty
         held = sorted(entry.name for entry in root.iterdir())
         if not held:
             return empty
+        if _marked(root / marker):
+            raise UnheldRecord(unheld_record_refusal(root))
         if unheld is not None and os.path.lexists(root / marker):
             raise FolderInUse(unheld_refusal(root, unheld))
         if not regular_file(root / marker):
@@ -962,7 +967,8 @@ def write_marker(out: Path, run_id: str) -> None:
     record = OwnedRecord(out, MARKER)
     record.run_id = run_id
     record.written_by = "litetune tune"
-    record.unheld = _lock_key(out) in _UNHELD
+    if run_id in _MARKS:
+        record.unheld = run_id
     data = json.dumps(record.as_dict(), indent=1).encode("utf-8")
     handle, temporary = tempfile.mkstemp(dir=str(out), prefix=".litetune-")
     try:
@@ -1038,10 +1044,13 @@ def unrecorded(
     return left
 
 
-def record_outputs(out: Path, names: Sequence[str]) -> None:
+def record_outputs(out: Path, names: Sequence[str], *, run_id: str) -> None:
     """Record in `MARKER` what is under `names` now: what this run wrote, since it
-    started only over entries the record vouched for. Links are not recorded."""
+    started only over entries the record vouched for. Links are not recorded. A marker
+    another run wrote (not naming `run_id`) is left as it is, untouched."""
     record = read_record(out, names)
+    if record.run_id != run_id:
+        return
     files: dict[str, str] = {}
     dirs: list[str] = []
     for path in written_entries(out, names):
@@ -1056,13 +1065,18 @@ def record_outputs(out: Path, names: Sequence[str]) -> None:
     record.settle(files, replace_all=True)
 
 
-def remove_recorded(out: Path, names: Sequence[str], tops: Sequence[str]) -> list[Path]:
+def remove_recorded(
+    out: Path, names: Sequence[str], tops: Sequence[str], *, run_id: str
+) -> list[Path]:
     """Remove what the record lists under the top-level names `tops`, so a rerun
     replaces an earlier run's outputs rather than mixing with them. Each file is
     checked again right before it goes (`OwnedRecord.owns`), and a directory goes
     only once it is empty. Raises `OwnedPathError` at the first entry that fails,
-    with what went before it gone."""
+    with what went before it gone, and at once when the marker names another run than
+    `run_id`: nothing of another run's is removed."""
     record = read_record(out, names)
+    if record.run_id != run_id:
+        raise OwnedPathError(f"{out / MARKER} is another run's; nothing it records is removed")
     removed: list[Path] = []
     for rel in sorted(record.names):
         if rel.split("/")[0] not in tops:
@@ -1114,7 +1128,7 @@ def _write_report(
         write_marker(out, run_id)
         write_owned(out, target, text)
         try:
-            record_outputs(out, names)
+            record_outputs(out, names, run_id=run_id)
         except (OSError, RecordRefused, NotOurs) as exc:
             raise ReportNotRecorded(target, exc) from exc
     else:
@@ -1143,6 +1157,8 @@ def _claim(
             return None, f"{out} is not a directory"
         entries = sorted(out.iterdir()) if out.is_dir() else []
         if os.path.lexists(marker):
+            if _marked(marker):
+                return None, unheld_record_refusal(out)
             if unheld is not None:
                 # Without the lock, another run's id is never taken: only a marker this run
                 # creates (`write_marker`, exclusively) makes the folder its own.
@@ -1203,6 +1219,9 @@ def claim(
     run_id, why = _claim(out, names, resume, also, unheld)
     if run_id is None:
         _give_back(_lock_key(out))
+    elif unheld is not None:
+        # This run's id marks what it writes there (`write_marker`) until it ends.
+        _MARKS.add(run_id)
     return run_id, why
 
 
@@ -1219,10 +1238,10 @@ def claim(
 # a report written after the stage) is not refused by itself.
 
 _HELD: dict[str, int] = {}
-# Folders this process claimed without their lock (`hold`), and the records it wrote there
-# saying so (`OwnedRecord.unheld`), cleared when it gives the folder back (`release`).
-_UNHELD: set[str] = set()
-_MARKED: dict[str, set[Path]] = {}
+# The ids of this process's runs that could not lock their folder (`hold`), and the records
+# it wrote naming one (`OwnedRecord.unheld`), cleared when it gives the folder back (`release`).
+_MARKS: set[str] = set()
+_MARKED: dict[str, dict[Path, str]] = {}
 
 
 class UnheldRecord(RecordRefused):
@@ -1237,19 +1256,55 @@ def unheld_record_refusal(root: Path) -> str:
     )
 
 
+def _new_mark() -> str:
+    mark = uuid.uuid4().hex
+    _MARKS.add(mark)
+    return mark
+
+
+def _mark_of(path: Path) -> str | None:
+    """The run id a record names in `unheld`, or None; a record that does not read has none."""
+    try:
+        if not regular_file(path):
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    mark = data.get("unheld") if isinstance(data, dict) else None
+    return mark if isinstance(mark, str) and mark else None
+
+
+def _marked(path: Path) -> bool:
+    """Whether the record at `path` names a run without the lock that this process did not
+    start: that run's, not this one's to take."""
+    mark = _mark_of(path)
+    return mark is not None and mark not in _MARKS
+
+
+def _ours_to_write(path: Path) -> None:
+    """Raise `ClaimedElsewhere` when the record at `path` names another run's mark: a run
+    rewrites a record only when no other run without the lock is writing it."""
+    if _marked(path):
+        raise ClaimedElsewhere(
+            f"{path} is the record of another litetune run that could not lock "
+            f"{path.parent}; it is left as it is. Pass a new --output-dir"
+        )
+
+
 def _mark_unheld(record: OwnedRecord) -> None:
     if record.unheld:
-        _MARKED.setdefault(_lock_key(record.root), set()).add(record.path)
+        _MARKED.setdefault(_lock_key(record.root), {})[record.path] = record.unheld
 
 
-def _clear_unheld(path: Path) -> None:
-    """The mark `OwnedRecord.unheld` taken out of the record at `path`, as its run ends; a record
-    that cannot be read or rewritten keeps it, and the folder is refused as unfinished."""
+def _clear_unheld(path: Path, mark: str) -> None:
+    """`mark`, this run's, taken out of the record at `path` as the run ends; a record naming
+    another mark is not touched, and one that cannot be read or rewritten keeps it, and the
+    folder is refused as unfinished."""
     try:
         if not regular_file(path):
             return
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("unheld") is not True:
+        if not isinstance(data, dict) or data.get("unheld") != mark:
             return
         del data["unheld"]
         write_owned(path.parent, path, json.dumps(data, indent=1).encode("utf-8"))
@@ -1325,12 +1380,10 @@ def hold(root: Path) -> str | None:
         folder.mkdir(parents=True, exist_ok=True)
         fd = os.open(folder / name, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError as exc:
-        _UNHELD.add(key)
         return f"the lock file could not be made in {_lock_dir()} ({exc.strerror or exc})"
     locked = _try_lock(fd)
     if isinstance(locked, OSError):
         os.close(fd)
-        _UNHELD.add(key)
         return f"the lock could not be taken in {_lock_dir()} ({locked.strerror or locked})"
     if not locked:
         os.close(fd)
@@ -1354,9 +1407,8 @@ def unheld_refusal(root: Path, why: str) -> str:
 def release(root: Path) -> None:
     """Give `root` back (`hold`); nothing when this process does not hold it."""
     key = _lock_key(root)
-    _UNHELD.discard(key)
-    for path in sorted(_MARKED.pop(key, set())):
-        _clear_unheld(path)
+    for path, mark in sorted(_MARKED.pop(key, {}).items()):
+        _clear_unheld(path, mark)
     _give_back(key)
 
 
@@ -1374,7 +1426,7 @@ def release_all() -> None:
     for key in list(_HELD):
         with contextlib.suppress(OSError):
             os.close(_HELD.pop(key))
-    _UNHELD.clear()
+    _MARKS.clear()
     _MARKED.clear()
 
 

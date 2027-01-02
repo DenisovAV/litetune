@@ -3130,7 +3130,7 @@ def run_embedding_tune(
     out = request.output_dir
     if os.path.isfile(out / owned.MARKER):
         try:
-            owned.record_outputs(out, WRITTEN_NAMES)
+            owned.record_outputs(out, WRITTEN_NAMES, run_id=run_id)
         except (OSError, ValueError) as exc:
             logger.exception("could not record what the run wrote into %s", out)
             result.limitations.append(
@@ -3349,7 +3349,9 @@ def _run_embedding_tune(
     # A rerun replaces the model and metrics an earlier run recorded here rather
     # than saving over them file by file; the image cache is kept, keyed by what
     # it holds. Anything unrecorded was refused when the directory was claimed.
-    replaced = owned.remove_recorded(workspace, WRITTEN_NAMES, ("model", "embed_metrics.json"))
+    replaced = owned.remove_recorded(
+        workspace, WRITTEN_NAMES, ("model", "embed_metrics.json"), run_id=run_id
+    )
     if replaced:
         result.limitations.append(
             f"replaced the outputs an earlier run recorded in {workspace} ({len(replaced)} "

@@ -5407,8 +5407,8 @@ def _write_marker(request: TuneRequest, run_id: str) -> None:
     owned.write_marker(request.output_dir, run_id)
 
 
-def _record_outputs(out: Path) -> None:
-    owned.record_outputs(out, _WRITTEN_NAMES)
+def _record_outputs(out: Path, run_id: str) -> None:
+    owned.record_outputs(out, _WRITTEN_NAMES, run_id=run_id)
 
 
 def _base_inside_outputs(request: TuneRequest) -> Path | None:
@@ -5619,11 +5619,17 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     `OWNER_MARKER` as it ends (`_record_outputs`), so the next run there
     overwrites or removes only that.
     """
-    result = _run_tune(request, events)
+    try:
+        result = _run_tune(request, events)
+    except BaseException:
+        # The run ended without a report: its folder is given back here (`owned.hold`), so a
+        # run interrupted without the lock does not leave its mark for `--resume` to refuse.
+        owned.release(request.output_dir)
+        raise
     out = request.output_dir
     if result.run_id is not None and os.path.isfile(out / OWNER_MARKER):
         try:
-            _record_outputs(out)
+            _record_outputs(out, result.run_id)
         except (OSError, ValueError) as exc:
             logger.exception("could not record what the run wrote into %s", out)
             result.limitation(
@@ -6831,7 +6837,10 @@ def _train(
             # mixing with it (`owned.remove_recorded`); anything unrecorded was
             # refused when the directory was claimed.
             replaced = owned.remove_recorded(
-                workspace, _WRITTEN_NAMES, ("model", "adapter", "metrics.json")
+                workspace,
+                _WRITTEN_NAMES,
+                ("model", "adapter", "metrics.json"),
+                run_id=result.run_id,
             )
             if replaced:
                 result.limitation(
@@ -6867,7 +6876,7 @@ def _train(
         # Recorded before the script runs, so a parent killed while it trains
         # leaves these on the record (`_left_by_a_stopped_run` vouches for the rest).
         if result.run_id is not None:
-            _record_outputs(workspace)
+            _record_outputs(workspace, result.run_id)
     except (OSError, owned.RecordRefused) as exc:
         logger.exception("could not write the training run's files into %s", workspace)
         _refused(
