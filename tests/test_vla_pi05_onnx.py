@@ -1428,3 +1428,23 @@ def test_a_script_that_exits_0_with_an_answer_that_is_no_object_is_not_checked(
     assert checks(result)["vla onnx export"] == "could_not_check"
     assert "the export script's answer is not an object" in detail(result, "vla onnx export")
     assert not (tmp_path / "out" / "fp32").exists()
+
+
+def test_what_an_export_script_said_is_quoted_with_its_credentials_masked(
+    tmp_path, onnx_run, monkeypatch
+):
+    secret = "hf_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7"
+
+    class Said:
+        def __call__(self, args, timeout: int = 3600, env=None, **kwargs):
+            onnx_run(args, timeout=timeout, env=env, **kwargs)
+            return subprocess.CompletedProcess(
+                args, 0, "", f"Traceback (most recent call last):\nOSError: token={secret} refused"
+            )
+
+    onnx_run.answer_text = "null"  # a check that quotes what the script said
+    monkeypatch.setattr(envs.StageEnv, "run", Said())
+    result = export(tmp_path, recipes=("fp32",))
+    said = detail(result, "vla onnx export")
+    assert "token=***" in said, said
+    assert secret not in said
